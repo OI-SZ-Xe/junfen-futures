@@ -11,6 +11,7 @@
 #   fastapi 0.142.2 / starlette 1.7.0 / uvicorn 0.54.0
 #   pydantic 2.13.5 / pydantic-settings 2.15.0
 #   sqlalchemy 2.1.3 / asyncpg 0.32.0 / greenlet 3.5.6
+#   alembic 1.20.0 / mako 1.4.3
 #   redis 8.1.0 / apscheduler 3.11.3
 #   bcrypt 5.0.0 / python-jose 3.5.0
 #   aiosqlite 0.22.1 / fakeredis 2.39.0 / httpx 0.28.1
@@ -36,7 +37,10 @@ python-dotenv>=1.0        # ✅ 1.2.4（pydantic-settings 读 .env 依赖它）
 sqlalchemy[asyncio]>=2.0  # ✅ 2.1.3（[asyncio] 会带入 greenlet）
 greenlet>=3.0             # ✅ 3.5.6（SQLAlchemy 异步 ORM 必需）
 asyncpg>=0.29             # ✅ 0.32.0（PostgreSQL 异步驱动）
-alembic>=1.13             # ⚠️ 未安装验证（数据库迁移）
+# 数据库迁移。mako 是 alembic 渲染迁移模板的依赖，会随 alembic 自动安装。
+# 本地不装 PostgreSQL 也能用：设 ALEMBIC_DATABASE_URL=sqlite+aiosqlite:///./dev.db
+# 即可跑 upgrade / downgrade / autogenerate（见 README 的「数据库迁移」章节）。
+alembic>=1.13,<2          # ✅ 1.20.0（实测 upgrade/downgrade/check/autogenerate 全流程）
 
 # ---------- 缓存与广播 ----------
 redis>=5.0                # ✅ 8.1.0（core/redis.py 用 redis.asyncio；market.py 读写行情）

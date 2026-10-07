@@ -50,3 +50,7 @@ data/
 uploads/
 exports/
 *.sqlite3
+# 本地 SQLite 数据库文件（README 里建议的 dev.db 等）——不要提交进仓库
+*.db
+*.db-journal
+*.sqlite
