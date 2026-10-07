@@ -1,37 +1,36 @@
 # 文件路径: backend/app/tasks/loan_task.py
-# 用途: 贷款调度任务 —— 计算 active 贷款的利息，并检查大额借款是否逾期。
+# 用途: 贷款调度任务 —— 重算 active 贷款的利息，并检查大额借款是否逾期。
 #
-# 设计说明（设计文档 10.2 利息计算 / 10.4 逾期检查）
-# ------------------------------------------------------------------
-#   利息：每 30 秒一期，**单利** 5%
-#         interest = 剩余本金 × 5% × 已过期数
-#   逾期：大额借款（> 100000）在借款时写入了 due_at = 借款时间 + 1 小时，
-#         超过 due_at 仍未还清 → 强制平仓（force_liquidate_for_loan）
+# 【本文件只做「调度」这一件事】
+#   计息与逾期检查的**业务实现全部在 services/loan.py**：
+#     · compute_interest / calculate_interest —— 累计利息（P2：按 remaining 计息，重算不累加）
+#     · check_overdue                          —— 逾期强制平仓 + 上天台
+#   本文件负责：定时触发、间隔节流、统计与降级保护（DB 不可用时不拖住调度器）。
+#
+#   为什么要这样分层（这是本项目反复踩到的一类问题的根治办法）：
+#     计息口径必须**唯一**。若 API 查状态、定时任务、还款时各算一次，
+#     三者中最容易出问题的是「定时任务与还款算出的数字不一致」——
+#     玩家会看到「应付 100，实际扣了 110」。因此口径代码只留一份（services/loan），
+#     本文件与 api/loan.py 都调它。（同类改造见 market/position 的价格委托，
+#     以及决策 T5「服务层不 commit」的由来。）
 #
 # 【利息是「重算」而不是「累加」】
-#   设计文档 10.2 的 calculate_interest 返回的是**自借款以来的累计利息**，
-#   而不是「本期增量」。因此每轮都直接覆盖 loan.interest，而不是 += 。
-#   这带来一个好处：任务重跑、重复执行、或服务器重启后补跑，结果都完全一致
-#   （幂等），不会因为多跑了一次就多收利息。
+#   设计文档 10.2 的 calculate_interest 返回**自借款以来的累计利息**，
+#   因此每轮直接覆盖 loan.interest。好处：任务重跑/补跑结果完全一致（幂等），
+#   不会因为多跑一次就多收利息。
 #
-# 【本金还完后利息冻结】
-#   剩余本金 ≤ 0 时 calculate_interest 直接返回现有 interest，不再增长
-#   （文字版 8.3：「如果本金还完，利息冻结」）。
-#
-# ⚠️ 两处需要你知悉的口径（均登记在 docs/08 待确认清单）
-#   1) 计息基数用**剩余本金 remaining**（照设计文档 10.2 伪代码）。
-#      若你想改为按原始本金 principal 计息，改 calculate_interest 一行即可。
-#   2) 逾期扫描间隔按你的要求设为 1 小时（OVERDUE_CHECK_INTERVAL_S），
-#      但 due_at 恰好是「借款 + 1 小时」，因此最坏情况可能晚扫描近 1 小时
+# 【两处需要你知道的口径（均已在 docs/08 登记）】
+#   1) 计息基数 = 剩余本金 remaining —— **P2 已由用户确认**
+#   2) 逾期扫描间隔按用户要求为 1 小时（OVERDUE_CHECK_INTERVAL_S），
+#      而 due_at 恰好是「借款 + 1 小时」，因此最坏情况可能晚扫描近 1 小时
 #      才触发强平。若要准时，把该常量改为 30（与利息任务同频）即可。
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from sqlalchemy import select
 
@@ -40,9 +39,12 @@ from app.core.database import session_scope
 from app.core.db_guard import db_available_now, run_db_task
 from app.models.base import LoanStatus
 from app.models.loan import Loan
-from app.models.user import User
 from app.services.engine import now_ms
-from app.services.liquidation import force_liquidate_for_loan
+from app.services.loan import (
+    OverdueResult,
+    calculate_interest,
+    check_overdue as service_check_overdue,
+)
 from app.services.position import money, now_utc
 
 logger = logging.getLogger(__name__)
@@ -76,45 +78,6 @@ def reset_loan_state() -> None:
     global _last_overdue_check_ms, _ready
     _last_overdue_check_ms = 0
     _ready = False
-
-
-# ===========================================================================
-# 纯计算：利息
-# ===========================================================================
-def calculate_interest(loan: Loan, now: Optional[datetime] = None) -> Decimal:
-    """计算贷款的**累计**应付利息（设计文档 10.2）。
-
-    :param loan: 贷款对象
-    :param now:  当前时间（naive UTC）；None 表示取当前时间
-    :return: 自借款以来的累计利息（4 位小数）
-
-    公式：interest = 剩余本金 × 5% × 已过期数
-      已过期数 = int(已过秒数 ÷ 30)
-
-    边界处理：
-      · 剩余本金 ≤ 0 → 返回现有 interest（本金还完，利息冻结）
-      · 时间未过满一期，或 now 早于借款时间（时钟回拨）→ 返回 0
-    """
-    if loan.remaining <= 0:
-        return money(loan.interest)
-
-    moment = now_utc() if now is None else now
-    elapsed_s = (moment - loan.borrowed_at).total_seconds()
-    if elapsed_s <= 0:
-        return Decimal("0.0000")
-
-    interval_s = settings.LOAN_INTEREST_INTERVAL_S
-    periods = int(elapsed_s // interval_s)
-    if periods <= 0:
-        return Decimal("0.0000")
-
-    rate = Decimal(str(settings.LOAN_INTEREST_RATE))
-    return money(loan.remaining * rate * Decimal(periods))
-
-
-def _is_loan_overdue(loan: Loan, now: datetime) -> bool:
-    """该贷款在给定时刻是否已逾期（模型自带 is_overdue，这里做一次状态保护）。"""
-    return loan.status == LoanStatus.ACTIVE and loan.is_overdue(now)
 
 
 # ===========================================================================
@@ -164,18 +127,6 @@ class LoanTaskStats:
 # ===========================================================================
 # 计息
 # ===========================================================================
-async def run_loan_interest() -> LoanInterestSummary:
-    """为所有 active 贷款重算利息（带快速失败保护）。
-
-    :return: LoanInterestSummary（DB 不可用时返回空汇总，即全部计数为 0）
-
-    本函数是**薄外层**：DB 不可用时 2s 内返回空结果并熔断，
-    不会把调度器拖住。实际逻辑见 _run_loan_interest_job。
-    """
-    result = await run_db_task(_run_loan_interest_job, label="loan.interest", fallback=None)
-    return result if result is not None else LoanInterestSummary()
-
-
 async def _run_loan_interest_job() -> LoanInterestSummary:
     """计息的实际执行体（设计文档 10.2）。
 
@@ -190,12 +141,13 @@ async def _run_loan_interest_job() -> LoanInterestSummary:
         summary.scanned = len(loans)
 
         for loan in loans:
+            # ★ 利息计算唯一真源：services.loan.calculate_interest
             interest = calculate_interest(loan, now)
             if interest != loan.interest:
                 loan.interest = interest
                 summary.updated += 1
 
-            # 防御性补标：本金已还完但状态没跟上（例如手工改库）时纠正
+            # 防御性补标：本金已还完但状态没跟上（例如手工改库 / 旧数据）时纠正
             if loan.remaining <= 0 and loan.status == LoanStatus.ACTIVE:
                 loan.status = LoanStatus.REPAID
                 if loan.repaid_at is None:
@@ -212,61 +164,42 @@ async def _run_loan_interest_job() -> LoanInterestSummary:
     return summary
 
 
+async def run_loan_interest() -> LoanInterestSummary:
+    """为所有 active 贷款重算利息（带快速失败保护）。
+
+    :return: LoanInterestSummary（DB 不可用时返回空汇总，即全部计数为 0）
+
+    本函数是**薄外层**：DB 不可用时 2s 内返回空结果并熔断，不会把调度器拖住。
+    """
+    result = await run_db_task(_run_loan_interest_job, label="loan.interest", fallback=None)
+    return result if result is not None else LoanInterestSummary()
+
+
 # ===========================================================================
 # 逾期检查
 # ===========================================================================
-async def run_overdue_check() -> List[int]:
+async def _run_overdue_check_job() -> OverdueResult:
+    """逾期检查的实际执行体。
+
+    ★ 业务实现唯一真源：services.loan.check_overdue
+      （它内部会调 liquidation.force_liquidate_for_loan 并处理天台记录与成就）
+    """
+    async with session_scope() as session:
+        result = await service_check_overdue(session)
+    return result
+
+
+async def run_overdue_check() -> OverdueResult:
     """检查逾期的贷款并强制平仓（带快速失败保护）。
 
-    :return: 被强平的用户 ID 列表（DB 不可用时为空列表）
+    :return: OverdueResult（DB 不可用时返回空结果）
 
-    本函数是**薄外层**：DB 不可用时 2s 内返回空列表并熔断。
-    实际逻辑见 _run_overdue_check_job。
+    保留这个返回类型（而不是退回 list）的原因：
+      LiquidateResult 里的「去向（布吉/留实验/上天台）」与天台记录 ID 对排查很有价值，
+      调度统计与日志都用得上；同时 result.liquidated_users 保持了与旧接口的兼容。
     """
     result = await run_db_task(_run_overdue_check_job, label="loan.overdue", fallback=None)
-    return [] if result is None else result
-
-
-async def _run_overdue_check_job() -> List[int]:
-    """逾期强平的实际执行体（设计文档 10.4）。
-
-    判定：status='active' 且 due_at 不为空且 due_at ≤ 现在。
-    大额借款（> 100000）在借款时就写入了 due_at，小额借款的 due_at 为 NULL，
-    因此这里无需再判断金额门槛 —— 金额条件已经在写 due_at 时固化了。
-    """
-    liquidated: List[int] = []
-    now = now_utc()
-
-    async with session_scope() as session:
-        stmt = select(Loan).where(
-            Loan.status == LoanStatus.ACTIVE,
-            Loan.due_at.is_not(None),
-            Loan.due_at <= now,
-        )
-        loans: List[Loan] = list((await session.execute(stmt)).scalars().all())
-
-        for loan in loans:
-            user = await session.get(User, loan.user_id)
-            if user is None:
-                continue
-
-            try:
-                result = await force_liquidate_for_loan(session, user)
-            except Exception as exc:  # noqa: BLE001 - 单个用户失败不影响其他
-                logger.error("贷款逾期强平失败 loan=%s user=%s: %s", loan.id, loan.user_id, exc)
-                continue
-
-            liquidated.append(loan.user_id)
-            logger.warning(
-                "贷款逾期强平：user=%s loan=%s 逾期于 %s，平仓 %d 笔，余额 %s",
-                loan.user_id,
-                loan.id,
-                loan.due_at,
-                len(result.closed),
-                result.balance_after,
-            )
-
-    return liquidated
+    return result if result is not None else OverdueResult()
 
 
 # ===========================================================================
@@ -290,8 +223,12 @@ async def run_loan_task() -> LoanTaskStats:
     if not _ready:
         _last_overdue_check_ms = now
         _ready = True
-        logger.info("贷款调度已初始化：利息每 %d 秒重算，逾期每 %d 秒扫描", 30, OVERDUE_CHECK_INTERVAL_S)
-        # 首次仍执行一次计息，让利息尽快反映到账面上
+        logger.info(
+            "贷款调度已初始化：利息每 %d 秒重算，逾期每 %d 秒扫描",
+            settings.LOAN_INTEREST_INTERVAL_S,
+            OVERDUE_CHECK_INTERVAL_S,
+        )
+
     # ---- 1) 计息 ----
     try:
         stats.interest = await run_loan_interest()
@@ -314,8 +251,10 @@ async def run_loan_task() -> LoanTaskStats:
     if now - _last_overdue_check_ms >= OVERDUE_CHECK_INTERVAL_S * 1000:
         _last_overdue_check_ms = now
         try:
-            stats.liquidated_users = await run_overdue_check()
-            stats.overdue_scanned = len(stats.liquidated_users)
+            overdue = await run_overdue_check()
+            stats.overdue_scanned = overdue.checked
+            stats.liquidated_users = overdue.liquidated_users
+            stats.errors.extend(overdue.errors)
             if not db_available_now():
                 stats.db_skipped.append("overdue")
         except Exception as exc:  # noqa: BLE001

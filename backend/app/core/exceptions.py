@@ -74,6 +74,8 @@ class ErrorCode:
     LOAN_LIMIT_EXCEEDED: Final[str] = "LOAN_LIMIT_EXCEEDED"
     LOAN_REPAY_EXCEEDED: Final[str] = "LOAN_REPAY_EXCEEDED"
     LOAN_OVERDUE: Final[str] = "LOAN_OVERDUE"
+    # 已有未结清的贷款：业务规则「必须先还完上一笔才能再借」
+    LOAN_ALREADY_ACTIVE: Final[str] = "LOAN_ALREADY_ACTIVE"
 
     # ---------- 频道 ----------
     CHANNEL_NOT_FOUND: Final[str] = "CHANNEL_NOT_FOUND"
@@ -353,7 +355,6 @@ class LoanNotFoundError(ResourceNotFoundError):
 
 class LoanLimitExceededError(AppException):
     """借款金额超出上限（最高 200000）。"""
-
     code: str = ErrorCode.LOAN_LIMIT_EXCEEDED
     message: str = "借款金额超出上限"
     status_code: int = status.HTTP_400_BAD_REQUEST
@@ -366,6 +367,17 @@ class LoanLimitExceededError(AppException):
         limit: Optional[float] = None,
     ) -> None:
         super().__init__(message, detail={"amount": amount, "limit": limit})
+
+
+class LoanAlreadyActiveError(ConflictError):
+    """已有未结清的贷款，必须先还完上一笔才能再借。
+
+    用 409（Conflict）而不是 400：这不是参数格式错误，而是**当前资源状态**不允许
+    （已经存在一笔 active 贷款）。前端可按 code 分支，直接引导玩家去还款。
+    """
+
+    code: str = ErrorCode.LOAN_ALREADY_ACTIVE
+    message: str = "已有未结清的贷款，请先还清后再借"
 
 
 class LoanRepayExceededError(AppException):

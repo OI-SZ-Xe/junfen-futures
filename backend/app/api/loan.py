@@ -1,50 +1,36 @@
 # 文件路径: backend/app/api/loan.py
 # 用途: 贷款路由 —— 借款、还款、贷款状态。
 #
-# ⚠️ 当前状态：接口骨架（部分可用）
+# 设计说明
 # ------------------------------------------------------------------
-# 按你的要求，loan **服务层**（services/loan.py）尚未实现，因此：
-#   · GET  /api/loan/status  → **已实现**（纯读取：查贷款 + 复用 loan_task 的计息函数）
-#   · POST /api/loan/borrow  → 骨架，返回 501 + TODO（等待 services/loan.py）
-#   · POST /api/loan/repay   → 骨架，返回 501 + TODO（等待 services/loan.py）
+# 【本层只做三件事】
+#   1) 参数与权限（FastAPI / pydantic 已保证）
+#   2) 事务边界：**由本层 commit**（服务层只 flush，规则 T5）
+#   3) ORM → 响应模型（Pydantic schema）
+#   所有业务规则（上限 200000、同时只能一笔、先还本金、大额 1 小时期限……）
+#   全部在 services/loan.py 里，本层**不得**再判断一次 ——
+#   否则就会像设计文档里那样出现两份口径（参见决策 T5 的教训）。
 #
-# 为什么 /status 可以先做：
-#   它不需要任何业务写入，只需要「查当前贷款」+「算应付利息」，
-#   而后者已有现成实现（tasks/loan_task.calculate_interest，与定时任务同一套口径）。
-#   这样前端现在就能把贷款面板的展示部分做完，只剩两个按钮等后端。
+# 【为什么 commit 在 API 层】
+#   借款/还款都是「多步写」（改余额 + 写贷款 + 写审计 + 解锁成就），
+#   服务层只 flush，由本层在全部步骤成功后一次性提交；
+#   任何一步抛异常，FastAPI 的依赖（get_db）会 rollback，不会留下半成品。
 #
-# 为什么 borrow / repay 不顺手实现：
-#   它们的规则密度很高（上限 200000、大额限时 1 小时、先还本金、本金还完利息冻结、
-#   还款超额、逾期强平联动……），且必须与 services/loan.py 保持**唯一真源**。
-#   在 API 层临时写一份，等 services/loan.py 落地时必然产生两份口径，
-#   这正是本项目一直避免的坑（参见决策 T5 与 market/position 的价格委托改造）。
-#   因此这里明确返回 501，而不是给一个「看起来能用但规则可能错」的实现。
-#
-# 待实现清单（TODO，实现 services/loan.py 时逐条落实）：
-#   [ ] 借款上限：amount ≤ settings.LOAN_MAX(200000)，超出抛 LoanLimitExceededError
-#   [ ] 同时最多一笔 active 贷款（已在 services.auth / models.loan 注释中约定）
-#   [ ] 大额借款：amount > settings.LOAN_DUE_THRESHOLD(100000) 时
-#       due_at = borrowed_at + settings.LOAN_DUE_SECONDS(3600)
-#   [ ] 借款即时到账：user.balance += amount
-#   [ ] 还款先扣本金 remaining，扣到 0 后利息冻结（不再增长）
-#   [ ] 还款金额 > 总欠款 时抛 LoanRepayExceededError
-#   [ ] 还清时 status → repaid、写 repaid_at
-#   [ ] 写 audit_logs（action="borrow" / "repay"）
-#   [ ] 逾期（due_at 已过）时由 tasks/loan_task 触发 force_liquidate_for_loan（已就绪）
+# 【成就解锁的返回】
+#   借款/还款返回体里带上本次新解锁的成就（unlocked 字段），
+#   前端可以直接弹成就 toast，不必依赖 WebSocket 推送到达的时序。
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import List
 
-from fastapi import APIRouter, status
-from sqlalchemy import select
+from fastapi import APIRouter, Request, status
+from pydantic import Field
 
-from app.api.deps import CurrentUser, DbSession
+from app.api.deps import CurrentUser, DbSession, get_client_ip
 from app.core.config import get_settings
-from app.core.exceptions import AppException
-from app.models.base import LoanStatus
-from app.models.loan import Loan
+from app.schemas.common import OrmModel
 from app.schemas.loan import (
     LoanBorrowRequest,
     LoanOut,
@@ -52,50 +38,61 @@ from app.schemas.loan import (
     LoanRepayResponse,
     LoanStatusResponse,
 )
-from app.services.position import money, now_utc
-from app.tasks.loan_task import calculate_interest
+from app.services import loan as loan_service
+from app.services.position import money
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 router = APIRouter(prefix="/loan", tags=["贷款"])
 
-# 未实现功能的错误码（前端可按此码显示「敬请期待」而不是报错弹窗）
-CODE_NOT_IMPLEMENTED: str = "NOT_IMPLEMENTED"
+
+# ===========================================================================
+# 响应模型：在 schema 基础上补「本次解锁的成就」
+# ===========================================================================
+class UnlockedOut(OrmModel):
+    """一条新解锁的成就（前端可直接弹 toast）。"""
+
+    code: str
+    name: str
+    description: str = Field(default="")
 
 
-def _not_implemented(feature: str) -> AppException:
-    """构造「功能尚未实现」的异常（501 Not Implemented）。
+class LoanBorrowResponse(LoanOut):
+    """借款响应：贷款信息 + 本次解锁的成就。"""
 
-    用 501 而不是 400/500：语义精确，且不会污染监控里的「客户端错误」告警。
-    """
-    return AppException(
-        f"{feature} 尚未实现（等待 services/loan.py 落地）",
-        code=CODE_NOT_IMPLEMENTED,
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail={"feature": feature, "depends_on": "app/services/loan.py"},
+    unlocked: List[UnlockedOut] = Field(
+        default_factory=list, description="本次借款新解锁的成就"
     )
 
 
-async def _get_active_loan(session, user_id: int) -> Optional[Loan]:
-    """取当前用户未还清的贷款（最多一笔）。"""
-    stmt = (
-        select(Loan)
-        .where(Loan.user_id == user_id, Loan.status == LoanStatus.ACTIVE)
-        .order_by(Loan.id.desc())
+class LoanRepayOut(LoanRepayResponse):
+    """还款响应：在标准还款结果上补解锁成就。"""
+
+    unlocked: List[UnlockedOut] = Field(
+        default_factory=list, description="本次还款新解锁的成就"
     )
-    return (await session.execute(stmt)).scalars().first()
 
 
-def _to_loan_out(loan: Loan) -> LoanOut:
+# ===========================================================================
+# 转换工具
+# ===========================================================================
+def _to_loan_out(loan) -> LoanOut:  # noqa: ANN001 - Loan ORM
     """ORM → 响应模型（补上 total_debt 这个计算字段）。"""
     out = LoanOut.model_validate(loan)
     out.total_debt = money(loan.remaining + loan.interest)
     return out
 
 
+def _to_unlocked(items) -> List[UnlockedOut]:  # noqa: ANN001
+    return [
+        UnlockedOut(code=item.code, name=item.name, description=item.description or "")
+        for item in items
+    ]
+
+
 # ===========================================================================
-# 贷款状态（已实现）
+# 贷款状态
 # ===========================================================================
 @router.get(
     "/status",
@@ -110,50 +107,24 @@ async def loan_status(
     user: CurrentUser,
     session: DbSession,
 ) -> LoanStatusResponse:
-    """查询贷款状态。
+    """查询贷款状态（纯读取）。
 
-    利息口径与定时任务完全一致（复用 tasks.loan_task.calculate_interest）：
-    按剩余本金计息、重算而非累加。这样前端看到的数字与到期实际扣款不会出现偏差。
+    利息口径与定时任务、与还款时的实际扣款完全一致（都走 services.loan.calculate_interest），
+    因此前端展示的数字不会与到期实际扣款出现偏差。
     """
-    loan = await _get_active_loan(session, user.id)
+    info = await loan_service.get_loan_status(session, user)
 
     max_amount = money(settings.LOAN_MAX)
     due_threshold = money(settings.LOAN_DUE_THRESHOLD)
 
-    if loan is None:
-        return LoanStatusResponse(
-            has_loan=False,
-            loan=None,
-            accrued_interest=money(0),
-            total_debt=money(0),
-            due_at=None,
-            is_overdue=False,
-            seconds_left=None,
-            max_amount=max_amount,
-            interest_rate=settings.LOAN_INTEREST_RATE,
-            interest_interval_s=settings.LOAN_INTEREST_INTERVAL_S,
-            due_threshold=due_threshold,
-            due_seconds=settings.LOAN_DUE_SECONDS,
-        )
-
-    # 用「当前时间」重算利息：定时任务每 30 秒跑一次，中间查询时利息可能是旧的，
-    # 这里重算一次，保证玩家看到的永远是此刻真实应付金额
-    now = now_utc()
-    accrued = calculate_interest(loan, now)
-
-    seconds_left: Optional[int] = None
-    if loan.due_at is not None:
-        # due_at 是 naive UTC，用 naive UTC 相减，避免 aware/naive 混用报错
-        seconds_left = int((loan.due_at - now).total_seconds())
-
     return LoanStatusResponse(
-        has_loan=True,
-        loan=_to_loan_out(loan),
-        accrued_interest=accrued,
-        total_debt=money(loan.remaining + accrued),
-        due_at=loan.due_at,
-        is_overdue=loan.is_overdue(now),
-        seconds_left=seconds_left,
+        has_loan=info.has_loan,
+        loan=_to_loan_out(info.loan) if info.loan is not None else None,
+        accrued_interest=money(info.accrued_interest),
+        total_debt=money(info.total_debt),
+        due_at=info.due_at,
+        is_overdue=info.is_overdue,
+        seconds_left=info.seconds_left,
         max_amount=max_amount,
         interest_rate=settings.LOAN_INTEREST_RATE,
         interest_interval_s=settings.LOAN_INTEREST_INTERVAL_S,
@@ -163,37 +134,93 @@ async def loan_status(
 
 
 # ===========================================================================
-# 借款（骨架）
+# 借款
 # ===========================================================================
 @router.post(
     "/borrow",
-    response_model=LoanOut,
+    response_model=LoanBorrowResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="借款（尚未实现）",
-    description="⚠️ 骨架接口：等待 services/loan.py 落地后启用。当前固定返回 501。",
+    summary="借款",
+    description=(
+        "借款并入账。规则：最高 200000；同一时刻最多一笔未结清贷款；"
+        "超过 100000 的大额借款必须在 1 小时内还清，否则会被强制平仓。"
+    ),
 )
 async def borrow(
     payload: LoanBorrowRequest,
     user: CurrentUser,
     session: DbSession,
-) -> LoanOut:
-    """借款（TODO：见文件头的待实现清单）。"""
-    raise _not_implemented("借款")
+    request: Request,
+) -> LoanBorrowResponse:
+    """借款。
+
+    :raises LoanLimitExceededError:  金额超过 settings.LOAN_MAX
+    :raises LoanAlreadyActiveError:  已有未结清贷款
+    :raises AppException:            金额非法（非正数）
+
+    服务层只 flush；这里在成功后才 commit，保证「余额到账 + 贷款入库 + 审计 + 成就」
+    要么全成、要么全不成。
+    """
+    result = await loan_service.borrow(
+        session,
+        user,
+        payload.amount,
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    out = LoanBorrowResponse.model_validate(result.loan)
+    out.total_debt = money(result.loan.remaining + result.loan.interest)
+    out.unlocked = _to_unlocked(result.unlocked)
+    return out
 
 
 # ===========================================================================
-# 还款（骨架）
+# 还款
 # ===========================================================================
 @router.post(
     "/repay",
-    response_model=LoanRepayResponse,
-    summary="还款（尚未实现）",
-    description="⚠️ 骨架接口：等待 services/loan.py 落地后启用。当前固定返回 501。",
+    response_model=LoanRepayOut,
+    summary="还款",
+    description=(
+        "还款。规则：**先还本金，剩余还利息**；本金还完即结清（利息冻结，不再增长）；"
+        "还款金额不得超过应还总额。"
+    ),
 )
 async def repay(
     payload: LoanRepayRequest,
     user: CurrentUser,
     session: DbSession,
-) -> LoanRepayResponse:
-    """还款（TODO：见文件头的待实现清单）。"""
-    raise _not_implemented("还款")
+    request: Request,
+) -> LoanRepayOut:
+    """还款。
+
+    :raises LoanNotFoundError:        当前没有未结清贷款
+    :raises LoanRepayExceededError:   还款金额超过应还总额
+    :raises InsufficientBalanceError: 余额不足
+    :raises AppException:             金额非法（非正数）
+    """
+    result = await loan_service.repay(
+        session,
+        user,
+        payload.amount,
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    message = (
+        f"已还清，冻结利息 {money(result.interest_frozen)}"
+        if result.is_cleared
+        else f"剩余本金 {money(result.loan.remaining)}"
+    )
+
+    out = LoanRepayOut(
+        loan=_to_loan_out(result.loan),
+        paid_principal=money(result.paid_principal),
+        paid_interest=money(result.paid_interest),
+        balance_after=money(result.balance_after),
+        is_cleared=result.is_cleared,
+        message=message,
+        unlocked=_to_unlocked(result.unlocked),
+    )
+    return out

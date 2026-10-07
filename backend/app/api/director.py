@@ -1,0 +1,1263 @@
+# 文件路径: backend/app/api/director.py
+# 用途: 导演控制台路由 —— 改价 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态切换 / 踢人 / 日志。
+#
+# 设计说明（设计文档 13 导演控制台 / 16.6 导演接口 / 11.4 频道状态）
+# ------------------------------------------------------------------
+# 【权限：导演只能管自己的频道】
+#   每个接口都经过 `_require_channel_director()`：
+#     · director 角色 + channel.director_id == 自己 → 放行
+#     · super_director → 放行（管理所有频道）
+#     · 其它（含「别的频道的导演」）→ 403
+#   这一层不能省：导演是**互相隔离**的租户，A 导演能改 B 导演频道的价
+#   就等于整场游戏失控（而且完全查不出是谁干的）。
+#
+# 【为什么这些操作走 REST 而不是 WebSocket】
+#   ws/director.py 里只保留了 ping / announce / 拉列表这类**无副作用**的指令，
+#   并把其余指令明确引导到 REST。原因：
+#     · 改价/强平会改动玩家资产，需要严格参数校验、统一错误码、可 curl 复现、可重放排查；
+#     · WS 消息没有 pydantic 校验，字段写错会变成「静默按默认值执行」；
+#     · WS 断线重连时消息可能丢，而「强平」这种操作丢没丢无从判断。
+#
+# 【敏感操作二次验证】
+#   强平（liquidate）与改资金（balance）会直接改变玩家的钱。
+#   一次误点、或一个被窃取的令牌，就能毁掉整场游戏。
+#   因此这两个接口要求在 body 里再传一次登录密码（confirm_password）。
+#   ⚠️ 密码**绝不写进 director_logs** —— 日志会被导出、会被排查，写密码等于泄露。
+#
+# 【每个操作都写 director_logs（含 IP）】
+#   设计文档 15.2 要求记录导演的每一次干预。
+#   日志的 detail 里**带上 user_id**（强平/改资金场景）：
+#   services/achievement 的「被导演强平 N 次」类成就正是按
+#   director_logs.detail.user_id 统计的，少写这个字段成就会永远解不开。
+#
+# 【插针会触发「插针受害者」成就】
+#   插针后立即对该频道的玩家做一次爆仓巡检：
+#   如果这一针把谁打爆了，就给那个玩家打上 insert_caused_liquidation 标记并判定成就。
+#   这是 P19 里「等着有人喂数据」的那部分 —— 插针就是它唯一的数据来源。
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Sequence
+
+from fastapi import APIRouter, Request, status
+from sqlalchemy import select
+
+from app.api.deps import CurrentUser, DbSession, get_client_ip
+from app.core.exceptions import (
+    AppException,
+    ChannelNotFoundError,
+    ErrorCode,
+    PermissionDeniedError,
+    UserNotFoundError,
+)
+from app.core.security import verify_password
+from app.models.audit import AuditLog
+from app.models.base import (
+    ChannelStatus,
+    PositionStatus,
+    UserRole,
+)
+from app.models.channel import Channel, ChannelMember
+from app.models.director_log import DirectorLog
+from app.models.news import News
+from app.models.position import Position
+from app.models.user import User
+from app.schemas.director import (
+    DIRECTOR_ACTION_LABELS,
+    DirectorActionResponse,
+    DirectorAnnounceRequest,
+    DirectorBalanceRequest,
+    DirectorBalanceResponse,
+    DirectorChannelRequest,
+    DirectorChannelStateResponse,
+    DirectorEventRequest,
+    DirectorEventResponse,
+    DirectorKickRequest,
+    DirectorKickResponse,
+    DirectorLiquidateRequest,
+    DirectorLiquidateResponse,
+    DirectorLogOut,
+    DirectorLogsResponse,
+    DirectorPinRequest,
+    DirectorPriceRequest,
+    DirectorPriceResponse,
+)
+from app.services import channel_engine
+from app.services.achievement import (
+    EVENT_BALANCE,
+    EVENT_DIRECTOR_LIQUIDATE,
+    EVENT_INSERT,
+    safe_check_achievements,
+)
+from app.services.broadcast import (
+    broadcast_announcement,
+    broadcast_channel_status,
+    broadcast_event,
+    broadcast_liquidation,
+    broadcast_news,
+    notify_player_update,
+)
+from app.services.engine import (
+    EVENT_LABELS,
+    generate_news,
+    generate_pin_news,
+    now_ms,
+    random_magnitude,
+)
+from app.services.liquidation import liquidate, sort_by_loss_desc
+from app.services.position import close_position, money
+from app.ws.manager import manager
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/director", tags=["导演控制台"])
+
+
+# ===========================================================================
+# 权限与通用工具
+# ===========================================================================
+async def _require_channel_director(session: DbSession, user: User, channel_id: int) -> Channel:
+    """校验「该用户是此频道的导演（或超级导演）」，并返回频道。
+
+    :raises ChannelNotFoundError:  频道不存在
+    :raises PermissionDeniedError: 不是该频道的导演
+    """
+    channel = await session.get(Channel, int(channel_id))
+    if channel is None:
+        raise ChannelNotFoundError(f"频道 {channel_id} 不存在", detail={"channel_id": channel_id})
+
+    if user.role == UserRole.SUPER_DIRECTOR:
+        return channel
+    if user.role == UserRole.DIRECTOR and channel.director_id == user.id:
+        return channel
+
+    raise PermissionDeniedError(
+        "你不是该频道的导演",
+        detail={
+            "channel_id": channel_id,
+            "role": getattr(user.role, "value", str(user.role)),
+        },
+    )
+
+
+async def _verify_sensitive_password(user: User, password: str, *, action: str) -> None:
+    """敏感操作的二次验证。
+
+    :raises PermissionDeniedError: 密码错误（403，而不是 401 —— 用户已登录，
+        只是这次操作的授权不足；用 401 会让前端误以为令牌过期而触发刷新流程）
+    """
+    if not verify_password(password, user.password_hash or ""):
+        logger.warning(
+            "敏感操作二次验证失败：user=%s action=%s", user.id, action
+        )
+        raise PermissionDeniedError(
+            "密码验证失败，操作已取消",
+            detail={"action": action},
+        )
+
+
+async def _write_director_log(
+    session: DbSession,
+    *,
+    director_id: int,
+    channel_id: Optional[int],
+    action: str,
+    detail: Optional[Dict[str, Any]] = None,
+    ip: Optional[str] = None,
+) -> DirectorLog:
+    """写导演操作日志（设计文档 15.2）。
+
+    ⚠️ 调用方**必须 flush**（本函数内部直接 flush）：
+      本项目会话是 autoflush=False，只 add 不 flush 的话，紧随其后的
+      `select(DirectorLog)` 查不到刚写的日志 —— 而成就模块
+      「被导演强平 N 次」正是查这张表，会导致「强平了但成就不解锁」。
+    """
+    log = DirectorLog(
+        director_id=director_id,
+        channel_id=channel_id,
+        action=action,
+        detail=dict(detail) if detail else None,
+        ip=ip,
+    )
+    session.add(log)
+    await session.flush()
+    return log
+
+
+async def _require_channel_member(session: DbSession, channel_id: int, user_id: int) -> ChannelMember:
+    """校验目标玩家确实在该频道内。
+
+    :raises AppException: 不是该频道成员（400）
+    """
+    member = (
+        await session.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel_id,
+                ChannelMember.user_id == user_id,
+            )
+        )
+    ).scalars().first()
+    if member is None:
+        raise AppException(
+            f"用户 {user_id} 不在频道 {channel_id} 内",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"channel_id": channel_id, "user_id": user_id},
+        )
+    return member
+
+
+async def _get_user_or_404(session: DbSession, user_id: int) -> User:
+    """取用户，不存在则 404。"""
+    user = await session.get(User, int(user_id))
+    if user is None:
+        raise UserNotFoundError(f"用户 {user_id} 不存在", detail={"user_id": user_id})
+    return user
+
+
+async def _channel_positions(session: DbSession, channel_id: int, user_id: int) -> List[Position]:
+    """某玩家在**本频道**的未平仓持仓。
+
+    只取本频道：玩家在 Mode A 或别的频道的仓位不该被这个频道的导演动。
+    """
+    rows = (
+        await session.execute(
+            select(Position).where(
+                Position.user_id == user_id,
+                Position.channel_id == channel_id,
+                Position.status == PositionStatus.OPEN,
+            )
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+def _entry_or_none(channel_id: int):
+    """取频道引擎注册表条目（可能是 None）。"""
+    return channel_engine.get_entry(channel_id)
+
+
+# ===========================================================================
+# 1. 改价
+# ===========================================================================
+@router.post(
+    "/price",
+    response_model=DirectorPriceResponse,
+    summary="手动改价",
+    description=(
+        "把某品种设成指定价格，并广播 tick 给该频道。"
+        "Mode C（全手动）的主要操作；Mode B 下等价于「立即定到该价并同步路径」。"
+    ),
+)
+async def set_price(
+    payload: DirectorPriceRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorPriceResponse:
+    """导演改价（设计文档 13.1 / 13.2）。
+
+    :raises PermissionDeniedError: 不是该频道导演
+    :raises SymbolNotFoundError:   品种不存在
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    await channel_engine.ensure_engine(session, channel)
+
+    engine = channel_engine.get_engine(channel.id)
+    if engine is None:  # 理论上 ensure_engine 之后不会发生
+        raise AppException(
+            "该频道没有价格引擎",
+            code=ErrorCode.INTERNAL_ERROR,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"channel_id": channel.id},
+        )
+
+    # 先取原价（未知品种就直接拒掉，不要等到引擎里再抛 KeyError）
+    if payload.symbol not in engine.prices:
+        raise AppException(
+            f"未知品种 {payload.symbol!r}",
+            code=ErrorCode.SYMBOL_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"symbol": payload.symbol},
+        )
+    old_price = engine.prices[payload.symbol]
+
+    try:
+        await channel_engine.set_price(channel.id, payload.symbol, payload.value)
+    except KeyError as exc:
+        raise AppException(
+            f"未知品种 {payload.symbol!r}",
+            code=ErrorCode.SYMBOL_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"symbol": payload.symbol},
+        ) from exc
+    except ValueError as exc:
+        raise AppException(
+            f"价格非法：{exc}",
+            code=ErrorCode.INVALID_PRICE,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"symbol": payload.symbol, "value": float(payload.value)},
+        ) from exc
+
+    new_price = engine.prices[payload.symbol]
+
+    # 广播 tick（只发本频道）+ 广播 price_set（前端可据此高亮「导演刚改了这行」）
+    delivered = await channel_engine.broadcast_prices(channel.id, {payload.symbol: new_price})
+    await broadcast_price_set_safe(channel.id, payload.symbol, new_price)
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="set_price",
+        detail={"symbol": payload.symbol, "old": float(old_price), "new": float(new_price)},
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    return DirectorPriceResponse(
+        ok=True,
+        channel_id=channel.id,
+        symbol=payload.symbol,
+        old_price=money(old_price),
+        new_price=money(new_price),
+        delivered=delivered,
+    )
+
+
+async def broadcast_price_set_safe(channel_id: int, symbol: str, price: Any) -> int:
+    """广播 price_set（失败不影响主流程）。"""
+    from app.services.broadcast import broadcast_price_set
+
+    try:
+        return await broadcast_price_set(channel_id, symbol, price)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("price_set 广播失败（忽略）：%s", exc)
+        return 0
+
+
+# ===========================================================================
+# 2. 触发事件
+# ===========================================================================
+@router.post(
+    "/event",
+    response_model=DirectorEventResponse,
+    summary="触发事件",
+    description=(
+        "触发小测 / 月考 / 期末 / 适应性考试 / 黑天鹅；也可自定义（指定 symbols + magnitude）。"
+        "会推送 event 消息，并生成 1~3 条新闻推送与落库。"
+    ),
+)
+async def trigger_event(
+    payload: DirectorEventRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorEventResponse:
+    """导演触发事件（设计文档 13.3）。
+
+    与 tasks/event_task 的自动事件**共用同一套引擎与新闻生成**：
+    区别只在于「谁决定触发」（定时轮询 vs 导演点击）与「幅度从哪来」
+    （概率分布抽样 vs 导演指定）。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    await channel_engine.ensure_engine(session, channel)
+
+    engine = channel_engine.get_engine(channel.id)
+    if engine is None:  # 理论上 ensure_engine 之后不会发生
+        raise AppException(
+            "该频道没有价格引擎",
+            code=ErrorCode.INTERNAL_ERROR,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"channel_id": channel.id},
+        )
+
+    symbols = payload.symbols or list(engine.prices.keys())
+    amount = float(payload.magnitude) if payload.magnitude is not None else None
+
+    try:
+        await channel_engine.trigger_event(channel.id, payload.event_type, symbols, amount)
+    except ValueError as exc:
+        raise AppException(
+            f"事件参数非法：{exc}",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"event_type": payload.event_type},
+        ) from exc
+
+    # ---- 实际幅度：导演给了就用它；没给则读引擎记录的方向与随机幅度结果 ----
+    # 说明：引擎内部对 magnitude=None 会按概率分布抽样，抽样结果不单独暴露，
+    #      因此这里用「随机抽一次」的方式得到一个一致的展示值（同一个函数、同一分布）。
+    actual_magnitude: Optional[Decimal]
+    if payload.magnitude is not None:
+        actual_magnitude = payload.magnitude
+    else:
+        sampled = random_magnitude(payload.event_type)
+        direction = 1
+        last_dirs = getattr(engine, "last_event_directions", None) or {}
+        for symbol in symbols:
+            if symbol in last_dirs:
+                direction = last_dirs[symbol]
+                break
+        actual_magnitude = Decimal(str(sampled * direction)).quantize(Decimal("0.000001"))
+
+    label = EVENT_LABELS.get(payload.event_type, payload.event_type)
+    description = f"{label}：影响 {len(symbols)} 个品种"
+
+    ts = now_ms()
+
+    # ---- 广播事件 + 新闻（只发本频道）----
+    delivered_events = await broadcast_event(
+        event_type=payload.event_type,
+        symbols=symbols,
+        magnitude=actual_magnitude,
+        description=description,
+        ts=ts,
+        channel_id=channel.id,
+    )
+
+    directions = {symbol: 1 for symbol in symbols}
+    last_dirs = getattr(engine, "last_event_directions", None) or {}
+    if last_dirs:
+        directions = {symbol: last_dirs.get(symbol, 1) for symbol in symbols}
+
+    news_items = generate_news(symbols=symbols, event_type=payload.event_type, directions=directions, ts=ts)
+    delivered_news = await broadcast_news(news_items, ts=ts, channel_id=channel.id)
+
+    # ---- 新闻落库（设计文档 5.2.10）----
+    for item in news_items:
+        session.add(
+            News(
+                channel_id=channel.id,
+                content=str(item.get("content", "")),
+                symbol=item.get("symbol"),
+                source=item.get("source"),
+                ts=ts,
+            )
+        )
+    await session.flush()
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="trigger_event",
+        detail={
+            "event_type": payload.event_type,
+            "label": label,
+            "symbols": symbols,
+            "magnitude": float(actual_magnitude),
+            "news_count": len(news_items),
+        },
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    return DirectorEventResponse(
+        ok=True,
+        channel_id=channel.id,
+        event_type=payload.event_type,
+        symbols=symbols,
+        magnitude=actual_magnitude,
+        description=description,
+        delivered_events=delivered_events,
+        delivered_news=delivered_news,
+    )
+
+
+# ===========================================================================
+# 3. 插针
+# ===========================================================================
+@router.post(
+    "/pin",
+    response_model=DirectorActionResponse,
+    summary="手动插针",
+    description=(
+        "突然的价格变化（文字版 5.5）。幅度正负即方向：-0.08 = 瞬间砸低 8%。"
+        "symbol 不传或传 * 表示对全部品种插针。"
+        "默认 shift_path=True（同步平移 Mode B 的目标路径，否则插针会被均值回归抹掉）。"
+    ),
+)
+async def manual_pin(
+    payload: DirectorPinRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorActionResponse:
+    """导演插针。
+
+    插针会**立即**对频道内玩家做一次爆仓巡检：
+    被这一针打爆的玩家会解锁「插针受害者」（insert_liquidation）。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    await channel_engine.ensure_engine(session, channel)
+
+    try:
+        await channel_engine.manual_pin(
+            channel.id, payload.symbol, payload.pct, shift_path=payload.shift_path
+        )
+    except KeyError as exc:
+        raise AppException(
+            f"未知品种 {payload.symbol!r}",
+            code=ErrorCode.SYMBOL_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"symbol": payload.symbol},
+        ) from exc
+    except ValueError as exc:
+        raise AppException(
+            f"插针幅度非法：{exc}",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"pct": float(payload.pct)},
+        ) from exc
+
+    affected = [payload.symbol] if payload.symbol else list(channel_engine.get_engine(channel.id).prices.keys())  # type: ignore[union-attr]
+    prices = channel_engine.publish_prices(channel.id)
+    delivered = await channel_engine.broadcast_prices(channel.id, prices, event_tag="pin")
+
+    # ---- 插针新闻（文字版 5.5：插针后系统会广播一条新闻；此处跟随一起发）----
+    ts = now_ms()
+    news_delivered = 0
+    if payload.symbol:
+        direction = 1 if payload.pct > 0 else -1
+        pin_news = generate_pin_news(payload.symbol, direction, ts=ts)
+        news_delivered = await broadcast_news([pin_news], ts=ts, channel_id=channel.id)
+        session.add(
+            News(
+                channel_id=channel.id,
+                content=str(pin_news.get("content", "")),
+                symbol=payload.symbol,
+                source=pin_news.get("source"),
+                ts=ts,
+            )
+        )
+        await session.flush()
+
+    # ---- 插针导致的爆仓巡检 + 「插针受害者」成就 ----
+    victims = await _check_pin_liquidations(session, channel.id, affected)
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="pin",
+        detail={
+            "symbol": payload.symbol or "*",
+            "pct": float(payload.pct),
+            "shift_path": payload.shift_path,
+            "affected": len(affected),
+            "liquidated": victims,
+        },
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    return DirectorActionResponse(
+        ok=True,
+        action="pin",
+        channel_id=channel.id,
+        detail={
+            "symbol": payload.symbol or "*",
+            "pct": float(payload.pct),
+            "shift_path": payload.shift_path,
+            "delivered": delivered,
+            "news_delivered": news_delivered,
+            "liquidated_user_ids": victims,
+        },
+        message=f"已插针 {float(payload.pct) * 100:+.2f}%"
+        + (f"，{len(victims)} 名玩家被击穿" if victims else ""),
+    )
+
+
+async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: Sequence[str]) -> List[int]:
+    """插针后巡检该频道玩家的爆仓情况，并给「被插针打死」的人解锁成就。
+
+    :return: 被强平的玩家 ID 列表
+
+    ★ 这是 P19 里「等着有人喂数据」的那个标记的唯一来源：
+      insert_caused_liquidation 只可能来自「插针导致爆仓」，
+      因此在插针接口里立即巡检是最准确的采集点
+      （交给周期性 tick 巡检也能发现爆仓，但那时已经分不清是不是插针造成的）。
+    """
+    from app.services.liquidation import check_liquidation
+
+    member_ids = [
+        int(row)
+        for row in (
+            await session.execute(
+                select(ChannelMember.user_id).where(ChannelMember.channel_id == channel_id)
+            )
+        ).scalars().all()
+    ]
+
+    victims: List[int] = []
+    for user_id in member_ids:
+        player = await session.get(User, user_id)
+        if player is None:
+            continue
+        positions = await _channel_positions(session, channel_id, user_id)
+        if not positions:
+            continue
+
+        try:
+            result = await check_liquidation(session, player, positions)
+        except Exception as exc:  # noqa: BLE001 - 单个玩家失败不影响其他人
+            logger.error("插针巡检爆仓失败 user=%s channel=%s: %s", user_id, channel_id, exc)
+            continue
+
+        if result is None:
+            continue
+
+        victims.append(user_id)
+
+        # 广播强平通知（只发给当事玩家）+ 通知前端刷新余额
+        try:
+            await broadcast_liquidation(
+                user_id,
+                total_loss=result.total_pnl,
+                reason="insert_pin",
+                detail={
+                    "closed_count": len(result.closed),
+                    "action": result.action.as_dict() if result.action else None,
+                },
+            )
+            await notify_player_update(user_id, balance=player.balance)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("插针强平广播失败（忽略）: %s", exc)
+
+        # ★ 「插针受害者」成就
+        await safe_check_achievements(
+            session,
+            player,
+            EVENT_INSERT,
+            {
+                "insert_caused_liquidation": True,
+                "symbols": list(symbols),
+                "balance": player.balance,
+                "pnl": result.total_pnl,
+            },
+        )
+
+    return victims
+
+
+# ===========================================================================
+# 4. 强平指定账户
+# ===========================================================================
+@router.post(
+    "/liquidate",
+    response_model=DirectorLiquidateResponse,
+    summary="强平指定账户（敏感：需二次验证）",
+    description=(
+        "强制平掉指定玩家在**本频道**的持仓（亏损最大优先）。"
+        "需要在 body 里再传一次登录密码（confirm_password）。"
+    ),
+)
+async def force_liquidate(
+    payload: DirectorLiquidateRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorLiquidateResponse:
+    """导演强平（设计文档 13.1 force_liquidate）。
+
+    ★ 二次验证：强平直接改变玩家的钱，必须再输一次密码。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    await _verify_sensitive_password(user, payload.confirm_password, action="liquidate")
+    await _require_channel_member(session, channel.id, payload.user_id)
+
+    target = await _get_user_or_404(session, payload.user_id)
+    positions = await _channel_positions(session, channel.id, payload.user_id)
+
+    # ---- 1. 先跑强平（若有持仓）----
+    # ★ 顺序说明：**先强平、再写日志、最后判成就**。
+    #   原因：成就「被导演强平 N 次」是按 director_logs 统计的，
+    #   而统计会过滤掉「closed_count = 0 的空操作」。
+    #   若不先平仓就拿不到 closed_count，空强平会被误计。
+    if positions:
+        result = await liquidate(session, target, positions)
+        closed_count = len(result.closed)
+        total_pnl = money(result.total_pnl)
+        action_code = result.action.code if result.action else None
+        action_label = result.action.label if result.action else None
+    else:
+        result = None
+        closed_count = 0
+        total_pnl = money(0)
+        action_code = None
+        action_label = None
+
+    # ---- 2. 写导演日志（含 user_id 与 closed_count，供成就计数）----
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="liquidate",
+        detail={
+            "user_id": target.id,
+            "username": target.username,
+            "reason": payload.reason,
+            "position_count": len(positions),
+            "closed_count": closed_count,
+            "total_pnl": float(total_pnl),
+        },
+        ip=get_client_ip(request),
+    )
+
+    # ---- 3. 成就判定（被导演强平 3 次 / 10 次）----
+    #    计数器由 achievement.build_context 从 director_logs 自动统计 —— 上面已写日志。
+    #    只在实际平了仓时才判：空操作不该让人拿到「导演亲儿子」。
+    if closed_count > 0:
+        await safe_check_achievements(
+            session,
+            target,
+            EVENT_DIRECTOR_LIQUIDATE,
+            {
+                "balance": target.balance,
+                "pnl": total_pnl,
+                "channel_id": channel.id,
+            },
+        )
+
+    await session.commit()
+
+    # ---------------------------------------------------------------
+    # 广播与响应
+    # ---------------------------------------------------------------
+    if result is None:
+        # 没有持仓：不广播强平（没发生强平），直接返回
+        return DirectorLiquidateResponse(
+            ok=True,
+            channel_id=channel.id,
+            user_id=target.id,
+            closed_count=0,
+            total_pnl=money(0),
+            balance_after=money(target.balance),
+            action_code=None,
+            action_label=None,
+            unlocked=[],
+        )
+
+    try:
+        await broadcast_liquidation(
+            target.id,
+            total_loss=result.total_pnl,
+            reason=payload.reason,
+            detail={
+                "closed_count": closed_count,
+                "action": result.action.as_dict() if result.action else None,
+                "by_director": True,
+            },
+        )
+        await notify_player_update(target.id, balance=target.balance)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("强平广播失败（忽略）: %s", exc)
+
+    logger.warning(
+        "导演 %s 强平玩家 %s（频道 %s）：平仓 %d 笔，盈亏 %s，余额 %s，去向 %s",
+        user.id,
+        target.id,
+        channel.id,
+        closed_count,
+        total_pnl,
+        target.balance,
+        action_code,
+    )
+
+    return DirectorLiquidateResponse(
+        ok=True,
+        channel_id=channel.id,
+        user_id=target.id,
+        closed_count=closed_count,
+        total_pnl=total_pnl,
+        balance_after=money(target.balance),
+        action_code=action_code,
+        action_label=action_label,
+        unlocked=[],
+    )
+
+
+# ===========================================================================
+# 5. 修改玩家资金
+# ===========================================================================
+@router.post(
+    "/balance",
+    response_model=DirectorBalanceResponse,
+    summary="修改玩家资金（敏感：需二次验证）",
+    description=(
+        "给指定玩家加钱 / 扣钱（amount 正为加、负为减）。"
+        "需要在 body 里再传一次登录密码（confirm_password）。"
+    ),
+)
+async def adjust_balance(
+    payload: DirectorBalanceRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorBalanceResponse:
+    """导演改资金（设计文档 13.1）。
+
+    ★ 二次验证：这是最直接的「改钱」操作。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    await _verify_sensitive_password(user, payload.confirm_password, action="balance")
+    await _require_channel_member(session, channel.id, payload.user_id)
+
+    target = await _get_user_or_404(session, payload.user_id)
+
+    if payload.amount == 0:
+        raise AppException(
+            "变动金额不能为 0",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    balance_before = money(target.balance)
+    target.balance = money(balance_before + payload.amount)
+
+    # 审计日志（audit_logs）+ 导演日志（director_logs）都写：
+    #   前者是「玩家资产变动流水」，后者是「哪个导演干的」。
+    #   两条日志职责不同，排查时往往需要对照着看。
+    session.add(
+        AuditLog(
+            user_id=target.id,
+            action="director_balance",
+            detail={
+                "channel_id": channel.id,
+                "director_id": user.id,
+                "amount": float(payload.amount),
+                "balance_before": float(balance_before),
+                "balance_after": float(target.balance),
+                "reason": payload.reason,
+            },
+        )
+    )
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="balance",
+        detail={
+            "user_id": target.id,
+            "username": target.username,
+            "amount": float(payload.amount),
+            "balance_before": float(balance_before),
+            "balance_after": float(target.balance),
+            "reason": payload.reason,
+        },
+        ip=get_client_ip(request),
+    )
+
+    # ★ 资金变动可能解锁余额类成就（负翁 / 双倍快乐 / 从零开始的异世界生活）
+    await safe_check_achievements(
+        session,
+        target,
+        EVENT_BALANCE,
+        {"balance": target.balance, "delta": payload.amount},
+    )
+
+    await session.flush()
+    await session.commit()
+
+    try:
+        await notify_player_update(target.id, balance=target.balance)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("资金变动通知失败（忽略）: %s", exc)
+
+    logger.info(
+        "导演 %s 调整玩家 %s 资金：%s → %s（%+.4f，%s）",
+        user.id,
+        target.id,
+        balance_before,
+        target.balance,
+        payload.amount,
+        payload.reason,
+    )
+
+    return DirectorBalanceResponse(
+        ok=True,
+        channel_id=channel.id,
+        user_id=target.id,
+        amount=money(payload.amount),
+        balance_before=balance_before,
+        balance_after=money(target.balance),
+        message=f"资金已调整 {float(payload.amount):+.4f}",
+    )
+
+
+# ===========================================================================
+# 6. 广播公告
+# ===========================================================================
+@router.post(
+    "/announce",
+    response_model=DirectorActionResponse,
+    summary="广播公告",
+    description="向频道内所有连接推送一条公告（type=announcement）。",
+)
+async def announce(
+    payload: DirectorAnnounceRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorActionResponse:
+    """导演广播公告（无副作用，ws/director 侧也允许直接发）。"""
+    channel = await _require_channel_director(session, user, payload.channel_id)
+
+    delivered = await broadcast_announcement(channel.id, payload.content)
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="announce",
+        detail={"content": payload.content, "delivered": delivered},
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    return DirectorActionResponse(
+        ok=True,
+        action="announce",
+        channel_id=channel.id,
+        detail={"content": payload.content, "delivered": delivered},
+        message="公告已下发",
+    )
+
+
+# ===========================================================================
+# 7~10. 频道状态切换
+# ===========================================================================
+async def _switch_status(
+    *,
+    session: DbSession,
+    user: User,
+    channel_id: int,
+    target: ChannelStatus,
+    action: str,
+    request: Request,
+    allowed_from: Sequence[ChannelStatus],
+) -> DirectorChannelStateResponse:
+    """状态切换的公共实现（start / pause / resume / end 共用）。
+
+    :param allowed_from: 允许从哪些状态切过来（非法流转返回 400）
+
+    状态流转（设计文档 11.4）：waiting → running → paused ⇄ running → ended
+    """
+    channel = await _require_channel_director(session, user, channel_id)
+
+    current = channel.status
+    if current not in allowed_from:
+        raise AppException(
+            f"当前状态是 {current.value}，不能执行「{DIRECTOR_ACTION_LABELS.get(action, action)}」",
+            code=ErrorCode.CONFLICT,
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "current": current.value,
+                "allowed_from": [item.value for item in allowed_from],
+                "target": target.value,
+            },
+        )
+
+    channel.status = target
+    if target == ChannelStatus.ENDED:
+        from app.services.position import now_utc
+
+        channel.ended_at = now_utc()
+
+    # 同步引擎注册表状态（tick 是否推进取决于它）
+    if target == ChannelStatus.ENDED:
+        channel_engine.set_channel_status(channel.id, target, drop_on_end=True)
+    else:
+        await channel_engine.ensure_engine(session, channel)
+        channel_engine.set_channel_status(channel.id, target, drop_on_end=False)
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action=action,
+        detail={
+            "from": current.value,
+            "to": target.value,
+            "mode": channel.mode.value
+            if hasattr(channel.mode, "value")
+            else str(channel.mode),
+        },
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    # 广播频道状态（前端据此启用/禁用下单按钮）
+    delivered = await broadcast_channel_status(
+        channel.id,
+        target.value,
+        detail={"can_trade": target == ChannelStatus.RUNNING},
+    )
+
+    logger.info(
+        "导演 %s 将频道 %s 状态切换为 %s（%s）",
+        user.id,
+        channel.id,
+        target.value,
+        action,
+    )
+
+    entry = _entry_or_none(channel.id)
+    return DirectorChannelStateResponse(
+        ok=True,
+        channel_id=channel.id,
+        status=target,
+        can_trade=target == ChannelStatus.RUNNING,
+        engine_mode=entry.mode if entry is not None else None,
+        online_count=len(manager.connections_in_channel(channel.id)),
+        delivered=delivered,
+        message=f"频道状态已切换为 {target.value}",
+    )
+
+
+@router.post(
+    "/start",
+    response_model=DirectorChannelStateResponse,
+    summary="开始频道",
+    description="waiting → running，开始后玩家才能交易（并开始推进行情）。",
+)
+async def start_channel(
+    payload: DirectorChannelRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorChannelStateResponse:
+    """开始频道（设计文档 11.4）。"""
+    return await _switch_status(
+        session=session,
+        user=user,
+        channel_id=payload.channel_id,
+        target=ChannelStatus.RUNNING,
+        action="start",
+        request=request,
+        allowed_from=(ChannelStatus.WAITING,),
+    )
+
+
+@router.post(
+    "/pause",
+    response_model=DirectorChannelStateResponse,
+    summary="暂停频道",
+    description="running → paused，暂停后玩家不能交易但持仓与行情保留。",
+)
+async def pause_channel(
+    payload: DirectorChannelRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorChannelStateResponse:
+    """暂停频道（设计文档 11.4）。"""
+    return await _switch_status(
+        session=session,
+        user=user,
+        channel_id=payload.channel_id,
+        target=ChannelStatus.PAUSED,
+        action="pause",
+        request=request,
+        allowed_from=(ChannelStatus.RUNNING,),
+    )
+
+
+@router.post(
+    "/resume",
+    response_model=DirectorChannelStateResponse,
+    summary="恢复频道",
+    description="paused → running，恢复交易与行情推进。",
+)
+async def resume_channel(
+    payload: DirectorChannelRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorChannelStateResponse:
+    """恢复频道（设计文档 11.4）。"""
+    return await _switch_status(
+        session=session,
+        user=user,
+        channel_id=payload.channel_id,
+        target=ChannelStatus.RUNNING,
+        action="resume",
+        request=request,
+        allowed_from=(ChannelStatus.PAUSED,),
+    )
+
+
+@router.post(
+    "/end",
+    response_model=DirectorChannelStateResponse,
+    summary="结束频道",
+    description="running / paused → ended。结束后玩家不能加入，行情引擎被回收。",
+)
+async def end_channel(
+    payload: DirectorChannelRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorChannelStateResponse:
+    """结束频道（设计文档 11.4）。"""
+    return await _switch_status(
+        session=session,
+        user=user,
+        channel_id=payload.channel_id,
+        target=ChannelStatus.ENDED,
+        action="end",
+        request=request,
+        allowed_from=(ChannelStatus.WAITING, ChannelStatus.RUNNING, ChannelStatus.PAUSED),
+    )
+
+
+# ===========================================================================
+# 11. 踢出玩家
+# ===========================================================================
+@router.post(
+    "/kick",
+    response_model=DirectorKickResponse,
+    summary="踢出玩家",
+    description=(
+        "断开该玩家的 WebSocket 连接并删除其频道成员记录。"
+        "默认同时平掉他在本频道的持仓（否则会留下无人管理的「幽灵仓位」）。"
+    ),
+)
+async def kick_player(
+    payload: DirectorKickRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorKickResponse:
+    """踢人（设计文档 12.1 / 13）。
+
+    顺序很重要：**先平仓 → 再删成员记录 → 最后断开连接**。
+    若先断开连接，玩家的客户端已经收不到后续通知；
+    若先删成员记录，平仓后的余额变动就没有地方解释了。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    member = await _require_channel_member(session, channel.id, payload.user_id)
+    target = await _get_user_or_404(session, payload.user_id)
+
+    # ---- 平仓（可选）----
+    closed_count = 0
+    balance_after: Optional[Decimal] = None
+    if payload.close_positions:
+        positions = await _channel_positions(session, channel.id, payload.user_id)
+        for position in sort_by_loss_desc(positions):
+            if not position.is_open:
+                continue
+            # 用 manual 而不是 liquidated：
+            # 「爆仓/导演强平」在结算单里是 liquidated；被踢出时的平仓属于
+            # 「正常平仓」，写 liquidated 会把玩家的爆仓次数统计弄脏，
+            # 连带把「第一滴血」这类爆仓成就刷出来。
+            await close_position(session, target, position, reason="manual")
+            closed_count += 1
+        balance_after = money(target.balance)
+
+    # ---- 2. 删除成员记录 ----
+    await session.delete(member)
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="kick",
+        detail={
+            "user_id": target.id,
+            "username": target.username,
+            "reason": payload.reason,
+            "close_positions": payload.close_positions,
+            "closed_count": closed_count,
+        },
+        ip=get_client_ip(request),
+    )
+    await session.flush()
+    await session.commit()
+
+    # ---- 3. 断开 WebSocket ----
+    disconnected = 0
+    try:
+        disconnected = await manager.kick_user(channel.id, target.id, reason=payload.reason)
+    except Exception as exc:  # noqa: BLE001 - 连接层的失败不该让踢人回滚
+        logger.warning("踢人时断开连接失败 user=%s channel=%s: %s", target.id, channel.id, exc)
+
+    # 通知该玩家（若还有其它频道的连接）与导演
+    try:
+        await notify_player_update(
+            target.id,
+            balance=target.balance,
+            extra={"kicked_from_channel": channel.id, "reason": payload.reason},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("踢人通知失败（忽略）: %s", exc)
+
+    logger.warning(
+        "导演 %s 将玩家 %s 踢出频道 %s（平仓 %d 笔，断开 %d 条连接，原因：%s）",
+        user.id,
+        target.id,
+        channel.id,
+        closed_count,
+        disconnected,
+        payload.reason,
+    )
+
+    return DirectorKickResponse(
+        ok=True,
+        channel_id=channel.id,
+        user_id=target.id,
+        disconnected=disconnected,
+        closed_count=closed_count,
+        balance_after=balance_after,
+        message=f"已踢出玩家（平仓 {closed_count} 笔，断开 {disconnected} 条连接）",
+    )
+
+
+# ===========================================================================
+# 12. 导演操作日志（排查用）
+# ===========================================================================
+@router.get(
+    "/logs",
+    response_model=DirectorLogsResponse,
+    summary="导演操作日志",
+    description="返回该频道最近的导演操作（按时间倒序），用于事后复盘「这一针是谁插的」。",
+)
+async def list_logs(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+    limit: int = 50,
+) -> DirectorLogsResponse:
+    """导演操作日志。"""
+    channel = await _require_channel_director(session, user, channel_id)
+    capped = max(1, min(int(limit), 200))
+
+    rows = (
+        await session.execute(
+            select(DirectorLog)
+            .where(DirectorLog.channel_id == channel.id)
+            .order_by(DirectorLog.id.desc())
+            .limit(capped)
+        )
+    ).scalars().all()
+
+    return DirectorLogsResponse(
+        channel_id=channel.id,
+        logs=[
+            DirectorLogOut(
+                id=row.id,
+                action=row.action,
+                detail=row.detail,
+                ip=row.ip,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+        total=len(rows),
+    )
+
+
+__all__ = ["router"]

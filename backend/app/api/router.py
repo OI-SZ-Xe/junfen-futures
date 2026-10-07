@@ -15,20 +15,29 @@
 #     trade         交易
 #     position      持仓与结算
 #     leaderboard   排行榜
-#     loan          贷款（/status 可用，/borrow 与 /repay 返回 501，等待 services/loan.py）
-#     achievement   成就（查询可用，解锁判定待 services/achievement.py）
+#     loan          贷款（借款 / 还款 / 状态）
+#     achievement   成就（查询 + 解锁判定已由 services/achievement 挂钩）
+#     channel       频道（创建 / 加入 / 详情 / 玩家列表 / 离开）
+#     director      导演控制台（改价 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态 / 踢人）
 #   未实现（脚手架文件仍为空，**故意不注册**）：
-#     channel.py    频道（创建/加入/成员）
-#     director.py   导演控制台（价格/事件/强平/公告）
 #     admin.py      超级导演后台
-#   不注册它们的原因：注册一个空模块会让 /docs 上出现一堆永远 404 的路径，
-#   反而比「暂时看不到」更让人困惑。等模块落地时在这里补两行即可。
+#   不注册空模块的原因：注册一个空模块会让 /docs 上出现一堆永远 404 的路径，
+#   反而比「暂时看不到」更让人困惑。等模块落地时在这里补一行即可。
 
 from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.api import achievement, auth, leaderboard, loan, position, trade
+from app.api import (
+    achievement,
+    auth,
+    channel,
+    director,
+    leaderboard,
+    loan,
+    position,
+    trade,
+)
 
 api_router = APIRouter()
 
@@ -39,11 +48,18 @@ api_router.include_router(auth.router)
 api_router.include_router(trade.router)
 api_router.include_router(position.router)
 
-# ---- 贷款（部分骨架） ----
+# ---- 贷款 ----
 api_router.include_router(loan.router)
 
 # ---- 排行与成就 ----
 api_router.include_router(leaderboard.router)
 api_router.include_router(achievement.router)
+
+# ---- 频道与导演控制台（Mode B / C）----
+# 注意 register 顺序：channel 在 director 之前。
+# 两者路径前缀不同（/channel vs /director），本身不冲突；
+# 这里保持「先玩家侧、后导演侧」的阅读顺序。
+api_router.include_router(channel.router)
+api_router.include_router(director.router)
 
 __all__ = ["api_router"]

@@ -61,6 +61,7 @@ __all__ = [
     "JOB_LOAN",
     "JOB_HEALTH",
     "JOB_PRESENCE",
+    "JOB_CHANNEL_TICK",
     "EVENT_CHECK_INTERVAL_S",
     "DIVIDEND_CHECK_INTERVAL_S",
     "LOAN_TICK_INTERVAL_S",
@@ -84,6 +85,11 @@ JOB_DIVIDEND: str = "dividend"
 JOB_LOAN: str = "loan"
 JOB_HEALTH: str = "health"
 JOB_PRESENCE: str = "presence"
+
+# 频道行情推进（Mode B / Mode C）。
+# 与 Mode A 的 tick 同频（500ms）：两种模式对玩家应该是同一套“手感”，
+# 且它只遍历内存注册表（无 DB / Redis 往返），成本极低。
+JOB_CHANNEL_TICK: str = "channel_tick"
 
 # tick 间隔直接来自配置（TICK_INTERVAL_MS = 500）
 TICK_INTERVAL_MS: int = settings.TICK_INTERVAL_MS
@@ -228,11 +234,22 @@ async def _job_presence() -> Any:
     return await run_job_guarded(JOB_PRESENCE, sweep_offline_presence)
 
 
+async def _job_channel_tick() -> Any:
+    """推进所有 running 的 Mode B / Mode C 频道行情（并广播给各自频道）。
+
+    惰性导入：channel_tick_task → channel_engine → broadcast → ws.manager，
+    放到模块级导入会把 scheduler 也拖进这条链，増加启动期的依赖缠绕风险。
+    """
+    from app.tasks.channel_tick_task import run_channel_tick
+
+    return await run_job_guarded(JOB_CHANNEL_TICK, run_channel_tick)
+
+
 # ===========================================================================
 # 任务注册
 # ===========================================================================
 def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOScheduler:
-    """把 6 个任务注册到调度器（可重复调用，replace_existing=True）。
+    """把 7 个任务注册到调度器（可重复调用，replace_existing=True）。
 
     :return: 完成注册的调度器
     """
@@ -296,9 +313,21 @@ def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOSchedu
         replace_existing=True,
     )
 
+    # 频道行情推进（Mode B / Mode C）：与 Mode A tick 同频
+    target.add_job(
+        _job_channel_tick,
+        trigger=IntervalTrigger(seconds=TICK_INTERVAL_MS / 1000),
+        id=JOB_CHANNEL_TICK,
+        name=f"频道行情 tick（{TICK_INTERVAL_MS}ms）",
+        misfire_grace_time=1,
+        replace_existing=True,
+    )
+
     logger.info(
-        "已注册 %d 个后台任务：tick %dms / event %ds / dividend %ds / loan %ds / health %ds / presence %ds",
-        6,
+        "已注册 %d 个后台任务：tick %dms / channel_tick %dms / event %ds / "
+        "dividend %ds / loan %ds / health %ds / presence %ds",
+        7,
+        TICK_INTERVAL_MS,
         TICK_INTERVAL_MS,
         EVENT_CHECK_INTERVAL_S,
         DIVIDEND_CHECK_INTERVAL_S,

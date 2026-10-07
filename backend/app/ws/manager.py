@@ -40,6 +40,7 @@ from app.core.db_guard import run_db_task
 from app.models.user import User
 from app.schemas.ws import (
     DROPPABLE_TYPES,
+    WS_CLOSE_KICKED,
     WS_CLOSE_NORMAL,
     WS_CLOSE_REPLACED,
     WS_CLOSE_SLOW_CONSUMER,
@@ -212,6 +213,57 @@ class ConnectionManager:
     async def disconnect_connection(self, conn: _Connection, *, reason: str = "") -> None:
         """按连接对象注销（端点 finally 里用，避免误删已被顶替的新连接）。"""
         await self._remove(conn.channel_id, conn.user_id, close_ws=False, only_if_same=conn, reason=reason)
+
+    async def kick_user(
+        self,
+        channel_id: int,
+        user_id: int,
+        *,
+        reason: str = "",
+        code: int = WS_CLOSE_KICKED,
+    ) -> int:
+        """主动把某个用户在某个频道的连接踢下线（导演控制台用）。
+
+        :param reason: 关闭原因（会作为 close reason 发给客户端，前端可直接展示）
+        :param code:   关闭码，默认 4005（被踢出）
+        :return: 实际踢掉的连接数（该用户未在线时为 0）
+
+        ★ 与 disconnect() 的区别：
+          disconnect() 用于「socket 已经断了，把结构清掉」；
+          本函数用于「socket 还活着，服务端主动踢掉」——
+          因此必须走 _shutdown（它会停 writer 任务、关 socket），
+          只清结构的话，客户端的 socket 会一直挂着直到超时，
+          表现为「导演踢了人，但那个人还能继续收到消息」。
+        """
+        conn = self._get(int(channel_id), int(user_id))
+        if conn is None:
+            return 0
+
+        logger.info(
+            "踢出连接: channel=%s user=%s code=%s reason=%s",
+            channel_id,
+            user_id,
+            code,
+            reason or "-",
+        )
+        await self._shutdown(conn, code=code, reason=reason or "已被移出频道")
+        return 1
+
+    async def kick_user_everywhere(
+        self,
+        user_id: int,
+        *,
+        reason: str = "",
+        code: int = WS_CLOSE_KICKED,
+    ) -> int:
+        """把某个用户在**所有频道**的连接都踢下线。
+
+        用于「封号 / 冻结账号」这类全局处置。导演踢人请用 kick_user（只踢本频道）。
+        """
+        targets = [conn for conn in self.connections_for_user(int(user_id))]
+        for conn in targets:
+            await self._shutdown(conn, code=code, reason=reason or "已被移出")
+        return len(targets)
 
     async def _remove(
         self,

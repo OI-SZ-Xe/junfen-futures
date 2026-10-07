@@ -1,0 +1,350 @@
+# 文件路径: backend/app/schemas/director.py
+# 用途: 导演控制台的请求与响应模型（改价 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态 / 踢人）。
+#
+# 设计说明
+# ------------------------------------------------------------------
+# 【为什么每个请求都带 channel_id 而不是走 URL 路径】
+#   设计文档 16.6 的请求体就是 `{channel_id, symbol, value}` 这种形式。
+#   走 body 的好处：一个导演同时开多个频道时，前端只需换 body 里的 channel_id，
+#   不用切换 base path；也便于把「连续多次导演操作」批量提交。
+#
+# 【敏感操作的二次验证】
+#   强平（liquidate）与改资金（balance）会**直接改变玩家的钱**，
+#   一次误点或一个被窃取的令牌就能毁掉整场游戏。因此这两个接口要求
+#   在 body 里再传一次登录密码（`confirm_password`）。
+#   校验走 core.security.verify_password（bcrypt），错误返回 403。
+#   注意：密码**不写进 director_logs**（日志会被导出与排查，写密码等于泄露）。
+#
+# 【金额与幅度都用 Decimal】
+#   金额（amount / value）用 Decimal：钱不能有浮点误差。
+#   百分比幅度（pct / magnitude）也用 Decimal：它能精确表示 0.05，
+#   而 float 的 0.05 是 0.05000000000000000277…，乘到价格上会留下尾巴。
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+from pydantic import Field, field_validator
+
+from app.models.base import ChannelMode, ChannelStatus
+from app.schemas.common import Money, OrmModel
+
+__all__ = [
+    "DirectorPriceRequest",
+    "DirectorEventRequest",
+    "DirectorPinRequest",
+    "DirectorLiquidateRequest",
+    "DirectorBalanceRequest",
+    "DirectorAnnounceRequest",
+    "DirectorChannelRequest",
+    "DirectorKickRequest",
+    "DirectorActionResponse",
+    "DirectorPriceResponse",
+    "DirectorEventResponse",
+    "DirectorLiquidateResponse",
+    "DirectorBalanceResponse",
+    "DirectorKickResponse",
+    "DirectorChannelStateResponse",
+    "DirectorLogOut",
+    "DirectorLogsResponse",
+]
+
+# 事件类型白名单（设计文档 7.3：小测 / 月考 / 期末 / 适应性考试 / 黑天鹅）
+DIRECTOR_EVENT_TYPES: tuple[str, ...] = (
+    "quiz",
+    "monthly",
+    "final",
+    "adaptive",
+    "black_swan",
+)
+
+# 插针幅度上限：±100%。
+# 为什么限制：幅度 ≤ -100% 会让价格变成 0 或负数（引擎会拒绝），
+# 而 ±100% 已经足够表达「腰斩 / 翻倍」这类戏剧效果；
+# 不设上限的话，导演手滑输入 50（= 涨 5000%）会让所有空头瞬间爆仓，
+# 这属于「事故」而不是「玩法」。
+MAX_PIN_PCT: Decimal = Decimal("1.0")
+
+
+# ===========================================================================
+# 请求模型
+# ===========================================================================
+class _ChannelScoped(OrmModel):
+    """所有导演操作共有的 channel_id 字段。"""
+
+    channel_id: int = Field(gt=0, description="目标频道 ID")
+
+
+class DirectorPriceRequest(_ChannelScoped):
+    """POST /api/director/price 请求体。"""
+
+    symbol: str = Field(min_length=1, max_length=16, description="品种代码，如 MAT")
+    value: Decimal = Field(gt=0, description="新价格（必须为正）")
+
+    @field_validator("symbol")
+    @classmethod
+    def _upper(cls, value: str) -> str:
+        """品种代码统一大写：前端可能传 'mat'，引擎里键是 'MAT'。"""
+        return value.strip().upper()
+
+
+class DirectorEventRequest(_ChannelScoped):
+    """POST /api/director/event 请求体。"""
+
+    event_type: str = Field(description=f"事件类型：{ ' / '.join(DIRECTOR_EVENT_TYPES) }")
+    symbols: Optional[List[str]] = Field(
+        default=None, description="受影响品种；不传 = 全部品种"
+    )
+    magnitude: Optional[Decimal] = Field(
+        default=None,
+        description="幅度，方向即正负（-0.05 = 跌 5%）；不传则按概率分布随机抽取",
+    )
+
+    @field_validator("event_type")
+    @classmethod
+    def _check_event_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in DIRECTOR_EVENT_TYPES:
+            raise ValueError(
+                f"未知事件类型 {value!r}；可选：{' / '.join(DIRECTOR_EVENT_TYPES)}"
+            )
+        return normalized
+
+    @field_validator("symbols")
+    @classmethod
+    def _upper_symbols(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        cleaned = [item.strip().upper() for item in value if item and item.strip()]
+        if not cleaned:
+            raise ValueError("symbols 不能是空列表（不指定请直接不传该字段）")
+        return cleaned
+
+
+class DirectorPinRequest(_ChannelScoped):
+    """POST /api/director/pin 请求体（手动插针）。"""
+
+    symbol: Optional[str] = Field(
+        default=None, description="品种代码；不传或传 * 表示对全部品种插针"
+    )
+    pct: Decimal = Field(
+        description="幅度，方向即正负（-0.08 = 瞬间砸低 8%）；范围 ±100%"
+    )
+    shift_path: bool = Field(
+        default=True,
+        description="是否同步平移剩余路径（Mode B）。默认 True：否则插针会在下一帧被回归抹掉",
+    )
+
+    @field_validator("symbol")
+    @classmethod
+    def _normalize_symbol(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip().upper()
+        if stripped in {"", "*", "ALL"}:
+            return None  # None 统一表示「全部品种」
+        return stripped
+
+    @field_validator("pct")
+    @classmethod
+    def _check_pct(cls, value: Decimal) -> Decimal:
+        if value == 0:
+            raise ValueError("插针幅度不能为 0（没有意义）")
+        if abs(value) > MAX_PIN_PCT:
+            raise ValueError(f"插针幅度必须在 ±{MAX_PIN_PCT} 之间，收到 {value}")
+        if value <= -MAX_PIN_PCT:
+            raise ValueError("幅度 ≤ -100% 会让价格变为非正数，已拒绝")
+        return value
+
+
+class _SensitiveAction(OrmModel):
+    """需要二次验证的敏感操作（强平 / 改资金）共有字段。"""
+
+    confirm_password: str = Field(
+        min_length=1,
+        max_length=128,
+        description="二次验证：再输入一次登录密码",
+    )
+
+
+class DirectorLiquidateRequest(_ChannelScoped, _SensitiveAction):
+    """POST /api/director/liquidate 请求体（强平指定账户）。"""
+
+    user_id: int = Field(gt=0, description="被强平的玩家 ID")
+    reason: str = Field(
+        default="director_forced",
+        max_length=32,
+        description="强平原因（写进结算单与导演日志）",
+    )
+
+
+class DirectorBalanceRequest(_ChannelScoped, _SensitiveAction):
+    """POST /api/director/balance 请求体（修改玩家资金）。"""
+
+    user_id: int = Field(gt=0, description="目标玩家 ID")
+    amount: Decimal = Field(
+        description="变动金额，**正为加钱、负为扣钱**（不是设定为多少）"
+    )
+    reason: str = Field(default="director_adjust", max_length=64, description="变动原因")
+
+
+class DirectorAnnounceRequest(_ChannelScoped):
+    """POST /api/director/announce 请求体（广播公告）。"""
+
+    content: str = Field(min_length=1, max_length=500, description="公告内容")
+
+    @field_validator("content")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("公告内容不能为空")
+        return stripped
+
+
+class DirectorChannelRequest(_ChannelScoped):
+    """start / pause / resume / end 共用的请求体。"""
+
+
+class DirectorKickRequest(_ChannelScoped):
+    """POST /api/director/kick 请求体（踢出玩家）。"""
+
+    user_id: int = Field(gt=0, description="被踢出的玩家 ID")
+    reason: str = Field(default="director_kick", max_length=64, description="踢出原因")
+    close_positions: bool = Field(
+        default=True,
+        description="是否同时平掉该玩家在本频道的持仓（默认平，避免留下无人管理的仓）",
+    )
+
+
+# ===========================================================================
+# 响应模型
+# ===========================================================================
+class DirectorActionResponse(OrmModel):
+    """通用导演操作结果（`{ok: true}` 的加强版）。"""
+
+    ok: bool = True
+    action: str = Field(description="动作标识（与 director_logs.action 一致）")
+    channel_id: int
+    detail: Dict[str, Any] = Field(default_factory=dict, description="动作补充信息")
+    message: str = Field(default="")
+
+
+class DirectorPriceResponse(OrmModel):
+    """改价结果。"""
+
+    ok: bool = True
+    channel_id: int
+    symbol: str
+    old_price: Money
+    new_price: Money
+    delivered: int = Field(description="收到 tick 广播的连接数")
+
+
+class DirectorEventResponse(OrmModel):
+    """事件触发结果。"""
+
+    ok: bool = True
+    channel_id: int
+    event_type: str
+    symbols: List[str] = Field(description="实际受影响的品种")
+    magnitude: Optional[Decimal] = Field(default=None, description="实际幅度（含符号）")
+    description: str = Field(default="", description="人类可读的事件描述")
+    delivered_events: int = Field(default=0, description="事件消息送达连接数")
+    delivered_news: int = Field(default=0, description="新闻消息送达连接数")
+
+
+class DirectorLiquidateResponse(OrmModel):
+    """强平结果。"""
+
+    ok: bool = True
+    channel_id: int
+    user_id: int
+    closed_count: int = Field(description="被平掉的持仓笔数")
+    total_pnl: Money = Field(description="强平累计已实现盈亏")
+    balance_after: Money = Field(description="强平后余额")
+    action_code: Optional[str] = Field(
+        default=None, description="爆仓后去向：buji / stay / rooftop"
+    )
+    action_label: Optional[str] = Field(default=None, description="去向按钮文案")
+    unlocked: List[str] = Field(default_factory=list, description="本次新解锁的成就 code")
+
+
+class DirectorBalanceResponse(OrmModel):
+    """改资金结果。"""
+
+    ok: bool = True
+    channel_id: int
+    user_id: int
+    amount: Money = Field(description="本次变动金额（正加负减）")
+    balance_before: Money
+    balance_after: Money
+    message: str = Field(default="")
+
+
+class DirectorKickResponse(OrmModel):
+    """踢人结果。"""
+
+    ok: bool = True
+    channel_id: int
+    user_id: int
+    disconnected: int = Field(description="被断开的 WebSocket 连接数")
+    closed_count: int = Field(description="被平掉的持仓笔数")
+    balance_after: Optional[Money] = Field(default=None, description="平仓后余额")
+    message: str = Field(default="")
+
+
+class DirectorChannelStateResponse(OrmModel):
+    """频道状态切换结果（start / pause / resume / end）。"""
+
+    ok: bool = True
+    channel_id: int
+    status: ChannelStatus
+    can_trade: bool = Field(description="切换后是否允许交易")
+    engine_mode: Optional[str] = Field(default=None, description="频道引擎模式 B / C")
+    online_count: int = Field(default=0, description="当前在线连接数")
+    delivered: int = Field(default=0, description="状态消息送达连接数")
+    message: str = Field(default="")
+
+
+class DirectorLogOut(OrmModel):
+    """一条导演操作日志。"""
+
+    id: int
+    action: Optional[str] = None
+    detail: Optional[Dict[str, Any]] = None
+    ip: Optional[str] = None
+    created_at: datetime
+
+
+class DirectorLogsResponse(OrmModel):
+    """GET /api/director/logs 的返回。"""
+
+    channel_id: int
+    logs: List[DirectorLogOut] = Field(default_factory=list)
+    total: int = 0
+
+
+# 供服务层复用的说明常量
+DIRECTOR_ACTION_LABELS: Dict[str, str] = {
+    "set_price": "改价",
+    "trigger_event": "触发事件",
+    "pin": "插针",
+    "liquidate": "强平玩家",
+    "balance": "修改资金",
+    "announce": "广播公告",
+    "start": "开始频道",
+    "pause": "暂停频道",
+    "resume": "恢复频道",
+    "end": "结束频道",
+    "kick": "踢出玩家",
+}
+
+# 频道模式别名（供响应里展示）
+CHANNEL_MODE_LABELS: Dict[ChannelMode, str] = {
+    ChannelMode.A: "Mode A 纯随机沙盒",
+    ChannelMode.B: "Mode B 导演控趋势 + 扰动",
+    ChannelMode.C: "Mode C 导演全手动",
+}

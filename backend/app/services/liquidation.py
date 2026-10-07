@@ -54,6 +54,11 @@ from app.models.base import RooftopReason, SettlementReason
 from app.models.position import Position
 from app.models.rooftop import RooftopRecord
 from app.models.user import User
+from app.services.achievement import (
+    EVENT_LIQUIDATION,
+    EVENT_ROOFTOP,
+    safe_check_achievements,
+)
 from app.services.position import (
     CloseResult,
     calc_margin_ratio,
@@ -269,6 +274,35 @@ async def finalize_liquidation(
             user,
             total_assets=action.total_assets,
             total_debt=action.total_debt,
+        )
+
+    # ---- 成就判定（爆仓 / 天台类）----
+    # 只在这一处挂钩：爆仓强平（liquidate）与贷款逾期强平（force_liquidate_for_loan）
+    # 都走 finalize_liquidation，因此两条路径的成就判定完全一致，不会漏也不会重。
+    # ⚠️ 成就失败不影响强平（safe_check_achievements 内部已兜住异常）。
+    await safe_check_achievements(
+        session,
+        user,
+        EVENT_LIQUIDATION,
+        {
+            "pnl": result.total_pnl,
+            "balance": user.balance,
+            "closed_count": len(result.closed),
+            "is_insolvent": result.is_insolvent,
+            "action_code": action.code,
+        },
+    )
+    if action.code == "rooftop":
+        # 天台是独立事件：rooftop 类成就（天台见 / 上天台（进阶））由它驱动
+        await safe_check_achievements(
+            session,
+            user,
+            EVENT_ROOFTOP,
+            {
+                "balance": user.balance,
+                "total_assets": action.total_assets,
+                "total_debt": action.total_debt,
+            },
         )
 
     return result

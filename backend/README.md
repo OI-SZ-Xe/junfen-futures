@@ -312,7 +312,177 @@ railway run python -m scripts.seed_data
 
 ---
 
-## 五、目录结构
+## 五、贷款与成就
+
+### 5.1 贷款规则（`services/loan.py`）
+
+| 规则 | 值 | 说明 |
+| :--- | :--- | :--- |
+| 借款上限 | 200000 | `LOAN_MAX` |
+| 同时笔数 | **最多 1 笔**未结清 | 必须还完才能再借，否则 409 `LOAN_ALREADY_ACTIVE` |
+| 计息周期 | 每 30 秒一期（`LOAN_INTEREST_INTERVAL_S`） | —— |
+| 利率 | 每期 5% **单利**（`LOAN_INTEREST_RATE`） | 不是复利：后续期数不再对本金产生的利息计息 |
+| **计息基数** | **剩余未还本金 `remaining`** | ✅ 已确认。利息 = `remaining × 5% × 已过期数` |
+| 大额门槛 | 借款 > 100000 必须 1 小时内还清 | `LOAN_DUE_THRESHOLD` / `LOAN_DUE_SECONDS`；**恰好 100000 不算大额** |
+| 还款顺序 | **先本金，后利息** | 本金归零即结清，未付利息冻结（不再追讨） |
+| 逾期 | 强制平仓**全部**持仓；仍资不抵债 → 上天台 | 逾期强平每笔只执行一次（幂等保护） |
+
+**利息是「重算」而不是「累加」**：每次都用 `remaining × 5% × 期数` 直接覆盖 `loan.interest`。
+好处是定时任务重跑、补跑、服务器重启后补算，结果**完全一致**（幂等），不会多收利息。
+本金归零后 `calculate_interest` 直接返回冻结值，不再增长。
+
+**计息口径只有一份**：`services/loan.compute_interest`。API 查状态、定时任务、还款时**都调它**，
+因此「前端显示应付多少」与「还款实际扣多少」永远一致 —— 不会出现「显示 100 实扣 110」。
+
+```bash
+# REST 接口
+POST /api/loan/borrow   { "amount": 120000 }   → 201（响应含 unlock 的成就）
+POST /api/loan/repay    { "amount": 120000 }   → 200（含本金/利息拆分与冻结利息）
+GET  /api/loan/status                          → 当前贷款 + 按此刻重算的利息 + 剩余期限
+```
+
+本地用 SQLite 就能全流程验证（见 `tests/test_loan.py`）：
+
+```bash
+pytest tests/test_loan.py -q          # 48 个用例：公式 / 借款 / 还款 / 逾期
+```
+
+### 5.2 成就系统（`services/achievement.py`）
+
+42 条成就，八类：新手村 5 / 资金 6 / 连续 5 / 布吉天台 3 / 杠杆 5 / 贷款 5 / 隐藏 8 / 拍摄彩蛋 5。
+
+**判定由业务事件驱动** —— 四个写路径在动作完成后调 `safe_check_achievements`：
+
+| 写路径 | 事件 | 覆盖的成就 |
+| :--- | :--- | :--- |
+| `services/trade.place_order` | `leverage` | 小赌怡情(10×) / 大赌伤身(100×) / 梭哈(1000×) |
+| `services/position.close_position` | `settlement` | 韭菜的自我修养 / 一夜暴富 / 十连跪 / 杠杆拉满… |
+| `services/liquidation.finalize_liquidation` | `liquidation` + `rooftop` | 第一滴血 / 天台见 / 上天台（进阶） |
+| `services/loan.borrow` / `repay` | `loan` / `repay` | 花呗少年（进阶）/ 1 小时极限 / 利息滚雪球 / 事到如今，最对不起的就是家人 |
+
+三个设计要点：
+
+1. **判定是纯函数**：`check_trigger(trigger, event, context)` 不碰数据库，
+   因此 42 条成就的判定可以逐条单测（`tests/test_achievement.py` 对每条都给了
+   「应命中」与「空数据不命中」两组断言）。
+2. **绝不抛异常**：成就挂在交易热路径上，出任何问题都不能让「单下成了但报错回滚」。
+   失败只在日志里留痕。
+3. **未知 trigger.type 记 warning**：库里若出现代码不认识的触发条件，该成就永远解不开 ——
+   这是静默故障，必须留痕（每类型每进程只警告一次，避免刷屏）。
+
+成就定义在 `app/constants.py`（代码侧唯一来源），数据库 `achievements` 表是它的落库副本，
+由 `python -m scripts.seed_data` 灌入。**新增成就后要重跑 seed**，否则该成就会因为库中无对应行而无法解锁
+（日志里会提示）。
+
+```bash
+GET /api/achievement/list       # 定义 + 我的解锁状态（未解锁的隐藏成就不展示，只计数）
+GET /api/achievement/unlocked   # 我已解锁的成就（按时间倒序）
+```
+
+---
+
+## 六、频道与导演控制台（Mode B / C）
+
+Mode A 是全局沙盒，**不需要频道**。频道是 Mode B / C 的载体：一个导演带若干玩家，
+每个频道一条独立行情。
+
+### 6.1 频道路由（`api/channel.py`）
+
+| 方法 | 路径 | 权限 | 说明 |
+| :--- | :--- | :--- | :--- |
+| POST | `/api/channel/create` | 导演 | 创建频道（仅 B / C），状态 `waiting`，返回 **6 位邀请码** |
+| POST | `/api/channel/join` | 玩家 | 凭邀请码加入，**大小写不敏感**，默认角色 `trader` |
+| GET | `/api/channel/mine` | 登录 | 导演看自己创建的、玩家看自己加入的 |
+| GET | `/api/channel/{id}` | 成员/导演 | 频道详情（玩家视角，**不含邀请码**） |
+| GET | `/api/channel/{id}/players` | 成员/导演 | 玩家列表（余额/权益/浮盈/持仓数/在线） |
+| POST | `/api/channel/{id}/leave` | 成员 | 离开并**平掉本频道全部持仓** |
+
+邀请码要点：
+
+* 6 位、字母数字混合，**排除易混淆字符**（`0 O 1 I L`）——这是要念给同学听、手抄在黑板上的码
+* 库里统一存大写，匹配时把输入转大写；额外容忍空格与连字符（`AB-12CD` 也能进）
+* 用 `secrets` 生成（邀请码是访问凭据，`random` 可被预测）
+
+### 6.2 导演路由（`api/director.py`）
+
+| 方法 | 路径 | 二次验证 | 说明 |
+| :--- | :--- | :---: | :--- |
+| POST | `/api/director/price` | — | 手动改价（Mode C 主要用） |
+| POST | `/api/director/event` | — | 触发事件（quiz / monthly / final / adaptive / black_swan；也可自定义 symbols + magnitude） |
+| POST | `/api/director/pin` | — | **插针**，幅度 ±100%，默认 `shift_path=True` |
+| POST | `/api/director/liquidate` | ✅ | 强平指定账户 |
+| POST | `/api/director/balance` | ✅ | 修改玩家资金（正加负减） |
+| POST | `/api/director/announce` | — | 广播公告 |
+| POST | `/api/director/start` `/pause` `/resume` `/end` | — | 频道状态切换 |
+| POST | `/api/director/kick` | — | 踢出玩家（断开 WS + 删成员 + 默认平仓） |
+| GET | `/api/director/logs` | — | 导演操作日志（排查「这一针是谁插的」） |
+
+**敏感操作二次验证**：强平与改资金会直接改变玩家的钱，一次误点就能毁掉整场游戏。
+因此这两个接口要求在 body 里再传一次登录密码：
+
+```json
+POST /api/director/liquidate
+{ "channel_id": 1, "user_id": 5, "confirm_password": "你的登录密码" }
+```
+
+密码错误 → **403**（不是 401：用户已登录，只是这次操作授权不足）。
+密码**绝不写进日志**（日志会被导出排查）。
+
+### 6.3 频道行情与 Mode A 是两套独立价格
+
+这是本项目最容易写错、也最难事后发现的地方：
+
+| | Mode A（全局） | 频道（Mode B / C） |
+| :--- | :--- | :--- |
+| 存储 | `market._PRICE_MIRROR` | `market._CHANNEL_PRICE_MIRROR[channel_id]` |
+| 推进者 | `tasks/tick_task.py`（500ms） | `tasks/channel_tick_task.py`（500ms） |
+| 读取 | `get_current_price(symbol)` | `get_current_price(symbol, channel_id)` |
+
+`get_current_price(symbol, channel_id)` 的解析规则：**频道有该品种价格就用频道价，
+否则回退全局价**；不传 `channel_id` 时行为与以前完全一致（向后兼容）。
+
+玩家在频道里的浮动盈亏、平仓价、玩家列表里的权益，**全部按频道价计算** ——
+否则会出现「导演把 MAT 拉到 3.00，玩家的仓却说没亏」。
+
+### 6.4 Mode B / C 的引擎注册表（`services/channel_engine.py`）
+
+设计文档 13.1 里有 `get_channel_engine(channel_id)`，但项目里从来没有这个函数
+（`ModeBEngine` / `ModeCEngine` 只被定义、从未被实例化）。本模块补上：
+
+* 创建频道时按 `channel.mode` 建引擎（`B → ModeBEngine`，`C → ModeCEngine`）
+* 频道状态缓存在内存（由 start/pause/resume/end 同步维护），tick 热路径**不查库**
+* `tick_all_running()` 每 500ms 推进所有 `running` 频道并广播
+
+> **Mode B 的价格会自己漂移**（导演拖的目标路径 + 随机扰动 + 均值回归），
+> 这正是它的玩法；**Mode C 的 tick 不产生任何变化**（全靠导演手动改价）。
+
+两个模式下 `set_price` 语义一致：Mode B 引擎本来没有 `set_price`（它是路径模型），
+所以 Mode B 下实现为「插针到目标价 + 同步平移路径」—— 否则价格会立刻被均值回归拉走。
+
+### 6.5 插针会解锁「插针受害者」
+
+`POST /api/director/pin` 之后会**立即**对该频道玩家跑一次爆仓巡检：
+
+```python
+POST /api/director/pin
+{ "channel_id": 1, "symbol": "MAT", "pct": -0.20 }   # 砸低 20%
+→ { "ok": true, "detail": { "liquidated_user_ids": [5], ... } }
+```
+
+被这一针打死的玩家会解锁成就 `insert_victim`（「插针受害者」）。
+这也是「插针导致爆仓」这个标记的**唯一来源**：
+交给周期性 tick 巡检也能发现爆仓，但那时已经分不清是不是插针造成的。
+
+### 6.6 本地验证
+
+```bash
+pytest tests/test_api_channel.py tests/test_api_director.py -q
+# 40 + 79 个用例：创建/加入/离开/权限隔离/改价/事件/插针/强平/二次验证/状态流转/踢人
+```
+
+---
+
+## 七、目录结构
 
 ```
 backend/
@@ -326,7 +496,8 @@ backend/
 │   ├── core/                   # 配置、数据库、Redis、安全、异常、日志、熔断、SQLite 兼容
 │   ├── models/                 # SQLAlchemy 2.0 模型（16 张表）
 │   ├── schemas/                # Pydantic 模型（含 WebSocket 消息协议）
-│   ├── services/               # 业务服务（engine / market / trade / position / liquidation / 等）
+│   ├── services/               # 业务服务（engine / market / trade / position / liquidation /
+│   │                          #   loan / achievement / dividend / broadcast / channel_engine）
 │   ├── tasks/                  # 定时任务（tick / event / dividend / loan / health / presence）
 │   ├── ws/                     # WebSocket（manager / deps / game / channel / director）
 │   └── main.py                 # FastAPI 入口
@@ -338,7 +509,7 @@ backend/
 
 ---
 
-## 六、可选：Docker Compose（本地想用真 PG / Redis 时）
+## 八、可选：Docker Compose（本地想用真 PG / Redis 时）
 
 ```bash
 cd ..            # 回到项目根
@@ -350,7 +521,7 @@ docker compose exec backend alembic upgrade head
 
 ---
 
-## 七、测试
+## 九、测试
 
 ```bash
 pytest -q                                    # 全部
@@ -370,10 +541,15 @@ pytest --junitxml=report.xml                 # 生成 JUnit 报告（CI 用）
 | `test_tasks_degraded.py` | DB/Redis 熔断、快速失败、日志降噪、API 503 |
 | `test_ws.py` | WS 信封、连接管理、断线冻结、三个端点 |
 | `test_migration.py` | 迁移源码静态校验 + 两条建表路径 schema 一致 + 回滚 |
+| `test_seed_data.py` | 42 条成就定义、幂等灌库、`--reset`、dry-run、CLI 退出码 |
+| `test_loan.py` | 计息公式（P2 口径）、借款校验、还款顺序与冻结、逾期强平 |
+| `test_achievement.py` | 42 条 trigger 逐条判定、幂等解锁、未知类型告警、降级 |
+| `test_api_channel.py` | 创建/加入/详情/玩家列表/离开 + 邀请码与权限校验 |
+| `test_api_director.py` | 改价/事件/插针/强平/改资金/状态/踢人 + 二次验证 + 价格隔离 |
 
 ---
 
-## 八、常见问题
+## 十、常见问题
 
 **Q：本地没装 PostgreSQL，`uvicorn` 能起来吗？**
 能。依赖缺失时开发环境**只记日志继续启动**（生产环境则直接启动失败）。`/health` 会返回
@@ -393,3 +569,28 @@ pytest --junitxml=report.xml                 # 生成 JUnit 报告（CI 用）
 **Q：`ENABLE_SCHEDULER=false` 有什么用？**
 ① 单元测试（不让后台任务偷改数据库）；② 多副本部署（只让一个副本推行情，
 其余设 false，避免价格被重复推进）。
+
+**Q：为什么借款后马上还款，利息是 0？**
+因为计息周期是 30 秒：未满一期不计息（`floor(已过秒数 ÷ 30)`）。这与「每 30 秒 5% 单利」的定义一致，
+也让「借了立刻还」不额外收费。
+
+**Q：`GET /api/loan/status` 的利息和我上次看到的不一样？**
+它按**查询时刻**重算（定时任务每 30 秒才写库一次）。这样做是为了让玩家看到的数字与实际扣款一致
+—— 三处（查询/任务/还款）共用同一个 `compute_interest`。
+
+**Q：我改了频道价格，为什么 Mode A 的行情没变？**
+这是设计如此，不是 bug。Mode A 与频道（Mode B/C）是**两套独立行情**：
+`market._PRICE_MIRROR`（全局）与 `market._CHANNEL_PRICE_MIRROR[channel_id]`。
+若导演改价能影响全局，Mode A 的随机游走会与导演的手动改价互相覆盖
+（导演改完 500ms 就被 tick 任务改回去）。
+
+**Q：导演踢了人，但那个人还能收到消息？**
+检查是否走了 `manager.kick_user()`。它内部走 `_shutdown`（停 writer 任务 + 关 socket）。
+若只从连接表里删掉结构，客户端 socket 会一直挂着直到超时 —— 表现就是「踢了但还在收」。
+踢人的关闭码是 **4005**，前端应据此提示「已被移出频道」且**不自动重连**
+（归入 4008/4009 会自动重连，然后被反复踢）。
+
+**Q：为什么 `POST /api/director/liquidate` 要我再输一次密码？**
+因为强平会直接改变玩家的钱。`/liquidate` 与 `/balance` 是仅有的两个敏感接口，
+都需要 `confirm_password`。密码错误返回 403，且**状态完全不变**
+（有用例专门验证「验证失败时持仓与余额原封不动」）。

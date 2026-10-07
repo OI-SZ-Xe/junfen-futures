@@ -51,6 +51,7 @@ __all__ = [
     "WS_CLOSE_AUTH_FAILED",
     "WS_CLOSE_FORBIDDEN",
     "WS_CLOSE_NOT_FOUND",
+    "WS_CLOSE_KICKED",
     "WS_CLOSE_SLOW_CONSUMER",
     "WS_CLOSE_REPLACED",
     "WS_CLOSE_UNAVAILABLE",
@@ -100,6 +101,12 @@ WS_CLOSE_UNAVAILABLE: int = 1013     # 服务暂时不可用（标准码）→ �
 WS_CLOSE_AUTH_FAILED: int = 4001     # 认证失败（文档 12.2 伪代码用的就是 4001）
 WS_CLOSE_FORBIDDEN: int = 4003       # 已认证但无权限（非频道成员 / 非导演）
 WS_CLOSE_NOT_FOUND: int = 4004       # 频道不存在
+# 被踢出（导演控制台强制下线）。
+# 选 4005：紧跟在 4001/4003/4004 这组「认证与权限」语义之后，
+# 与 4008/4009（慢消费者/被顶替）这两个「连接层原因」区分开。
+# 前端据此弹「你已被导演移出频道」而**不**自动重连
+# （若归入 4008/4009 会自动重连，然后被反复踢，形成重连风暴）。
+WS_CLOSE_KICKED: int = 4005
 WS_CLOSE_SLOW_CONSUMER: int = 4008   # 客户端消费过慢，发送队列已满
 WS_CLOSE_REPLACED: int = 4009        # 同一账号在同一频道重复连接（新连接顶掉旧连接）
 

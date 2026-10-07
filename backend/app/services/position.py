@@ -46,6 +46,7 @@ from app.models.position import Position
 from app.models.settlement import Settlement
 from app.models.user import User
 from app.services import market
+from app.services.achievement import EVENT_SETTLEMENT, safe_check_achievements
 from app.services.engine.base import to_decimal
 
 __all__ = [
@@ -53,6 +54,7 @@ __all__ = [
     "MONEY_QUANT",
     "MIN_QUANTITY",
     "money",
+    "pnl_ratio",
     "fee_rate",
     "maintenance_margin",
     "now_utc",
@@ -103,6 +105,22 @@ def money(value: Any) -> Decimal:
     return to_decimal(value).quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
 
+def pnl_ratio(pnl: Any, base: Any) -> Decimal:
+    """单笔盈利率（正/负）：pnl ÷ base，base 为本次平仓释放的保证金。
+
+    为什么用**保证金**做分母而不是名义价值：
+      杠杆玩家的真实收益率是按保证金算的 —— 100 倍杠杆下价格波动 0.5%
+      就是翻倍。若用名义价值作分母，则再高的杠杆也只得 0.5%，
+      「一夜暴富（单笔 +100%）」这类成就永远解不开。
+
+    :return: 有符号的比例（0.5 = +50%，-0.5 = -50%）；base ≤ 0 时返回 0
+    """
+    base_amount = money(base)
+    if base_amount <= 0:
+        return Decimal("0.0000")
+    return (money(pnl) / base_amount).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
 def fee_rate() -> Decimal:
     """手续费率（成交金额的 0.01%）。
 
@@ -119,7 +137,6 @@ def maintenance_margin() -> Decimal:
 
 def now_utc() -> datetime:
     """当前时间：**naive UTC**。
-
     为什么不是 datetime.now(timezone.utc)（带时区）：
     模型层的时间列统一是 DateTime（TIMESTAMP WITHOUT TIME ZONE，见设计文档 DDL），
     PostgreSQL 不会存时区。写入带时区的 datetime 会被 asyncpg 拒绝或隐式丢弃时区，
@@ -153,12 +170,15 @@ def clear_price_cache() -> None:
     market.clear_price_cache()
 
 
-def get_current_price(symbol: str) -> Decimal:
+def get_current_price(symbol: str, channel_id: Optional[int] = None) -> Decimal:
     """取某品种当前价格（同步，读 market 的内存镜像）。
 
+    :param channel_id: 频道 ID。传了就**优先**用该频道的行情（Mode B/C），
+        该频道没有这个品种的价格时回退到全局行情（Mode A）。
+        不传（默认）则与改动前行为完全一致 —— 这是向后兼容的关键。
     :raises SymbolNotFoundError: 品种代码不存在
     """
-    return market.get_current_price(symbol)
+    return market.get_current_price(symbol, channel_id)
 
 
 def price_overrides() -> Dict[str, Decimal]:
@@ -217,9 +237,19 @@ def pnl_for_quantity(position: Position, current_price: Any, quantity: Any = Non
 def unrealized_pnl(position: Position, current_price: Any = None) -> Decimal:
     """单个持仓的浮动盈亏（设计文档 9.1）。
 
-    :param current_price: 当前价；None 表示自动取 get_current_price(symbol)
+    :param current_price: 当前价；None 表示自动取 get_current_price(symbol, 持仓所属频道)
+
+    ⚠️ 为什么要把 position.channel_id 传下去：
+      Mode B/C 频道的行情是**每个频道独立**的（导演控制自己频道的价）。
+      如果这里不传 channel_id，频道玩家的浮动盈亏会拿 Mode A 的全局价来算，
+      导致「导演把 MAT 拉到 3.00，玩家的仓却说没亏」这种荒谬结果。
+      Mode A 持仓的 channel_id 为 None，此时行为与改动前完全一致。
     """
-    price = get_current_price(position.symbol) if current_price is None else to_decimal(current_price)
+    price = (
+        get_current_price(position.symbol, position.channel_id)
+        if current_price is None
+        else to_decimal(current_price)
+    )
     return pnl_for_quantity(position, price)
 
 
@@ -369,7 +399,8 @@ async def close_position(
         raise InvalidQuantityError(f"平仓数量 {qty} 超过持仓数量 {position.quantity}")
 
     # ---- 3. 取平仓价：一次快照，后续全部沿用（避免同一笔平仓用到两个不同价格）----
-    close_price = get_current_price(position.symbol)
+    # 传入持仓所属频道：Mode B/C 用频道行情，Mode A（channel_id 为 None）用全局行情
+    close_price = get_current_price(position.symbol, position.channel_id)
 
     # ---- 4. 盈亏与手续费 ----
     # pnl 不含手续费（文字版 6.3：手续费不计入盈亏，单独显示）
@@ -423,6 +454,31 @@ async def close_position(
 
     # flush 而非 commit：让 settlement 拿到 id，事务提交交给调用方
     await session.flush()
+
+    # ---- 10. 成就判定（盈亏 / 连续 / 杠杆类：韭菜的自我修养、十连跪、杠杆拉满等）----
+    # 为什么挂在 position 层：平仓是唯一产生「已实现盈亏」的地方，
+    # 而 loss_pct / profit_pct / leverage_win / leverage_loss 都依赖这个数字。
+    # ⚠️ 成就失败不影响平仓（safe_check_achievements 内部已兜住异常）。
+    await safe_check_achievements(
+        session,
+        user,
+        EVENT_SETTLEMENT,
+        {
+            "pnl": pnl,
+            # 盈利比例 / 亏损比例（正数，相对**本次平仓释放的保证金**计算）：
+            #   用保证金做分母而不是名义价值，理由见 pnl_ratio() 的 docstring。
+            #   gain=True 取盈利侧，gain=False 取亏损侧（取绝对值，保证是正数）。
+            "profit_pct": max(pnl_ratio(pnl, released_margin), Decimal("0.0000")),
+            "loss_pct": max(-pnl_ratio(pnl, released_margin), Decimal("0.0000")),
+            "leverage": position.leverage,
+            "balance": user.balance,
+            "symbol": position.symbol,
+            "side": side_value,
+            "reason": reason_value,
+            "is_full_close": is_full_close,
+            "position_id": position.id,
+        },
+    )
 
     return CloseResult(
         position_id=position.id,

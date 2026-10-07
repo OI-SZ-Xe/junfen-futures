@@ -1,0 +1,649 @@
+# 文件路径: backend/app/api/channel.py
+# 用途: 频道路由 —— 创建 / 加入 / 详情 / 玩家列表 / 离开。
+#
+# 设计说明（设计文档 11 频道系统 / 16.5 频道接口）
+# ------------------------------------------------------------------
+# 【权限矩阵（设计文档 4.3 / 11.7）】
+#   创建频道  → 仅 director / super_director（玩家不能自己开频道）
+#   加入频道  → 任意已注册玩家（凭邀请码），导演不能加入自己的频道
+#   查看详情  → 本频道成员 / 该频道导演 / 超级导演
+#   玩家列表  → 同上（观察者也能看他人盈亏，但**不能看他人持仓**）
+#   离开频道  → 成员本人（导演请用 /api/director/end 结束频道）
+#
+# 【离开频道为什么要平仓（设计文档 11.5）】
+#   频道的账户是场景内的：玩家走了，他的仓位还挂在这个频道的行情上，
+#   谁来管？爆仓了算谁的？因此离开时必须把**本频道**的持仓全部平掉，
+#   而不是留着不管（留着会造成「幽灵仓位」，反复参与保证金率计算）。
+#   注意只平**本频道**的仓：玩家在 Mode A 或其它频道的仓不受影响。
+#
+# 【邀请码的生成与大小写】
+#   6 位，字母数字混合，但**排除易混淆字符**（0/O、1/I/L）——
+#   这是要念给同班同学听、或手抄在黑板上的码，
+#   把 O 和 0 混在一起会让「输对了却进不去」变成高频投诉。
+#   库里统一存大写，匹配时把输入转大写（大小写不敏感，用户确认规则）。
+#
+# 【事务边界】
+#   与其它模块一致：本层负责 commit，服务逻辑（平仓等）只 flush。
+#   离开频道 = 平多笔仓 + 删成员记录，必须整体原子提交。
+
+from __future__ import annotations
+
+import logging
+import secrets
+from typing import Dict, List, Optional, Sequence
+
+from fastapi import APIRouter, status
+from sqlalchemy import delete, func, select
+
+from app.api.deps import CurrentUser, DbSession
+from app.core.config import get_settings
+from app.core.exceptions import (
+    AppException,
+    ChannelJoinFailedError,
+    ChannelNotFoundError,
+    ErrorCode,
+    PermissionDeniedError,
+)
+from app.models.base import ChannelMemberRole, ChannelMode, ChannelStatus, PositionStatus, UserRole
+from app.models.channel import Channel, ChannelMember
+from app.models.position import Position
+from app.models.user import User
+from app.schemas.channel import (
+    ChannelCreateRequest,
+    ChannelJoinRequest,
+    ChannelLeaveResponse,
+    ChannelListResponse,
+    ChannelOut,
+    ChannelPlayerOut,
+    ChannelPlayersResponse,
+    ChannelPlayOut,
+)
+from app.services import channel_engine
+from app.services.liquidation import sort_by_loss_desc
+from app.services.position import (
+    account_equity,
+    close_position,
+    money,
+    total_margin,
+    total_unrealized_pnl,
+)
+from app.ws.manager import manager
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+router = APIRouter(prefix="/channel", tags=["频道"])
+
+#: 邀请码字符表：去掉易混淆的 0 O 1 I L 与易读错的符号
+INVITE_ALPHABET: str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+INVITE_CODE_LENGTH: int = 6
+
+
+# ===========================================================================
+# 工具
+# ===========================================================================
+def generate_invite_code(length: int = INVITE_CODE_LENGTH) -> str:
+    """生成邀请码（默认 6 位，大写）。
+
+    用 `secrets` 而不是 `random`：
+    邀请码决定「谁能进这个房间」，属于访问凭据。`random` 是可预测的伪随机
+    （Mersenne Twister），拿到若干历史码就能推出后续码 ——
+    对校园模拟游戏风险有限，但这是零成本的正确做法。
+    """
+    return "".join(secrets.choice(INVITE_ALPHABET) for _ in range(length))
+
+
+async def _generate_unique_invite_code(session: DbSession, max_attempts: int = 20) -> str:
+    """生成一个库中不存在的邀请码。
+
+    6 位、31 个字符 → 约 8.9 亿种组合，撞码概率极低；
+    但 `invite_code` 有唯一索引，真撞上会在 flush 时抛 IntegrityError，
+    对用户表现为 500。这里主动重试几次，把「运气问题」变成「不可能发生的重试」。
+    """
+    for _ in range(max_attempts):
+        code = generate_invite_code()
+        existing = (
+            await session.execute(select(Channel.id).where(Channel.invite_code == code))
+        ).scalars().first()
+        if existing is None:
+            return code
+
+    # 连续 20 次都撞码：只可能是邀请码池被写脏（例如历史数据都是同一个码）
+    raise AppException(
+        "生成邀请码失败，请稍后重试",
+        code=ErrorCode.INTERNAL_ERROR,
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
+
+
+async def _get_channel_or_404(session: DbSession, channel_id: int) -> Channel:
+    """取频道，不存在则 404。"""
+    channel = await session.get(Channel, int(channel_id))
+    if channel is None:
+        raise ChannelNotFoundError(
+            f"频道 {channel_id} 不存在", detail={"channel_id": channel_id}
+        )
+    return channel
+
+
+def _is_director_of(user: User, channel: Channel) -> bool:
+    """该用户是否是此频道的导演（超级导演也算）。"""
+    if user.role == UserRole.SUPER_DIRECTOR:
+        return True
+    return user.role == UserRole.DIRECTOR and channel.director_id == user.id
+
+
+async def _require_channel_access(session: DbSession, user: User, channel: Channel) -> None:
+    """校验「该用户可以查看这个频道」（导演 / 超级导演 / 成员）。
+
+    :raises PermissionDeniedError: 三者都不是
+    """
+    if _is_director_of(user, channel):
+        return
+
+    member = (
+        await session.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel.id,
+                ChannelMember.user_id == user.id,
+            )
+        )
+    ).scalars().first()
+    if member is None:
+        raise PermissionDeniedError(
+            "你不是该频道的成员",
+            detail={"channel_id": channel.id},
+        )
+
+
+async def _member_roles(session: DbSession, channel_id: int) -> Dict[int, ChannelMemberRole]:
+    """channel_id → {user_id: role}（一次查询，避免 N+1）。"""
+    rows = (
+        await session.execute(
+            select(ChannelMember.user_id, ChannelMember.role).where(
+                ChannelMember.channel_id == channel_id
+            )
+        )
+    ).all()
+    return {int(user_id): role for user_id, role in rows}
+
+
+async def _player_count(session: DbSession, channel_id: int) -> int:
+    """频道已加入的玩家数。"""
+    return int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(ChannelMember)
+                .where(ChannelMember.channel_id == channel_id)
+            )
+        ).scalar_one()
+    )
+
+
+def _online_user_ids(channel_id: int) -> set[int]:
+    """当前在该频道有 WebSocket 连接的用户 ID 集合。"""
+    return {conn.user_id for conn in manager.connections_in_channel(channel_id)}
+
+
+def _to_channel_out(channel: Channel, *, player_count: int = 0, online_count: int = 0) -> ChannelOut:
+    """ORM → 导演视角的 ChannelOut（含邀请码）。"""
+    return ChannelOut(
+        id=channel.id,
+        name=channel.name,
+        mode=channel.mode,
+        status=channel.status,
+        invite_code=channel.invite_code,
+        director_id=channel.director_id,
+        initial_fund=money(channel.initial_fund),
+        player_count=player_count,
+        online_count=online_count,
+        created_at=channel.created_at,
+        ended_at=channel.ended_at,
+    )
+
+
+def _to_play_out(
+    channel: Channel,
+    *,
+    member_role: Optional[ChannelMemberRole],
+    player_count: int = 0,
+    online_count: int = 0,
+) -> ChannelPlayOut:
+    """ORM → 玩家视角的 ChannelPlayOut（**不含邀请码**）。"""
+    return ChannelPlayOut(
+        id=channel.id,
+        name=channel.name,
+        mode=channel.mode,
+        status=channel.status,
+        initial_fund=money(channel.initial_fund),
+        player_count=player_count,
+        online_count=online_count,
+        can_trade=channel.status == ChannelStatus.RUNNING,
+        member_role=member_role,
+        created_at=channel.created_at,
+        ended_at=channel.ended_at,
+    )
+
+
+# ===========================================================================
+# 创建频道
+# ===========================================================================
+@router.post(
+    "/create",
+    response_model=ChannelOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="创建频道（导演）",
+    description=(
+        "导演创建一个 Mode B / Mode C 频道，状态为 waiting，返回 6 位邀请码。"
+        "Mode A 是全局沙盒，不需要也不能创建频道。"
+    ),
+)
+async def create_channel(
+    payload: ChannelCreateRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelOut:
+    """创建频道（设计文档 11.2）。
+
+    :raises PermissionDeniedError: 非导演 / 非超级导演
+    """
+    if user.role not in (UserRole.DIRECTOR, UserRole.SUPER_DIRECTOR):
+        raise PermissionDeniedError(
+            "只有导演可以创建频道",
+            detail={"role": getattr(user.role, "value", str(user.role))},
+        )
+
+    invite_code = await _generate_unique_invite_code(session)
+    fund = money(payload.initial_fund if payload.initial_fund is not None else settings.INITIAL_BALANCE)
+
+    channel = Channel(
+        director_id=user.id,
+        name=payload.name,
+        mode=payload.mode,
+        invite_code=invite_code,
+        status=ChannelStatus.WAITING,
+        initial_fund=fund,
+    )
+    session.add(channel)
+    await session.flush()  # 取到 channel.id
+
+    # 立即建引擎：让导演创建后就能改价/预览行情，不必等第一个玩家进来。
+    # Mode C 引擎初始价即各品种初始价（导演全手动，所以「还没改价」就是初始价）。
+    await channel_engine.ensure_engine(session, channel)
+    channel_engine.publish_prices(channel.id)
+    await session.commit()
+
+    logger.info(
+        "导演 %s 创建频道 %s（%s，Mode %s，初始资金 %s，邀请码 %s）",
+        user.id,
+        channel.id,
+        channel.name,
+        channel.mode.value if isinstance(channel.mode, ChannelMode) else channel.mode,
+        fund,
+        invite_code,
+    )
+
+    return _to_channel_out(channel, player_count=0, online_count=0)
+
+
+# ===========================================================================
+# 我的频道
+# ===========================================================================
+@router.get(
+    "/mine",
+    response_model=ChannelListResponse,
+    summary="我的频道",
+    description="导演返回自己创建的全部频道；玩家返回自己加入的频道。",
+)
+async def list_my_channels(
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelListResponse:
+    """我的频道列表。
+
+    ⚠️ 路由顺序注意：本接口必须声明在 `/{channel_id}` **之前**，
+    否则 `/channel/mine` 会先匹配到 `/{channel_id}`，
+    被解析成 channel_id="mine" → 422（数字解析失败）。
+    下面还有一条测试专门钉住这个顺序。
+    """
+    if user.role in (UserRole.DIRECTOR, UserRole.SUPER_DIRECTOR):
+        stmt = (
+            select(Channel)
+            .where(Channel.director_id == user.id)
+            .order_by(Channel.id.desc())
+        )
+    else:
+        # 玩家：join channel_members 拿到自己加入的频道
+        stmt = (
+            select(Channel)
+            .join(ChannelMember, ChannelMember.channel_id == Channel.id)
+            .where(ChannelMember.user_id == user.id)
+            .order_by(Channel.id.desc())
+        )
+
+    channels: Sequence[Channel] = (await session.execute(stmt)).scalars().all()
+    items: List[ChannelOut] = []
+    for channel in channels:
+        online = len(_online_user_ids(channel.id))
+        items.append(
+            _to_channel_out(
+                channel,
+                player_count=await _player_count(session, channel.id),
+                online_count=online,
+            )
+        )
+
+    return ChannelListResponse(channels=items, total=len(items))
+
+
+# ===========================================================================
+# 加入频道
+# ===========================================================================
+@router.post(
+    "/join",
+    response_model=ChannelPlayOut,
+    summary="加入频道（玩家）",
+    description=(
+        "凭 6 位邀请码加入频道（大小写不敏感），默认角色为 trader（交易者）。"
+        "频道已结束、或你已在频道内时会失败。"
+    ),
+)
+async def join_channel(
+    payload: ChannelJoinRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelPlayOut:
+    """玩家用邀请码加入频道（设计文档 11.3）。
+
+    :raises ChannelNotFoundError:   邀请码不存在
+    :raises ChannelJoinFailedError: 频道已结束 / 你已在频道内 / 你是该频道导演
+    """
+    code = payload.invite_code  # schema 里已转大写去空格
+
+    channel = (
+        await session.execute(select(Channel).where(Channel.invite_code == code))
+    ).scalars().first()
+    if channel is None:
+        # 提示里**回显玩家输入的码**，便于排查「抄错一位」这类问题；
+        # 但绝不下发「是否存在前缀匹配」之类的信息（那会变成邀请码枚举预言机）
+        raise ChannelNotFoundError(
+            f"邀请码 {code} 不存在",
+            detail={"invite_code": code},
+        )
+
+    # ---- 频道已结束 ----
+    if channel.status == ChannelStatus.ENDED:
+        raise ChannelJoinFailedError(
+            "该频道已结束，无法加入",
+            detail={"channel_id": channel.id, "status": channel.status.value},
+        )
+
+    # ---- 导演不能加入自己的频道 ----
+    #    导演身份记在 channels.director_id，不进 channel_members（见 models/channel.py）。
+    #    若放行，会出现同一人既是导演又是成员的混乱状态。
+    if channel.director_id == user.id:
+        raise ChannelJoinFailedError(
+            "你是该频道的导演，无需加入",
+            detail={"channel_id": channel.id},
+        )
+
+    # ---- 已在频道内 ----
+    existing = (
+        await session.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel.id,
+                ChannelMember.user_id == user.id,
+            )
+        )
+    ).scalars().first()
+    if existing is not None:
+        raise ChannelJoinFailedError(
+            "你已在该频道内",
+            detail={
+                "channel_id": channel.id,
+                "role": existing.role.value
+                if isinstance(existing.role, ChannelMemberRole)
+                else str(existing.role),
+            },
+        )
+
+    member = ChannelMember(
+        channel_id=channel.id,
+        user_id=user.id,
+        # 默认交易者（用户要求）；显式传 spectator 则成为观察者（设计文档 11.7）
+        role=payload.role or ChannelMemberRole.TRADER,
+    )
+    session.add(member)
+    await session.flush()
+    await session.commit()
+
+    logger.info("玩家 %s 加入频道 %s（role=%s）", user.id, channel.id, member.role)
+
+    return _to_play_out(
+        channel,
+        member_role=member.role,
+        player_count=await _player_count(session, channel.id),
+        online_count=len(_online_user_ids(channel.id)),
+    )
+
+
+# ===========================================================================
+# 频道详情
+# ===========================================================================
+@router.get(
+    "/{channel_id}",
+    response_model=ChannelPlayOut,
+    summary="频道详情",
+    description="本频道成员 / 该频道导演 / 超级导演可查看。玩家视角的返回**不含邀请码**。",
+)
+async def get_channel(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelPlayOut:
+    """频道详情。
+
+    返回的是**玩家视角**（无邀请码）：
+    即使调用者是导演，也请用 /api/channel/mine 拿含邀请码的列表
+    —— 一个接口只承担一种视角，前端不必写两套分支。
+    """
+    channel = await _get_channel_or_404(session, channel_id)
+    await _require_channel_access(session, user, channel)
+
+    member = (
+        await session.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel.id,
+                ChannelMember.user_id == user.id,
+            )
+        )
+    ).scalars().first()
+
+    return _to_play_out(
+        channel,
+        member_role=member.role if member is not None else None,
+        player_count=await _player_count(session, channel.id),
+        online_count=len(_online_user_ids(channel.id)),
+    )
+
+
+# ===========================================================================
+# 玩家列表
+# ===========================================================================
+@router.get(
+    "/{channel_id}/players",
+    response_model=ChannelPlayersResponse,
+    summary="频道玩家列表",
+    description=(
+        "含余额、权益、浮动盈亏、占用保证金、持仓数、在线状态。"
+        "按设计文档 11.7：观察者也能看他人**盈亏**，但看不到他人**持仓明细**。"
+    ),
+)
+async def list_players(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelPlayersResponse:
+    """频道玩家列表（导演控制台左侧面板的数据源）。"""
+    channel = await _get_channel_or_404(session, channel_id)
+    await _require_channel_access(session, user, channel)
+
+    members = (
+        await session.execute(
+            select(ChannelMember).where(ChannelMember.channel_id == channel.id)
+        )
+    ).scalars().all()
+
+    online_ids = _online_user_ids(channel.id)
+    players: List[ChannelPlayerOut] = []
+
+    for member in members:
+        player = await session.get(User, member.user_id)
+        if player is None:
+            continue  # 账号已删（外键 CASCADE 正常已清理，防御性跳过）
+
+        # 只统计**本频道**的持仓：频道账户是场景内的，不能把 Mode A 的仓也算进来
+        positions = (
+            await session.execute(
+                select(Position).where(
+                    Position.user_id == player.id,
+                    Position.channel_id == channel.id,
+                    Position.status == PositionStatus.OPEN,
+                )
+            )
+        ).scalars().all()
+
+        players.append(
+            ChannelPlayerOut(
+                user_id=player.id,
+                username=player.username,
+                role=member.role,
+                balance=money(player.balance),
+                equity=account_equity(player, positions),
+                unrealized_pnl=total_unrealized_pnl(positions),
+                margin_used=total_margin(positions),
+                position_count=len(positions),
+                is_online=player.id in online_ids,
+                frozen=bool(player.frozen),
+                joined_at=member.joined_at,
+            )
+        )
+
+    # 排序：在线优先 → 权益从高到低。导演最关心的就是「谁在线、谁快爆了」。
+    players.sort(key=lambda item: (not item.is_online, -float(item.equity)))
+
+    return ChannelPlayersResponse(
+        channel_id=channel.id,
+        players=players,
+        total=len(players),
+        online_count=sum(1 for item in players if item.is_online),
+    )
+
+
+# ===========================================================================
+# 离开频道
+# ===========================================================================
+@router.post(
+    "/{channel_id}/leave",
+    response_model=ChannelLeaveResponse,
+    summary="离开频道",
+    description=(
+        "离开并把**本频道**的持仓全部平掉（其它频道与 Mode A 的仓位不受影响）。"
+        "导演请使用 /api/director/end 结束频道，而不是离开。"
+    ),
+)
+async def leave_channel(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelLeaveResponse:
+    """离开频道（设计文档 11.5 → 平仓 + 清理成员记录）。
+
+    平仓顺序沿用强平的「亏损最大优先」：若一次平不完（例如异常中断），
+    先平掉最拖后腿的仓，风险敞口最小。
+    """
+    channel = await _get_channel_or_404(session, channel_id)
+
+    # 导演不能「离开」自己的频道，否则频道就变成无主孤儿了
+    if channel.director_id == user.id:
+        raise AppException(
+            "你是该频道的导演，请使用「结束频道」而不是离开",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"channel_id": channel.id},
+        )
+
+    member = (
+        await session.execute(
+            select(ChannelMember).where(
+                ChannelMember.channel_id == channel.id,
+                ChannelMember.user_id == user.id,
+            )
+        )
+    ).scalars().first()
+    if member is None:
+        raise PermissionDeniedError("你不在该频道内", detail={"channel_id": channel.id})
+
+    # ---- 1. 平掉本频道全部未平仓持仓 ----
+    positions = (
+        await session.execute(
+            select(Position).where(
+                Position.user_id == user.id,
+                Position.channel_id == channel.id,
+                Position.status == PositionStatus.OPEN,
+            )
+        )
+    ).scalars().all()
+
+    closed_count = 0
+    total_pnl = money(0)
+    total_fee = money(0)
+    for position in sort_by_loss_desc(positions):
+        if not position.is_open:
+            continue  # 前面几笔平仓可能已把它平掉（防御性）
+        result = await close_position(session, user, position)
+        closed_count += 1
+        total_pnl = money(total_pnl + result.pnl)
+        total_fee = money(total_fee + result.fee)
+
+    # ---- 2. 删除成员记录（复合主键，直接删）----
+    await session.execute(
+        delete(ChannelMember).where(
+            ChannelMember.channel_id == channel.id,
+            ChannelMember.user_id == user.id,
+        )
+    )
+    await session.flush()
+    await session.commit()
+
+    logger.info(
+        "玩家 %s 离开频道 %s：平仓 %d 笔，盈亏 %s，余额 %s",
+        user.id,
+        channel.id,
+        closed_count,
+        total_pnl,
+        user.balance,
+    )
+
+    return ChannelLeaveResponse(
+        ok=True,
+        channel_id=channel.id,
+        closed_count=closed_count,
+        total_pnl=total_pnl,
+        total_fee=total_fee,
+        balance_after=money(user.balance),
+        message=(
+            f"已离开频道，平掉 {closed_count} 笔持仓"
+            if closed_count
+            else "已离开频道（无持仓需要平仓）"
+        ),
+    )
+
+
+__all__ = [
+    "router",
+    "INVITE_ALPHABET",
+    "INVITE_CODE_LENGTH",
+    "generate_invite_code",
+]

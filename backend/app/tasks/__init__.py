@@ -1,15 +1,16 @@
 # 文件路径: backend/app/tasks/__init__.py
-# 用途: 后台任务包出口 —— 集中导出 6 类任务、调度器接口与统计对象，
+# 用途: 后台任务包出口 —— 集中导出 7 类任务、调度器接口与统计对象，
 #       让外部只需 `from app.tasks import ...` 而不必关心内部文件布局。
 #
 # 任务一览
 # ------------------------------------------------------------------
-#   tick_task.run_tick()              500ms  行情推进 + 限价单撮合 + 爆仓巡检 + 采样落库 + 广播
-#   event_task.run_event_check()      60s    事件调度（小测/月考/期末/适应性/黑天鹅）+ 新闻
-#   dividend_task.run_dividend_task() 300s   班级分红（5 分钟）与体育分红（10 分钟）
-#   loan_task.run_loan_task()         30s    贷款计息（逾期扫描按小时节流）
-#   health_task.run_health_probe()    30s    依赖恢复探针（熔断开启时主动探测 DB/Redis）
-#   ws.manager.sweep_offline_presence 15s    在线状态巡检（断线冻结资金 / 重连解冻）
+#   tick_task.run_tick()                500ms  行情推进 + 限价单撮合 + 爆仓巡检 + 采样落库 + 广播
+#   channel_tick_task.run_channel_tick() 500ms  推进所有 running 的 Mode B / Mode C 频道行情
+#   event_task.run_event_check()        60s    事件调度（小测/月考/期末/适应性/黑天鹅）+ 新闻
+#   dividend_task.run_dividend_task()   300s   班级分红（5 分钟）与体育分红（10 分钟）
+#   loan_task.run_loan_task()           30s    贷款计息（逾期扫描按小时节流）
+#   health_task.run_health_probe()      30s    依赖恢复探针（熔断开启时主动探测 DB/Redis）
+#   ws.manager.sweep_offline_presence   15s    在线状态巡检（断线冻结资金 / 重连解冻）
 #
 # 降级保护
 # ------------------------------------------------------------------
@@ -24,6 +25,7 @@
 
 from __future__ import annotations
 
+from app.tasks.channel_tick_task import ChannelTickStats, reset_channel_tick_state, run_channel_tick
 from app.tasks.dividend_task import (
     CLASS_INTERVAL_S,
     PE_INTERVAL_S,
@@ -46,6 +48,7 @@ from app.tasks.loan_task import (
 from app.tasks.scheduler import (
     DIVIDEND_CHECK_INTERVAL_S,
     EVENT_CHECK_INTERVAL_S,
+    JOB_CHANNEL_TICK,
     JOB_DIVIDEND,
     JOB_EVENT,
     JOB_HEALTH,
@@ -82,6 +85,7 @@ __all__ = [
     "get_scheduler",
     "reset_scheduler",
     "JOB_TICK",
+    "JOB_CHANNEL_TICK",
     "JOB_EVENT",
     "JOB_DIVIDEND",
     "JOB_LOAN",
@@ -103,6 +107,10 @@ __all__ = [
     "get_mode_a_engine",
     "reset_mode_a_engine",
     "TICK_DB_SAMPLE_EVERY",
+    # ---- 频道行情任务（Mode B / C）----
+    "run_channel_tick",
+    "ChannelTickStats",
+    "reset_channel_tick_state",
     # ---- 事件任务 ----
     "run_event_check",
     "EventOutcome",

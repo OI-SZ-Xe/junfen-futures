@@ -75,6 +75,11 @@ __all__ = [
     "clear_price_cache",
     "mirror_snapshot",
     "is_price_known",
+    # 频道价格（Mode B / C）
+    "get_channel_price",
+    "set_channel_prices_local",
+    "clear_channel_prices",
+    "known_channel_ids",
     # 异步写
     "update_price",
     "update_prices",
@@ -119,7 +124,25 @@ MAX_KLINE_LIMIT: int = KLINE_MAX_BARS
 # 内存镜像（同步读的唯一数据源）
 # ===========================================================================
 # 结构：symbol -> Decimal 最新价。进程级字典，写入方为 update_price(s) 与 refresh_from_redis。
+#
+# 这是 **Mode A（全局沙盒）** 的价格空间。
 _PRICE_MIRROR: Dict[str, Decimal] = {}
+
+# ---------------------------------------------------------------------------
+# 按频道的价格镜像（Mode B / Mode C）
+# ---------------------------------------------------------------------------
+# 为什么需要它：
+#   Mode B/C 的行情是**每个频道独立**的（文字版 4.4：频道内账户独立；
+#   设计文档 7.4/7.5：导演控制自己频道的价格）。
+#   若频道价格直接写进全局 _PRICE_MIRROR，就会与 Mode A 互相污染：
+#   某个导演把 MAT 改成 3.00，所有在 Mode A 玩的玩家行情也跟着变。
+#   因此频道价格单独一张表：channel_id -> {symbol: Decimal}。
+#
+# 解析规则（见 get_current_price）：
+#   传了 channel_id 且该频道有该品种的价格 → 用频道价
+#   否则（没传 / 频道没有该价） → 回退全局价
+#   这样 Mode A 的调用方（不传 channel_id）行为完全不变（向后兼容）。
+_CHANNEL_PRICE_MIRROR: Dict[int, Dict[str, Decimal]] = {}
 
 # K 线「读-改-写」的串行锁。
 # tick 任务虽是单写入者，但 API/事件任务也可能追加，读改写（LINDEX → LSET/RPUSH）
@@ -174,29 +197,106 @@ def _normalize_price(price: Any) -> Decimal:
 # ===========================================================================
 # 同步读（内存镜像）
 # ===========================================================================
-def get_current_price(symbol: str) -> Decimal:
+def get_current_price(symbol: str, channel_id: Optional[int] = None) -> Decimal:
     """取某品种当前价格（**同步**，读内存镜像）。
 
-    优先级：内存镜像 → 引擎初始价（兜底）。
-    镜像为空（如进程刚启动、尚未 refresh）时回退初始价，
-    保证任何时刻调用都不会抛异常、也不会返回 None。
+    优先级（用于支持 Mode B/C 的独立行情）：
+      1) 传了 channel_id 且该频道有该品种价格 → **频道价**
+      2) 全局镜像（Mode A 的行情）
+      3) 引擎初始价（兜底，保证任何时刻都不抛异常、不返回 None）
 
+    :param channel_id: 频道 ID；None（默认）表示 Mode A 全局行情。
+        注意 Mode A 的频道哨兵值 0 与 None 都表示「全局」，两者等价。
     :raises SymbolNotFoundError: 品种代码不存在
     """
     _require_symbol(symbol)
+
+    if channel_id is not None:
+        channel_prices = _CHANNEL_PRICE_MIRROR.get(int(channel_id))
+        if channel_prices:
+            price = channel_prices.get(symbol)
+            if price is not None:
+                return price
+
     price = _PRICE_MIRROR.get(symbol)
     if price is None:
         return get_initial(symbol)
     return price
 
 
-def get_all_prices() -> Dict[str, Decimal]:
-    """取全部品种的当前价（同步）。缺失的品种用初始价补齐，返回的字典总是完整的。"""
-    return {symbol: _PRICE_MIRROR.get(symbol, get_initial(symbol)) for symbol in get_all_symbols()}
+def get_all_prices(channel_id: Optional[int] = None) -> Dict[str, Decimal]:
+    """取全部品种的当前价（同步）。缺失的品种用初始价补齐，返回的字典总是完整的。
+
+    :param channel_id: 频道 ID；None 表示 Mode A 全局行情。
+        频道已有价格的品种用频道价，其余用全局价补齐 ——
+        这样频道刚建立、导演还没改过价时，玩家看到的是与全局一致的行情，
+        而不是一堆初始价。
+    """
+    base = {symbol: _PRICE_MIRROR.get(symbol, get_initial(symbol)) for symbol in get_all_symbols()}
+    if channel_id is not None:
+        channel_prices = _CHANNEL_PRICE_MIRROR.get(int(channel_id))
+        if channel_prices:
+            base.update(channel_prices)
+    return base
 
 
-def is_price_known(symbol: str) -> bool:
+# ===========================================================================
+# 频道价格（Mode B / Mode C）
+# ===========================================================================
+def get_channel_price(channel_id: int, symbol: str) -> Optional[Decimal]:
+    """取某频道里某品种的价格；该频道没有该品种时返回 None。
+
+    与 get_current_price 的区别：本函数**不**回退到全局价，
+    让调用方（如频道引擎的 tick）能分辨「频道已设定」与「尚未设定」。
+    """
+    _require_symbol(symbol)
+    return _CHANNEL_PRICE_MIRROR.get(int(channel_id), {}).get(symbol)
+
+
+def set_channel_prices_local(channel_id: int, prices: Mapping[str, Any]) -> Dict[str, Decimal]:
+    """批量写入某频道的内存价格镜像（同步，不碰 Redis）。
+
+    未知品种与非法价格会被跳过（与 set_prices_local 一致）：
+    批量注入里混入一个坏值不应导致整批失败。
+
+    :return: 实际写入的 {symbol: price}
+    """
+    bucket = _CHANNEL_PRICE_MIRROR.setdefault(int(channel_id), {})
+    applied: Dict[str, Decimal] = {}
+    for symbol, price in prices.items():
+        if symbol not in SYMBOLS:
+            continue
+        try:
+            value = _normalize_price(price)
+        except ValueError:
+            continue
+        bucket[symbol] = value
+        applied[symbol] = value
+    return applied
+
+
+def clear_channel_prices(channel_id: Optional[int] = None) -> None:
+    """清空频道价格镜像（channel_id 为 None 时清空全部）。
+
+    频道结束时调用，避免内存里留下已结束频道的行情。
+    """
+    if channel_id is None:
+        _CHANNEL_PRICE_MIRROR.clear()
+        return
+    _CHANNEL_PRICE_MIRROR.pop(int(channel_id), None)
+
+
+def known_channel_ids() -> List[int]:
+    """当前内存里持有价格的频道 ID 列表（排序，便于测试与调试）。"""
+    return sorted(_CHANNEL_PRICE_MIRROR)
+
+
+def is_price_known(symbol: str, channel_id: Optional[int] = None) -> bool:
     """该品种是否已有真实行情（镜像里存在）。用于判断是否仍在用兜底初始价。"""
+    if channel_id is not None:
+        channel_prices = _CHANNEL_PRICE_MIRROR.get(int(channel_id))
+        if channel_prices and symbol in channel_prices:
+            return True
     return symbol in _PRICE_MIRROR
 
 
@@ -232,13 +332,24 @@ def set_prices_local(prices: Mapping[str, Any]) -> Dict[str, Decimal]:
 
 
 def clear_price_cache() -> None:
-    """清空内存镜像（测试隔离、频道重置用）。"""
+    """清空内存镜像（测试隔离、频道重置用）。
+
+    ⚠️ 同时清空**频道价格镜像**：只清全局而留着频道价，会导致
+    测试之间互相污染（上一个用例设的频道价会在下一个用例里继续生效）。
+    """
     _PRICE_MIRROR.clear()
+    _CHANNEL_PRICE_MIRROR.clear()
 
 
-def mirror_snapshot() -> Dict[str, Decimal]:
-    """返回内存镜像的**浅拷贝**，供调试与断言，外部修改不影响内部状态。"""
-    return dict(_PRICE_MIRROR)
+def mirror_snapshot(channel_id: Optional[int] = None) -> Dict[str, Decimal]:
+    """返回内存镜像的**浅拷贝**，供调试与断言，外部修改不影响内部状态。
+
+    :param channel_id: 传了则返回「该频道口径」的完整价格表（频道价优先、
+        其余用全局价补齐）；不传则是纯全局镜像（Mode A，保持原行为）。
+    """
+    if channel_id is None:
+        return dict(_PRICE_MIRROR)
+    return get_all_prices(channel_id)
 
 
 # ===========================================================================

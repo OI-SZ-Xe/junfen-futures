@@ -62,6 +62,10 @@ from app.models.order import Order
 from app.models.position import Position
 from app.models.trade import Trade
 from app.models.user import User
+from app.services.achievement import (
+    EVENT_LEVERAGE,
+    safe_check_achievements,
+)
 from app.services.engine.base import to_decimal
 from app.services.engine.symbols import SYMBOLS
 from app.services.position import (
@@ -526,6 +530,24 @@ async def place_order(
     session.add(position)
 
     await session.flush()  # 取到 trade.id / position.id
+
+    # ---- 12. 成就判定（杠杆类：小赌怡情 10倍 / 大赌伤身 100倍 / 梭哈 1000倍）----
+    # 用**有效杠杆**（0 倍按 1 倍处理，见 ZERO_LEVERAGE_EFFECTIVE）而不是原始入参：
+    # 玩家提交 0 倍时实际就是全额保证金（无杠杆），不应因原始值而误判。
+    # 成就判定失败绝不影响下单（safe_check_achievements 内部已兜住异常）。
+    await safe_check_achievements(
+        session,
+        user,
+        EVENT_LEVERAGE,
+        {
+            "leverage": effective_leverage(leverage_value),
+            "leverage_raw": leverage_value,
+            "pnl": Decimal("0"),  # 开仓这一刻还没有浮盈（leverage_win 用不到）
+            "symbol": symbol,
+            "notional": money(exec_price * qty),
+            "position_id": position.id,
+        },
+    )
 
     return OrderResult(
         order=order,

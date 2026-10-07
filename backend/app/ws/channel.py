@@ -153,7 +153,12 @@ async def channel_ws(
             user.id,
             build_message(
                 WsMessageType.SNAPSHOT,
-                {"prices": to_jsonable(market.get_all_prices()), "event_tag": None},
+                {
+                    # ★ 用**本频道口径**的行情（Mode B/C 每个频道一套价），
+                    #   不能读全局 get_all_prices() —— 那会把 Mode A 的行情推给频道玩家。
+                    "prices": to_jsonable(market.get_all_prices(channel_id)),
+                    "event_tag": None,
+                },
                 channel_id=channel_id,
             ),
         )
@@ -228,7 +233,8 @@ async def _open_positions_snapshot(session: AsyncSession, user_id: int, channel_
         )
     ).scalars().all()
 
-    prices = market.get_all_prices()
+    # ★ 频道口径行情：与页面上的报价、与盈亏计算保持同一个价格源
+    prices = market.get_all_prices(channel_id)
     snapshot: List[Dict[str, Any]] = []
     for position in rows:
         current = prices.get(position.symbol, position.entry_price)

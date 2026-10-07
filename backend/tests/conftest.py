@@ -16,11 +16,10 @@
 #    这里注册一个「只对 sqlite 方言生效」的编译钩子把它降级为 INTEGER，
 #    **不修改任何模型代码**，只在测试环境生效。
 #
-# 3) 为什么只建部分表：
-#    channels / achievements / channel_events / audit_logs 使用了 PostgreSQL 专属的
-#    JSONB 类型，SQLite 无法建表。交易三件套用不到它们，因此显式列出所需表。
-#    这些表对 channels 的外键在 SQLite 默认（未开启 foreign_keys PRAGMA）下不校验，
-#    测试里 channel_id 统一为 None，不影响任何断言。
+# 3) 为什么建这些表：
+#    channels / achievements / channel_events / audit_logs 等表使用了 PostgreSQL 专属的
+#    JSONB 类型，需要先注册「JSONB → JSON」的类型降级钩子（见下方）。
+#    钩子统一放在 app/core/sqlite_compat.py，与 alembic/env.py 共用同一套实现。
 #
 # 4) 为什么用 StaticPool：
 #    ":memory:" 数据库的生命周期绑定在单条连接上。
@@ -36,9 +35,7 @@ import fakeredis.aioredis as fake_aioredis
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import BigInteger
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
 
 # ---- 1. 让 `import app.*` 可用 ----
@@ -47,7 +44,13 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.core.database import Base  # noqa: E402
+from app.core.sqlite_compat import register_sqlite_type_hooks  # noqa: E402
+from app.models.achievement import Achievement, UserAchievement  # noqa: E402
+from app.models.audit import AuditLog  # noqa: E402
+from app.models.channel import Channel, ChannelMember  # noqa: E402
+from app.models.director_log import DirectorLog  # noqa: E402
 from app.models.loan import Loan  # noqa: E402
+from app.models.news import News  # noqa: E402
 from app.models.order import Order  # noqa: E402
 from app.models.position import Position  # noqa: E402
 from app.models.rooftop import RooftopRecord  # noqa: E402
@@ -57,14 +60,19 @@ from app.models.user import User  # noqa: E402
 from app.services.position import clear_price_cache  # noqa: E402
 
 
-# ---- 2. BigInteger → INTEGER（仅 SQLite 方言）----
-@compiles(BigInteger, "sqlite")
-def _compile_bigint_on_sqlite(type_, compiler, **kw):  # noqa: ANN001, ARG001
-    """让 SQLite 上的 BigInteger 主键退化为 INTEGER，从而获得 rowid 自增能力。"""
-    return "INTEGER"
+# ---- 2. 注册「仅对 SQLite 生效」的类型降级钩子 ----
+#   BigInteger → INTEGER（让主键获得 rowid 自增能力）
+#   JSONB      → JSON    （SQLite 没有 JSONB）
+# 与 alembic/env.py 用**同一份实现**（app/core/sqlite_compat.py），
+# 保证「create_all」与「alembic upgrade」两条建表路径产出一致的 schema
+# —— 这一点由 tests/test_migration.py::TestSchemaParity 守护。
+register_sqlite_type_hooks()
 
 
-# ---- 3. 需要建的表（避开 JSONB 表）----
+# ---- 3. 需要建的表 ----
+# 包含成就与审计表：trade / position / liquidation / loan 的写路径末尾都会调
+# services.achievement 判定成就（会查 achievements / user_achievements），
+# 而这些钩子对**所有**交易类测试生效 —— 不建表就会报 no such table。
 SQLITE_TABLES = [
     User.__table__,
     Order.__table__,
@@ -73,6 +81,13 @@ SQLITE_TABLES = [
     Settlement.__table__,
     Loan.__table__,
     RooftopRecord.__table__,
+    Achievement.__table__,
+    UserAchievement.__table__,
+    AuditLog.__table__,
+    DirectorLog.__table__,
+    Channel.__table__,
+    ChannelMember.__table__,
+    News.__table__,
 ]
 
 
@@ -233,3 +248,72 @@ def _isolate_circuit_breakers():
     yield
     reset_db_guard()
     reset_redis_guard()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_achievement_warnings():
+    """每个用例前后重置成就模块的进程级告警状态。
+
+    与熔断器同理：achievement.py 用「一次性告警」避免刷屏
+    （如「定义未灌库」/「未知 trigger.type」），但那是**进程级**标记。
+    若不重置，「第一个用例触发了告警」会导致「后续断言 caplog 的用例收不到告警」
+    —— 这类失败看起来完全不指向真因。
+    """
+    from app.services.achievement import reset_achievement_state
+
+    reset_achievement_state()
+    yield
+    reset_achievement_state()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_channel_engines():
+    """每个用例前后清空频道引擎注册表。
+
+    ★ 为什么必须全局做（与熔断器完全同类的问题）：
+      注册表（services/channel_engine._REGISTRY）是**进程级**字典。
+      若某个用例创建了频道 1 的引擎，后续用例里「频道 1」就带着上一条用例
+      设定的价格与状态，断言会莫名其妙地失败；更糟的是它**看起来像通过**
+      （导演改价 8.00 成功了，因为上一个用例已经把价改成 8.00 了）。
+      放 conftest 里才能保证真正的隔离。
+    """
+    from app.services import channel_engine
+
+    channel_engine.reset_registry()
+    yield
+    channel_engine.reset_registry()
+    # 频道价格镜像也一并清（它挂在 market 里，不会被注册表清理带动）
+    from app.services import market
+
+    market.clear_channel_prices()
+
+
+# ===========================================================================
+# 成就相关夹具
+# ===========================================================================
+@pytest_asyncio.fixture
+async def seed_achievements(session):
+    """把 app/constants.py 里的 42 条成就定义灌入当前会话。
+
+    为什么需要：achievement 判定按 code 去 achievements 表换 id
+    （解锁记录存的是 achievement_id 外键）。不灌定义的话，
+    判定会被跳过并打一条「未灌库」告警 —— 那是**正确行为**，
+    但测「解锁」时就什么都解不开。
+
+    :return: 已灌入的 code 集合
+    """
+    from app.constants import ACHIEVEMENTS
+    from app.models.achievement import Achievement
+
+    for spec in ACHIEVEMENTS:
+        session.add(
+            Achievement(
+                code=spec.code,
+                name=spec.name,
+                description=spec.description,
+                trigger=dict(spec.trigger),
+                hidden=spec.hidden,
+            )
+        )
+    await session.flush()
+    return {spec.code for spec in ACHIEVEMENTS}
