@@ -92,6 +92,8 @@ __all__ = [
     "compute_fee",
     "get_pure_capital",
     "place_order",
+    "fill_limit_order",
+    "order_side_to_position_side",
 ]
 
 settings = get_settings()
@@ -476,10 +478,8 @@ async def place_order(
         #   上面的第 8 步已用「下单那一刻的余额」做过一次快照校验，
         #   确认资金足以覆盖 margin + fee。但 **不预扣、不冻结**：
         #     · users 表没有冻结金额字段，设计文档也未定义冻结规则
-        #     · 真正扣款与建仓在成交时执行（由 tick 任务的撮合环节完成）
-        #   风险：挂单期间用户可能花掉这笔钱。成交时需**再校验一次**余额，
-        #   不足则把订单置为 cancelled 并广播通知——该逻辑属于撮合任务，
-        #   等实现 tasks/tick_task.py 时一并补上。
+        #     · 真正扣款与建仓在成交时执行
+        #   成交逻辑见同文件下方的 fill_limit_order()（由 tick 任务的撮合环节调用）。
         return OrderResult(
             order=order,
             trade=None,
@@ -535,6 +535,117 @@ async def place_order(
         quantity=qty,
         leverage=leverage_value,
         effective_leverage=effective_leverage(leverage_value),
+        margin=margin,
+        fee=fee,
+        required=required,
+        is_filled=True,
+    )
+
+
+# ===========================================================================
+# 限价单成交（供 tick 任务的撮合环节调用）
+# ===========================================================================
+async def fill_limit_order(
+    session: AsyncSession,
+    user: User,
+    order: Order,
+    fill_price: Any = None,
+) -> Optional[OrderResult]:
+    """对一笔挂单中的限价单尝试成交（设计文档 6.5 + 决策 P4）。
+
+    :param session:    异步会话；只 flush，不 commit
+    :param user:       下单用户
+    :param order:      待成交的限价单（status 必须为 pending）
+    :param fill_price: 成交价；None 表示用**委托价** order.price
+                       （本系统不做滑点，达价即按委托价成交）
+    :return: 成交则返回 OrderResult；未成交（资金不足）返回 None
+
+    两种结果：
+      1) 余额足够 → 生成成交记录 + 建仓 + 扣款，订单置 filled
+      2) **余额不足（P4 规则）→ 订单置 cancelled，不成交、不扣款**
+
+    为什么在这甲而不是在 tick 任务里拼：
+      保证金/手续费/建仓三个公式必须与 place_order 完全一致，
+      写两遍就一定会有一天改歪（且不会报错，只是静默算错钱）。
+      因此成交逻辑统一放在本模块，tick 任务只负责“该不该成交”的判断。
+    """
+    # ---- 1. 只处理仍未完结的限价单 ----
+    if order.status != OrderStatus.PENDING:
+        return None
+    if order.type != OrderType.LIMIT:
+        # 市价单无需撮合（下单即成交）；走到这里说明调用方传错了
+        raise AppException(
+            f"fill_limit_order 仅支持限价单，收到 {order.type}",
+            code=ErrorCode.VALIDATION_ERROR,
+            detail={"order_id": order.id},
+        )
+
+    # ---- 2. 成交价：默认取委托价（不做滑点）----
+    if fill_price is None:
+        if order.price is None:
+            raise InvalidPriceError("限价单缺少委托价，无法成交")
+        exec_price = money(order.price)
+    else:
+        exec_price = money(fill_price)
+    if exec_price <= 0:
+        raise InvalidPriceError(f"成交价必须为正，收到 {exec_price}")
+
+    # ---- 3. 资金校验（P4：不足则撤单，不成交、不扣款）----
+    margin = compute_margin(exec_price, order.quantity, order.leverage)
+    fee = compute_fee(exec_price, order.quantity)
+    required = money(margin + fee)
+
+    if user.balance < required:
+        order.status = OrderStatus.CANCELLED
+        order.cancelled_at = now_utc()
+        await session.flush()
+        return None
+
+    # ---- 4. 成交：写成交记录 ----
+    trade = Trade(
+        order_id=order.id,
+        user_id=user.id,
+        channel_id=order.channel_id,
+        symbol=order.symbol,
+        side=order.side,
+        price=exec_price,
+        quantity=order.quantity,
+        fee=fee,
+    )
+    session.add(trade)
+
+    # ---- 5. 扣款：保证金 + 手续费（开仓收一次）----
+    user.balance = money(user.balance - required)
+
+    # ---- 6. 建仓 ----
+    position = Position(
+        user_id=user.id,
+        channel_id=order.channel_id,
+        symbol=order.symbol,
+        side=order_side_to_position_side(order.side),
+        quantity=order.quantity,
+        entry_price=exec_price,
+        leverage=order.leverage,
+        margin=margin,
+        status=PositionStatus.OPEN,
+        opened_at=now_utc(),
+    )
+    session.add(position)
+
+    # ---- 7. 订单置为已成交 ----
+    order.status = OrderStatus.FILLED
+    order.filled_at = now_utc()
+
+    await session.flush()
+
+    return OrderResult(
+        order=order,
+        trade=trade,
+        position=position,
+        price=exec_price,
+        quantity=order.quantity,
+        leverage=order.leverage,
+        effective_leverage=effective_leverage(order.leverage),
         margin=margin,
         fee=fee,
         required=required,

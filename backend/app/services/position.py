@@ -17,13 +17,14 @@
 #   因此 pnl 只由价差产生；手续费 fee 单独一列，从余额里扣。
 #   平仓时余额变化 = pnl − fee + 释放的保证金。
 #
-# 【价格接口占位（重要）】
-#   get_current_price() 目前是**占位实现**：
-#     1) 若通过 set_current_price() 写过缓存，用缓存值（供 tick 任务与单测注入）
-#     2) 否则回退到引擎初始价 get_initial(symbol)
-#   后续 market.py 落地后，把本函数实现改为「读 Redis 最新价」即可，
-#   三件套的调用方无需任何改动。
-#   ⚠️ 因此本文件是「引擎」与「交易」之间的唯一价格接缝，改动只此一处。
+# 【价格来源（已接入 market.py）】
+#   get_current_price() 现在**委托**给 app.services.market，由它统一负责
+#   「Redis 最新价 + 内存镜像」：
+#     · 读：market.get_current_price() —— 同步读内存镜像，零 IO（本文件与 trade 全是同步调用）
+#     · 写：market.update_price(s)()   —— 异步，写 Redis 并刷新镜像
+#   本文件保留同名函数，是为了让既有调用方（trade / liquidation / 已有测试）无需改动，
+#   并作为「旧接口 → market」的薄适配层。
+#   ⚠️ 不要在别处再新建价格缓存 —— 全项目只允许 market 一处持有行情真源。
 
 from __future__ import annotations
 
@@ -39,14 +40,13 @@ from app.core.config import get_settings
 from app.core.exceptions import (
     InvalidQuantityError,
     PositionNotFoundError,
-    SymbolNotFoundError,
 )
 from app.models.base import PositionSide, PositionStatus, SettlementReason
 from app.models.position import Position
 from app.models.settlement import Settlement
 from app.models.user import User
+from app.services import market
 from app.services.engine.base import to_decimal
-from app.services.engine.symbols import SYMBOLS, get_initial
 
 __all__ = [
     # 基础工具
@@ -129,62 +129,41 @@ def now_utc() -> datetime:
 
 
 # ===========================================================================
-# 价格接口（占位实现，后续由 market.py 接管）
-# ===========================================================================
-# 进程内价格缓存：键为品种代码，值为 Decimal 最新价。
-# tick 任务每秒会写 2 次（500ms 一帧），量很小，dict 足够。
-_price_cache: Dict[str, Decimal] = {}
-
-
+# 价格接口（薄适配层 → app.services.market）
+# =========================================================================
 def set_current_price(symbol: str, price: Any) -> Decimal:
-    """写入某品种的最新价。
+    """写入某品种的最新价（**仅写内存镜像**，不碰 Redis）。
+
+    正式写路径是 market.update_price()（异步，写 Redis + 镜像）。
+    本函数供测试注入与降级场景使用，保持同步签名。
 
     :raises SymbolNotFoundError: 品种代码不存在
     :raises ValueError:          价格非正
     """
-    if symbol not in SYMBOLS:
-        raise SymbolNotFoundError(f"未知品种 {symbol!r}")
-    value = money(price)
-    if value <= 0:
-        raise ValueError(f"{symbol} 的最新价必须为正，收到 {value}")
-    _price_cache[symbol] = value
-    return value
+    return market.set_price_local(symbol, price)
 
 
 def set_current_prices(prices: Mapping[str, Any]) -> None:
-    """批量写入最新价（tick 任务一次更新 11 个品种时用）。"""
-    for symbol, price in prices.items():
-        if symbol in SYMBOLS:
-            value = money(price)
-            if value > 0:
-                _price_cache[symbol] = value
+    """批量写入最新价（仅内存镜像）。未知品种与非法价格会被跳过。"""
+    market.set_prices_local(prices)
 
 
 def clear_price_cache() -> None:
-    """清空价格缓存（测试之间隔离、频道重置时使用）。"""
-    _price_cache.clear()
+    """清空价格镜像（测试之间隔离、频道重置时使用）。"""
+    market.clear_price_cache()
 
 
 def get_current_price(symbol: str) -> Decimal:
-    """取某品种的当前价格（**占位实现**，见文件头说明）。
-
-    优先级：
-      1) set_current_price() 写过的缓存值
-      2) 引擎初始价 get_initial(symbol)
+    """取某品种当前价格（同步，读 market 的内存镜像）。
 
     :raises SymbolNotFoundError: 品种代码不存在
     """
-    if symbol not in SYMBOLS:
-        raise SymbolNotFoundError(f"未知品种 {symbol!r}")
-    cached = _price_cache.get(symbol)
-    if cached is not None:
-        return cached
-    return get_initial(symbol)
+    return market.get_current_price(symbol)
 
 
 def price_overrides() -> Dict[str, Decimal]:
-    """返回当前价格缓存的一份拷贝（只读用途，供调试与测试断言）。"""
-    return dict(_price_cache)
+    """返回内存价格镜像的一份拷贝（只读用途，供调试与测试断言）。"""
+    return market.mirror_snapshot()
 
 
 # ===========================================================================

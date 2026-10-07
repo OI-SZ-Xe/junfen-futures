@@ -73,6 +73,8 @@ __all__ = [
     "LiquidationResult",
     "check_liquidation",
     "liquidate",
+    "force_liquidate_for_loan",
+    "finalize_liquidation",
     "handle_after_liquidation",
     "trigger_rooftop",
     "sort_by_loss_desc",
@@ -233,7 +235,22 @@ async def liquidate(
         if calc_margin_ratio(user, remaining) > maintenance_margin():
             break
 
-    # ---- 4. 强平后状态 ----
+    # ---- 4. 强平后状态 + 爆仓后去向 ----
+    return await finalize_liquidation(session, user, result, positions)
+
+
+async def finalize_liquidation(
+    session: AsyncSession,
+    user: User,
+    result: LiquidationResult,
+    positions: Sequence[Position],
+) -> LiquidationResult:
+    """强平收尾：统计强平后状态 → 判定去向 → 必要时记录上天台。
+
+    由 liquidate()（爆仓强平）与 force_liquidate_for_loan()（贷款逾期强平）共用，
+    保证两条路径的「去向判定 + 上天台落库」逻辑完全一致。
+    """
+    # ---- 强平后状态 ----
     remaining = open_only(positions)
     result.remaining_count = len(remaining)
     result.balance_after = money(user.balance)
@@ -243,8 +260,7 @@ async def liquidate(
     result.total_pnl = money(sum((item.pnl for item in result.closed), Decimal("0")))
     result.total_fee = money(sum((item.fee for item in result.closed), Decimal("0")))
 
-    # ---- 5. 爆仓后去向 + 上天台 ----
-    # 只有全部强平结束、确认仍资不抵债时，才做去向判定与上天台记录
+    # ---- 爆仓后去向（设计文档 9.2，决策 #3 已确认以此为准）----
     action = await handle_after_liquidation(session, user)
     result.action = action
     if action.code == "rooftop":
@@ -256,6 +272,50 @@ async def liquidate(
         )
 
     return result
+
+
+async def force_liquidate_for_loan(
+    session: AsyncSession,
+    user: User,
+    positions: Optional[Sequence[Position]] = None,
+) -> LiquidationResult:
+    """**贷款逾期**强制平仓（设计文档 10.4 check_overdue → force_liquidate_for_loan）。
+
+    与 liquidate() 的唯一区别：
+      · liquidate()  —— 保证金率 ≤ 0.5% 才触发，且**恢复即停**
+      · 本函数      —— 不判断保证金率，直接平掉**全部**持仓
+
+    为什么逾期要全平而不是只平一部分：
+    逾期意味着「必须还钱」，而不只是「保证金不够」，
+    因此没有“剩一点仓位博一把”的空间，必须清仓还债。
+    剩余的欠款由后续还款流程处理；若清仓后仍资不抵债，则记上天台。
+
+    :param positions: 已查出的持仓；None 表示自行查询
+    :return: LiquidationResult（closed 为被平掉的全部持仓）
+    """
+    if positions is None:
+        positions = await fetch_open_positions(session, user.id)
+
+    open_positions = open_only(positions)
+    ratio_before = calc_margin_ratio(user, open_positions) if open_positions else Decimal("Infinity")
+
+    result = LiquidationResult(
+        triggered=True,
+        margin_ratio_before=ratio_before,
+        margin_ratio_after=ratio_before,
+        balance_after=money(user.balance),
+    )
+
+    # 仍然按「亏损最大优先」顺序平，保证先释放最拖后腿的亏损仓，
+    # 且在余额被中途打成负数时，剩余持仓的平仓顺序仍然可预期
+    for position in sort_by_loss_desc(open_positions):
+        if not position.is_open:
+            continue
+        result.closed.append(
+            await close_position(session, user, position, reason=SettlementReason.LIQUIDATED)
+        )
+
+    return await finalize_liquidation(session, user, result, positions)
 
 
 async def check_liquidation(

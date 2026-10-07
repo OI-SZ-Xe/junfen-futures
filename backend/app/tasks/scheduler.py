@@ -1,0 +1,353 @@
+# 文件路径: backend/app/tasks/scheduler.py
+# 用途: APScheduler 调度器 —— 注册并驱动 4 类后台任务，与 FastAPI lifespan 集成。
+#
+# 设计说明
+# ------------------------------------------------------------------
+# 【4 个任务与节奏】
+#   tick      每 TICK_INTERVAL_MS（默认 500ms） 推进行情 + 撮合 + 爆仓巡检
+#   event     每 60 秒                           检查小测/月考/期末/适应性/黑天鹅
+#   dividend  每 5 分钟                          班级与体育分红（体育每两轮一次）
+#   loan      每 30 秒                           贷款计息（逾期扫描按小时节流）
+#
+# 【单实例 + 合并 + 宽限】（job_defaults）
+#   max_instances=1    上一轮没跑完就不开新的一轮，避免 500ms 任务自我堆叠
+#   coalesce=True      服务器卡顿后恢复时，错过的多次执行合并成一次，不补偿性连打
+#   misfire_grace_time 允许的迟到宽限；超出则跳过该次（宁可丢一帧，不要积压）
+#
+# 【异常隔离】
+#   所有 job 都经 run_job_guarded() 包裹：记录耗时、捕获异常、统计失败次数。
+#   任务函数内部也各自做了 try/except（见各 task 文件），这里是最外层兜底，
+#   双层保险确保「单个 tick 崩溃不会拖停整个调度器」。
+#
+# 【与 FastAPI 集成】
+#   推荐用 lifespan 上下文管理器：
+#
+#       @asynccontextmanager
+#       async def lifespan(app: FastAPI):
+#           async with scheduler_lifespan():
+#               yield
+#
+#   也可以在启动/关闭钩子里分别调用 start_scheduler() / await stop_scheduler()。
+
+from __future__ import annotations
+
+import logging
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
+
+from apscheduler.job import Job
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+
+from app.core.config import get_settings
+from app.tasks.dividend_task import run_dividend_task
+from app.tasks.event_task import run_event_check
+from app.tasks.loan_task import run_loan_task
+from app.tasks.tick_task import run_tick
+
+logger = logging.getLogger(__name__)
+
+settings = get_settings()
+
+__all__ = [
+    "JOB_TICK",
+    "JOB_EVENT",
+    "JOB_DIVIDEND",
+    "JOB_LOAN",
+    "EVENT_CHECK_INTERVAL_S",
+    "DIVIDEND_CHECK_INTERVAL_S",
+    "LOAN_TICK_INTERVAL_S",
+    "get_scheduler",
+    "register_jobs",
+    "start_scheduler",
+    "stop_scheduler",
+    "scheduler_lifespan",
+    "scheduler_health",
+    "reset_scheduler",
+]
+
+# ===========================================================================
+# 任务 ID 与周期常量
+# ===========================================================================
+JOB_TICK: str = "tick"
+JOB_EVENT: str = "event"
+JOB_DIVIDEND: str = "dividend"
+JOB_LOAN: str = "loan"
+
+# tick 间隔直接来自配置（TICK_INTERVAL_MS = 500）
+TICK_INTERVAL_MS: int = settings.TICK_INTERVAL_MS
+
+# 事件任务每分钟检查一次：用「上次触发 + 间隔 ≤ 现在」判定是否到点，
+# 因此 60 秒的检查周期只会让触发晚最多 60 秒，不会漏触发（见 event_task 说明）。
+EVENT_CHECK_INTERVAL_S: int = 60
+
+# 分红任务每 5 分钟唤醒（班级每轮发；体育由任务内部按 10 分钟节流）
+DIVIDEND_CHECK_INTERVAL_S: int = 300
+
+# 贷款任务每 30 秒（与计息周期一致）
+LOAN_TICK_INTERVAL_S: int = 30
+
+
+# ===========================================================================
+# 运行统计（供健康检查与监控）
+# ===========================================================================
+@dataclass
+class JobStats:
+    """单个任务的运行统计。"""
+
+    name: str
+    runs: int = 0
+    failures: int = 0
+    last_started_ms: int = 0
+    last_duration_ms: float = 0.0
+    last_error: Optional[str] = None
+
+
+_stats: Dict[str, JobStats] = {}
+
+
+def _stat_for(name: str) -> JobStats:
+    """获取（惰性创建）某任务的统计对象。"""
+    if name not in _stats:
+        _stats[name] = JobStats(name=name)
+    return _stats[name]
+
+
+# ===========================================================================
+# 调度器单例
+# ===========================================================================
+_scheduler: Optional[AsyncIOScheduler] = None
+
+
+def get_scheduler() -> AsyncIOScheduler:
+    """获取（惰性创建）全局调度器实例。"""
+    global _scheduler
+    if _scheduler is None:
+        _scheduler = AsyncIOScheduler(
+            timezone="UTC",
+            job_defaults={
+                "max_instances": 1,     # 不重叠执行，防止慢任务自我堆叠
+                "coalesce": True,       # 卡顿恢复后把错过的多次合并成一次
+                "misfire_grace_time": 5,  # 默认宽限 5 秒，单个 job 可覆盖
+            },
+        )
+        logger.info("APScheduler 已创建（timezone=UTC）")
+    return _scheduler
+
+
+def reset_scheduler() -> None:
+    """丢弃调度器单例（测试用）。
+
+    ⚠️ 调用前请先 await stop_scheduler()，否则可能留下未关闭的调度器。
+    """
+    global _scheduler, _stats
+    _scheduler = None
+    _stats = {}
+
+
+# ===========================================================================
+# 任务包装（异常隔离 + 计时）
+# ===========================================================================
+async def run_job_guarded(
+    name: str,
+    func: Callable[[], Awaitable[Any]],
+) -> Optional[Any]:
+    """执行一个任务函数，捕获所有异常并记录耗时统计。
+
+    :return: 任务返回值；失败时返回 None
+
+    这是最外层兜底：即便任务函数内部漏了 try/except，
+    异常也只会记录在案，不会冒泡到 APScheduler 的默认日志里丢失上下文。
+    """
+    stats = _stat_for(name)
+    stats.runs += 1
+    stats.last_started_ms = int(time.time() * 1000)
+    started = time.perf_counter()
+
+    try:
+        result = await func()
+        return result
+    except Exception as exc:  # noqa: BLE001 - 最外层兜底，必须吞掉一切
+        stats.failures += 1
+        stats.last_error = f"{type(exc).__name__}: {exc}"
+        logger.exception("任务 %s 执行失败", name)
+        return None
+    finally:
+        stats.last_duration_ms = round((time.perf_counter() - started) * 1000, 2)
+
+
+# 各任务的包装器（APScheduler 需要一个无参的 awaitable 工厂）
+async def _job_tick() -> Any:
+    return await run_job_guarded(JOB_TICK, run_tick)
+
+
+async def _job_event() -> Any:
+    return await run_job_guarded(JOB_EVENT, run_event_check)
+
+
+async def _job_dividend() -> Any:
+    return await run_job_guarded(JOB_DIVIDEND, run_dividend_task)
+
+
+async def _job_loan() -> Any:
+    return await run_job_guarded(JOB_LOAN, run_loan_task)
+
+
+# ===========================================================================
+# 任务注册
+# ===========================================================================
+def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOScheduler:
+    """把 4 个任务注册到调度器（可重复调用，replace_existing=True）。
+
+    :return: 完成注册的调度器
+    """
+    target = scheduler or get_scheduler()
+
+    target.add_job(
+        _job_tick,
+        trigger=IntervalTrigger(seconds=TICK_INTERVAL_MS / 1000),
+        id=JOB_TICK,
+        name=f"行情 tick（{TICK_INTERVAL_MS}ms）",
+        # 500ms 的任务宽限只给 1 秒：迟太多就直接跳过这一帧，避免行情越积越滞后
+        misfire_grace_time=1,
+        replace_existing=True,
+    )
+
+    target.add_job(
+        _job_event,
+        trigger=IntervalTrigger(seconds=EVENT_CHECK_INTERVAL_S),
+        id=JOB_EVENT,
+        name=f"事件检查（{EVENT_CHECK_INTERVAL_S}s）",
+        misfire_grace_time=30,
+        replace_existing=True,
+    )
+
+    target.add_job(
+        _job_dividend,
+        trigger=IntervalTrigger(seconds=DIVIDEND_CHECK_INTERVAL_S),
+        id=JOB_DIVIDEND,
+        name=f"分红发放（{DIVIDEND_CHECK_INTERVAL_S}s）",
+        misfire_grace_time=60,
+        replace_existing=True,
+    )
+
+    target.add_job(
+        _job_loan,
+        trigger=IntervalTrigger(seconds=LOAN_TICK_INTERVAL_S),
+        id=JOB_LOAN,
+        name=f"贷款计息与逾期（{LOAN_TICK_INTERVAL_S}s）",
+        misfire_grace_time=10,
+        replace_existing=True,
+    )
+
+    logger.info(
+        "已注册 %d 个后台任务：tick %dms / event %ds / dividend %ds / loan %ds",
+        4,
+        TICK_INTERVAL_MS,
+        EVENT_CHECK_INTERVAL_S,
+        DIVIDEND_CHECK_INTERVAL_S,
+        LOAN_TICK_INTERVAL_S,
+    )
+    return target
+
+
+# ===========================================================================
+# 启停
+# ===========================================================================
+def start_scheduler() -> AsyncIOScheduler:
+    """启动调度器（幂等：已在运行则直接返回）。
+
+    必须在**事件循环内**调用（AsyncIOScheduler 需要绑定当前 loop）。
+    """
+    scheduler = get_scheduler()
+
+    if not scheduler.get_jobs():
+        register_jobs(scheduler)
+
+    if not scheduler.running:
+        scheduler.start()
+        logger.info("调度器已启动，共 %d 个任务", len(scheduler.get_jobs()))
+    else:
+        logger.debug("调度器已在运行，跳过重复启动")
+
+    return scheduler
+
+
+async def stop_scheduler(wait: bool = False) -> None:
+    """停止调度器。
+
+    :param wait: 是否等待正在执行的任务结束（默认不等待，保证关闭过程迅速）
+
+    即使调度器当前异常也会尽力关闭，不会因为关闭失败阻塞应用退出。
+    """
+    global _scheduler
+    if _scheduler is None:
+        return
+    try:
+        if _scheduler.running:
+            # APScheduler 3.x 的 shutdown 是同步方法；这里直接调用，
+            # AsyncIOScheduler 内部只负责取消定时器，不会阻塞事件循环
+            _scheduler.shutdown(wait=wait)
+            logger.info("调度器已停止")
+    except Exception as exc:  # noqa: BLE001 - 关闭阶段不应抛异常打断退出流程
+        logger.error("停止调度器失败: %s", exc)
+    finally:
+        _scheduler = None
+
+
+@asynccontextmanager
+async def scheduler_lifespan() -> AsyncIterator[AsyncIOScheduler]:
+    """FastAPI lifespan 集成入口。
+
+    用法::
+
+        @asynccontextmanager
+        async def lifespan(app: FastAPI):
+            async with scheduler_lifespan():
+                yield
+    """
+    scheduler = start_scheduler()
+    try:
+        yield scheduler
+    finally:
+        await stop_scheduler()
+
+
+# ===========================================================================
+# 健康检查
+# ===========================================================================
+def scheduler_health() -> Dict[str, Any]:
+    """返回调度器与各任务的运行状态（供 /health 或导演控制台展示）。"""
+    scheduler = _scheduler
+    jobs: List[Dict[str, Any]] = []
+
+    if scheduler is not None:
+        for job in scheduler.get_jobs():
+            jobs.append(_describe_job(job))
+
+    return {
+        "running": bool(scheduler is not None and scheduler.running),
+        "job_count": len(jobs),
+        "jobs": jobs,
+        "stats": {
+            name: {
+                "runs": stat.runs,
+                "failures": stat.failures,
+                "last_duration_ms": stat.last_duration_ms,
+                "last_error": stat.last_error,
+            }
+            for name, stat in _stats.items()
+        },
+    }
+
+
+def _describe_job(job: Job) -> Dict[str, Any]:
+    """把 APScheduler 的 Job 转成可 JSON 序列化的描述。"""
+    next_run = getattr(job, "next_run_time", None)
+    return {
+        "id": job.id,
+        "name": job.name,
+        "next_run_time": next_run.isoformat() if next_run is not None else None,
+    }

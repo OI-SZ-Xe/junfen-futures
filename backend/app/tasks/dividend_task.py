@@ -1,0 +1,163 @@
+# 文件路径: backend/app/tasks/dividend_task.py
+# 用途: 分红调度任务 —— 按各自间隔发放班级现货与体育的分红。
+#
+# 设计说明（文字版 5.7 / 9.1 / 9.2）
+# ------------------------------------------------------------------
+#   班级（素养 / 平行 / 差班）：**每 5 分钟**一次
+#   体育（PE）：              **每 10 分钟**一次
+#
+# 【为什么一个任务管两个间隔】
+#   调度器每 5 分钟唤醒一次本任务；班级每轮都发，体育则判断「距上次满 10 分钟」才发。
+#   这样只注册一个 job 就能同时满足两种间隔，避免为体育单独开一条 10 分钟的时间线
+#   （两条时间线各自漂移，会导致「体育分红时而早时而晚」）。
+#
+# 【间隔数字的来源】
+#   间隔与比例全部取自 services/dividend.py 的 DIVIDEND_RULES（唯一真源），
+#   本文件不重复写 300 / 600 这些常量，避免改一处漏一处。
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
+
+from app.core.database import session_scope
+from app.services.dividend import (
+    SCOPE_CLASS,
+    SCOPE_PE,
+    DividendResult,
+    distribute_dividend,
+    dividend_interval_s,
+)
+from app.services.engine import now_ms
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "CLASS_INTERVAL_S",
+    "PE_INTERVAL_S",
+    "DividendTaskStats",
+    "run_dividend_task",
+    "reset_dividend_state",
+]
+
+# 班级与体育的分红间隔（秒），取自规则表，保证与 dividend.py 永不脱节
+CLASS_INTERVAL_S: int = min(dividend_interval_s(symbol) for symbol in SCOPE_CLASS)  # 300
+PE_INTERVAL_S: int = dividend_interval_s("PE")                                       # 600
+
+
+# ===========================================================================
+# 调度状态
+# ===========================================================================
+@dataclass
+class _DividendState:
+    """分红调度内部状态（进程级单例）。"""
+
+    ready: bool = False
+    last_class_ms: int = 0
+    last_pe_ms: int = 0
+
+
+_state = _DividendState()
+
+
+def reset_dividend_state() -> None:
+    """重置调度状态（测试用、或服务器重启后重新开始计时）。"""
+    global _state
+    _state = _DividendState()
+
+
+# ===========================================================================
+# 结果对象
+# ===========================================================================
+@dataclass
+class DividendTaskStats:
+    """一次分红调度执行的统计。"""
+
+    ran_class: bool = False
+    ran_pe: bool = False
+    results: List[DividendResult] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+    @property
+    def total_paid(self) -> float:
+        """本次实际发出的分红总额。"""
+        return float(sum((result.total_dividend for result in self.results), 0))
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "ran_class": self.ran_class,
+            "ran_pe": self.ran_pe,
+            "total_paid": self.total_paid,
+            "details": [result.as_dict() for result in self.results],
+            "errors": list(self.errors),
+        }
+
+
+# ===========================================================================
+# 主入口
+# ===========================================================================
+async def run_dividend_task() -> DividendTaskStats:
+    """执行一次分红调度（由调度器每 5 分钟调用一次）。
+
+    本函数**永不抛异常**：任何失败都会被捕获并记录，让调度器继续运行。
+    """
+    stats = DividendTaskStats()
+    now = now_ms()
+
+    # ---- 首次运行：把两个计时基准对齐到现在，避免启动瞬间立刻分红 ----
+    if not _state.ready:
+        _state.last_class_ms = now
+        _state.last_pe_ms = now
+        _state.ready = True
+        logger.info(
+            "分红调度已初始化：班级每 %d 秒、体育每 %d 秒发放",
+            CLASS_INTERVAL_S,
+            PE_INTERVAL_S,
+        )
+        return stats
+
+    # ---- 1) 班级分红（每 5 分钟）----
+    if now - _state.last_class_ms >= CLASS_INTERVAL_S * 1000:
+        stats.ran_class = True
+        _state.last_class_ms = now
+        try:
+            async with session_scope() as session:
+                result = await distribute_dividend(session, scope="class", now=now)
+            stats.results.append(result)
+            _log_result(result)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("班级分红失败: %s", exc)
+            stats.errors.append("class")
+
+    # ---- 2) 体育分红（每 10 分钟）----
+    if now - _state.last_pe_ms >= PE_INTERVAL_S * 1000:
+        stats.ran_pe = True
+        _state.last_pe_ms = now
+        try:
+            async with session_scope() as session:
+                result = await distribute_dividend(session, scope="pe", now=now)
+            stats.results.append(result)
+            _log_result(result)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("体育分红失败: %s", exc)
+            stats.errors.append("pe")
+
+    return stats
+
+
+def _log_result(result: DividendResult) -> None:
+    """记录一次分红的结果（含资金来源明细）。"""
+    if result.total_dividend <= 0:
+        logger.info("分红（%s）：本期无人持有，未发放", result.scope)
+        return
+
+    logger.info(
+        "分红（%s）已发放：总额 %s，受益 %d 人 / %d 笔持仓，扣亏损者 %s，系统补 %s",
+        result.scope,
+        result.total_dividend,
+        len(result.recipients),
+        result.position_count,
+        result.deducted_total,
+        result.system_covered,
+    )

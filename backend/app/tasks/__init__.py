@@ -1,0 +1,106 @@
+# 文件路径: backend/app/tasks/__init__.py
+# 用途: 后台任务包出口 —— 集中导出 4 类任务、调度器接口与统计对象，
+#       让外部只需 `from app.tasks import ...` 而不必关心内部文件布局。
+#
+# 任务一览
+# ------------------------------------------------------------------
+#   tick_task.run_tick()              500ms  行情推进 + 限价单撮合 + 爆仓巡检 + tick 采样落库
+#   event_task.run_event_check()      60s    事件调度（小测/月考/期末/适应性/黑天鹅）+ 新闻
+#   dividend_task.run_dividend_task() 300s   班级分红（5 分钟）与体育分红（10 分钟）
+#   loan_task.run_loan_task()         30s    贷款计息（逾期扫描按小时节流）
+#
+# 调度器
+# ------------------------------------------------------------------
+#   start_scheduler() / await stop_scheduler()   手动启停
+#   scheduler_lifespan()                         FastAPI lifespan 集成（推荐）
+
+from __future__ import annotations
+
+from app.tasks.dividend_task import (
+    CLASS_INTERVAL_S,
+    PE_INTERVAL_S,
+    DividendTaskStats,
+    reset_dividend_state,
+    run_dividend_task,
+)
+from app.tasks.event_task import EventOutcome, reset_event_state, run_event_check
+from app.tasks.loan_task import (
+    OVERDUE_CHECK_INTERVAL_S,
+    LoanInterestSummary,
+    LoanTaskStats,
+    calculate_interest,
+    reset_loan_state,
+    run_loan_interest,
+    run_loan_task,
+    run_overdue_check,
+)
+from app.tasks.scheduler import (
+    DIVIDEND_CHECK_INTERVAL_S,
+    EVENT_CHECK_INTERVAL_S,
+    JOB_DIVIDEND,
+    JOB_EVENT,
+    JOB_LOAN,
+    JOB_TICK,
+    LOAN_TICK_INTERVAL_S,
+    get_scheduler,
+    register_jobs,
+    reset_scheduler,
+    scheduler_health,
+    scheduler_lifespan,
+    start_scheduler,
+    stop_scheduler,
+)
+from app.tasks.tick_task import (
+    TICK_DB_SAMPLE_EVERY,
+    TickStats,
+    get_mode_a_engine,
+    match_limit_orders,
+    reset_mode_a_engine,
+    run_tick,
+    scan_liquidations,
+)
+
+__all__ = [
+    # ---- 调度器 ----
+    "start_scheduler",
+    "stop_scheduler",
+    "scheduler_lifespan",
+    "scheduler_health",
+    "register_jobs",
+    "get_scheduler",
+    "reset_scheduler",
+    "JOB_TICK",
+    "JOB_EVENT",
+    "JOB_DIVIDEND",
+    "JOB_LOAN",
+    "EVENT_CHECK_INTERVAL_S",
+    "DIVIDEND_CHECK_INTERVAL_S",
+    "LOAN_TICK_INTERVAL_S",
+    # ---- tick 任务 ----
+    "run_tick",
+    "TickStats",
+    "match_limit_orders",
+    "scan_liquidations",
+    "get_mode_a_engine",
+    "reset_mode_a_engine",
+    "TICK_DB_SAMPLE_EVERY",
+    # ---- 事件任务 ----
+    "run_event_check",
+    "EventOutcome",
+    "reset_event_state",
+    # ---- 分红任务 ----
+    "run_dividend_task",
+    "DividendTaskStats",
+    "reset_dividend_state",
+    "CLASS_INTERVAL_S",
+    "PE_INTERVAL_S",
+    # ---- 贷款任务 ----
+    "run_loan_task",
+    "run_loan_interest",
+    "run_overdue_check",
+    "calculate_interest",
+    "LoanTaskStats",
+    "LoanInterestSummary",
+    "reset_loan_state",
+    "OVERDUE_CHECK_INTERVAL_S",
+]
