@@ -1,0 +1,375 @@
+# 文件路径: backend/app/services/liquidation.py
+# 用途: 爆仓检查、强制平仓、爆仓后三选一去向、上天台记录。
+#
+# 设计说明（设计文档 8.3 强平 / 9.2 爆仓后处理 / 7.5 爆仓后处理）
+# ------------------------------------------------------------------
+# 【爆仓触发条件】（用户确认规则）
+#   保证金率 ≤ 0.5%（settings.MAINTENANCE_MARGIN）
+#   保证金率 = (账户权益 − Σ 占用保证金) ÷ Σ 占用保证金
+#
+# 【强平顺序】（用户确认规则：先平亏损最大，已确认为最终规则）
+#   按浮动盈亏**从小到大**排序（最亏的排最前），逐个平仓；
+#   每平一个就重新计算保证金率，一旦回升到 0.5% 以上立即停止。
+#   依据：设计文档 8.3 的文字注释「按亏损最大排序」；
+#   同一段伪代码里的 sorted(..., reverse=True) 与注释矛盾，已确认为**笔误**，
+#   以文字注释为准（即升序）。
+#
+# 【爆仓后三选一】（设计文档 9.2）
+#   total_assets = 用户余额
+#   total_debt   = 剩余本金 + 未付利息（无贷款则为 0）
+#
+#   无欠款：
+#     assets ≤ 0 → buji   离开鹏城实验，前往布吉中学
+#     assets > 0 → stay   留在深圳实验
+#   有欠款：
+#     assets ≥ debt 且还完正好归零 → buji
+#     assets ≥ debt 且还有剩余     → stay
+#     assets < debt（还不上）      → rooftop  上天台
+#
+# 【冲突裁决总原则】（决策 #3，已确认，后续模块一律适用）
+#   当设计文档内部出现矛盾时，优先级如下：
+#     1) 用户口头确认的规则 > 2) 章节标题更贴合该问题的专项章节 > 3) 伪代码 > 4) 附带注释
+#   具体到爆仓：
+#     · 8.3（强平）里写「balance < 0 → 上天台」
+#     · 9.2（爆仓后处理）的完整判定要求「欠款 > 资产」才算上天台
+#   两者在「余额为负且无欠款」时结论不同（8.3 上天台 / 9.2 布吉），
+#   已确认**以 9.2 为准**，最终规则为：
+#     · 余额为负且无欠款 → buji（布吉）
+#     · 余额为负且有欠款 → rooftop（上天台）
+#   本模块只依据 9.2 判定，只有判定为 rooftop 才写上天台记录。
+#
+# 【事务边界】
+#   与 trade / position 一致：只 flush，不 commit，由调用方掌控事务。
+#   强平是多步写操作（多次平仓 + 可能的写天台记录），必须整体原子提交。
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Sequence
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.base import RooftopReason, SettlementReason
+from app.models.position import Position
+from app.models.rooftop import RooftopRecord
+from app.models.user import User
+from app.services.position import (
+    CloseResult,
+    calc_margin_ratio,
+    close_position,
+    fetch_open_positions,
+    is_liquidation_triggered,
+    maintenance_margin,
+    money,
+    open_only,
+    unrealized_pnl,
+)
+from app.services.trade import get_active_loan
+
+__all__ = [
+    "AFTER_LIQUIDATION_LABELS",
+    "AfterLiquidation",
+    "LiquidationResult",
+    "check_liquidation",
+    "liquidate",
+    "handle_after_liquidation",
+    "trigger_rooftop",
+    "sort_by_loss_desc",
+]
+
+# ===========================================================================
+# 爆仓后三种去向的按钮文案（设计文档 9.2 / 前端 LiquidationModal.vue）
+# ===========================================================================
+AFTER_LIQUIDATION_LABELS: Dict[str, str] = {
+    "buji": "离开鹏城实验，前往布吉中学",
+    "stay": "留在深圳实验",
+    "rooftop": "上天台",
+}
+
+
+# ===========================================================================
+# 结果对象
+# ===========================================================================
+@dataclass
+class AfterLiquidation:
+    """爆仓后的去向判定结果。"""
+
+    code: str                 # buji / stay / rooftop
+    label: str                # 前端按钮文案
+    total_assets: Decimal     # 判定时的总资产（= 余额）
+    total_debt: Decimal       # 判定时的总欠款
+    is_insolvent: bool        # 是否资不抵债（assets < debt）
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "label": self.label,
+            "total_assets": float(self.total_assets),
+            "total_debt": float(self.total_debt),
+            "is_insolvent": self.is_insolvent,
+        }
+
+
+@dataclass
+class LiquidationResult:
+    """一次爆仓强平的结果。"""
+
+    triggered: bool                                   # 是否真的触发了强平
+    margin_ratio_before: Decimal                      # 强平前的保证金率
+    margin_ratio_after: Decimal                       # 强平后（含剩余持仓）的保证金率
+    closed: List[CloseResult] = field(default_factory=list)   # 被平掉的持仓（按平仓顺序）
+    remaining_count: int = 0                          # 强平后仍持有的持仓数
+    balance_after: Decimal = Decimal("0")             # 强平后的余额
+    total_pnl: Decimal = Decimal("0")                 # 本次强平累计已实现盈亏
+    total_fee: Decimal = Decimal("0")                 # 本次强平累计手续费
+    action: Optional[AfterLiquidation] = None         # 爆仓后去向（含按钮文案）
+    rooftop: Optional[RooftopRecord] = None           # 上天台记录（未上天台则为 None）
+
+    @property
+    def is_insolvent(self) -> bool:
+        """强平后是否仍资不抵债。"""
+        return self.balance_after < 0
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "triggered": self.triggered,
+            "margin_ratio_before": _ratio_to_json(self.margin_ratio_before),
+            "margin_ratio_after": _ratio_to_json(self.margin_ratio_after),
+            "closed_count": len(self.closed),
+            "closed": [item.as_dict() for item in self.closed],
+            "remaining_count": self.remaining_count,
+            "balance_after": float(self.balance_after),
+            "total_pnl": float(self.total_pnl),
+            "total_fee": float(self.total_fee),
+            "is_insolvent": self.is_insolvent,
+            "action": self.action.as_dict() if self.action is not None else None,
+            "rooftop_id": self.rooftop.id if self.rooftop is not None else None,
+        }
+
+
+def _ratio_to_json(value: Decimal) -> Optional[float]:
+    """把保证金率转成可 JSON 序列化的值。
+
+    Decimal("Infinity") 无法被 json.dumps 序列化（也不是合法 JSON），
+    因此无穷大统一输出为 None，前端把 None 理解为「无持仓 / 无穷安全」。
+    """
+    if value.is_infinite():
+        return None
+    return float(value)
+
+
+# ===========================================================================
+# 排序工具
+# ===========================================================================
+def sort_by_loss_desc(positions: Sequence[Position]) -> List[Position]:
+    """按「亏损最大优先」排序（用户确认规则 / 设计文档 8.3 注释）。
+
+    浮动盈亏升序 → 最亏的（最负）排最前。
+    亏损相同时按占用保证金从大到小，优先释放占用资金最多的一笔。
+    """
+    ordered = list(positions)
+    # 只排未平仓的，已平仓的持仓即使混进来也不应参与
+    ordered = open_only(ordered)
+    ordered.sort(key=lambda p: (unrealized_pnl(p), -p.margin))
+    return ordered
+
+
+# ===========================================================================
+# 强平
+# ===========================================================================
+async def liquidate(
+    session: AsyncSession,
+    user: User,
+    positions: Optional[Sequence[Position]] = None,
+) -> LiquidationResult:
+    """强制平仓（设计文档 8.3）。
+
+    流程：
+      1) 取全部未平仓持仓，按「亏损最大优先」排序
+      2) 逐个平仓（reason=liquidated）
+      3) 每平一个就重新计算保证金率；回升到 0.5% 以上立即停止
+      4) 全部平完后判定爆仓后去向；若判定为 rooftop 则写上天台记录
+
+    :param positions: 已查出的持仓；None 表示自行查询
+    :return: LiquidationResult
+
+    注意「恢复即停」的判定用的是**剩余持仓**的保证金率：
+    已被平掉的持仓 status 已变 closed，会被 open_only() 自动排除。
+    """
+    if positions is None:
+        positions = await fetch_open_positions(session, user.id)
+
+    # ---- 1. 强平前状态 ----
+    open_positions = open_only(positions)
+    ratio_before = calc_margin_ratio(user, open_positions) if open_positions else Decimal("Infinity")
+
+    result = LiquidationResult(
+        triggered=True,
+        margin_ratio_before=ratio_before,
+        margin_ratio_after=ratio_before,
+        balance_after=money(user.balance),
+    )
+
+    # ---- 2. 逐个强平 ----
+    ordered = sort_by_loss_desc(open_positions)
+    for position in ordered:
+        # 双重保险：前面几笔平仓有可能已经把这笔平掉（本实现一仓只平一次，防御性判断）
+        if not position.is_open:
+            continue
+
+        close_result = await close_position(
+            session,
+            user,
+            position,
+            reason=SettlementReason.LIQUIDATED,
+        )
+        result.closed.append(close_result)
+
+        # ---- 3. 恢复即停：重新计算剩余持仓的保证金率 ----
+        remaining = open_only(positions)
+        if not remaining:
+            break  # 已无持仓，无需再平
+        if calc_margin_ratio(user, remaining) > maintenance_margin():
+            break
+
+    # ---- 4. 强平后状态 ----
+    remaining = open_only(positions)
+    result.remaining_count = len(remaining)
+    result.balance_after = money(user.balance)
+    result.margin_ratio_after = (
+        calc_margin_ratio(user, remaining) if remaining else Decimal("Infinity")
+    )
+    result.total_pnl = money(sum((item.pnl for item in result.closed), Decimal("0")))
+    result.total_fee = money(sum((item.fee for item in result.closed), Decimal("0")))
+
+    # ---- 5. 爆仓后去向 + 上天台 ----
+    # 只有全部强平结束、确认仍资不抵债时，才做去向判定与上天台记录
+    action = await handle_after_liquidation(session, user)
+    result.action = action
+    if action.code == "rooftop":
+        result.rooftop = await trigger_rooftop(
+            session,
+            user,
+            total_assets=action.total_assets,
+            total_debt=action.total_debt,
+        )
+
+    return result
+
+
+async def check_liquidation(
+    session: AsyncSession,
+    user: User,
+    positions: Optional[Sequence[Position]] = None,
+) -> Optional[LiquidationResult]:
+    """爆仓巡检：保证金率 ≤ 0.5% 时执行强平（设计文档 8.3）。
+
+    :return: 触发了强平 → LiquidationResult；未触发 → None
+
+    返回 Optional 而不是 bool，是为了让调用方（tick 任务 / WebSocket）既能做
+    `if await check_liquidation(...):` 这样的真值判断，又能拿到被平了哪些仓的明细
+    （广播「XX 爆仓」事件需要这些数据）。
+
+    :param positions: 已查出的持仓；None 表示自行查询
+    """
+    # 无持仓时直接返回：没有仓位就不可能爆仓，也避免对空集求保证金率
+    if positions is None:
+        positions = await fetch_open_positions(session, user.id)
+
+    open_positions = open_only(positions)
+    if not open_positions:
+        return None
+
+    # 用纯判断函数做门槛检查，逻辑集中在 position.is_liquidation_triggered
+    if not is_liquidation_triggered(user, open_positions):
+        return None
+
+    return await liquidate(session, user, open_positions)
+
+
+# ===========================================================================
+# 爆仓后处理（设计文档 9.2）
+# ===========================================================================
+async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLiquidation:
+    """根据资产与欠款判定爆仓后去向（设计文档 9.2）。
+
+    判定树（逐条对应设计文档 9.2 伪代码）：
+
+        无欠款:
+            assets ≤ 0 → buji      （归零，无欠款）
+            assets > 0 → stay      （>0，无欠款）
+        有欠款:
+            assets ≥ debt:
+                还完正好归零 → buji
+                还完还有剩余 → stay
+            assets < debt   → rooftop （还不上）
+
+    :return: AfterLiquidation（code / label / 资产 / 欠款 / 是否资不抵债）
+    """
+    total_assets = money(user.balance)
+
+    loan = await get_active_loan(session, user.id)
+    total_debt = money(loan.remaining + loan.interest) if loan is not None else Decimal("0")
+
+    if total_debt <= 0:
+        # 无欠款
+        code = "buji" if total_assets <= 0 else "stay"
+    elif total_assets >= total_debt:
+        # 有欠款但还得上：看还完之后是否归零
+        code = "buji" if money(total_assets - total_debt) <= 0 else "stay"
+    else:
+        # 还不上的那一种
+        code = "rooftop"
+
+    return AfterLiquidation(
+        code=code,
+        label=AFTER_LIQUIDATION_LABELS[code],
+        total_assets=total_assets,
+        total_debt=total_debt,
+        is_insolvent=total_assets < total_debt,
+    )
+
+
+async def trigger_rooftop(
+    session: AsyncSession,
+    user: User,
+    total_assets: Any = None,
+    total_debt: Any = None,
+    channel_id: Optional[int] = None,
+    reason: str | RooftopReason = RooftopReason.LIQUIDATION_INSUFFICIENT,
+) -> RooftopRecord:
+    """记录「上天台」（设计文档 8.6 / 9.2）。
+
+    :param total_assets: 总资产快照；None 表示取当前余额
+    :param total_debt:   总欠款快照；None 表示实时计算（剩余本金 + 未付利息）
+    :param channel_id:   所属频道（Mode A 为 None）
+    :param reason:       上天台原因，目前仅确认 liquidation_insufficient
+    :return: 落库的 RooftopRecord
+
+    为什么要把资产与欠款**快照**存下来：
+    事后余额会被重置（设计文档 9.3 reset_account），如果只存 user_id，
+    复盘与成就统计就拿不到当时的真实数字了。
+    """
+    if total_assets is None:
+        total_assets = user.balance
+    if total_debt is None:
+        loan = await get_active_loan(session, user.id)
+        total_debt = (loan.remaining + loan.interest) if loan is not None else Decimal("0")
+
+    reason_value = reason.value if isinstance(reason, RooftopReason) else str(reason)
+    try:
+        reason_enum = RooftopReason(reason_value)
+    except ValueError:
+        reason_enum = RooftopReason.LIQUIDATION_INSUFFICIENT
+
+    record = RooftopRecord(
+        user_id=user.id,
+        channel_id=channel_id,
+        total_debt=money(total_debt),
+        total_assets=money(total_assets),
+        reason=reason_enum,
+    )
+    session.add(record)
+    await session.flush()
+    return record

@@ -1,0 +1,39 @@
+# 文件路径: backend/requirements.txt
+# 用途: 后端运行依赖。
+#
+# 版本说明（重要）
+# ------------------------------------------------------------------
+# 本文件里带 ✅ 的包，是**本次在 Python 3.12.7 上实际安装并通过 pytest 验证**的版本；
+# 带 ⚠️ 的包是运行/部署需要、但本次任务未安装（故未验证其版本兼容性）。
+# 全部使用 >= 约束留出升级空间；若要完全复现本次测试环境，按括号内版本安装即可。
+#
+# 本次验证通过的组合：
+#   fastapi 0.142.2 / pydantic 2.13.5 / pydantic-settings 2.15.0
+#   sqlalchemy 2.1.3 / asyncpg 0.32.0 / greenlet 3.5.6
+#   aiosqlite 0.22.1（测试用）/ pytest 9.1.1 / pytest-asyncio 1.4.0
+
+# ---------- Web 框架 ----------
+fastapi>=0.115            # ✅ 0.142.2
+uvicorn[standard]>=0.30   # ⚠️ 未安装验证（仅服务启动需要）
+# uvicorn 依赖：starlette（✅ 1.7.0，由 fastapi 带入）、httptools、uvloop(Linux)、watchfiles
+
+# ---------- 配置与校验 ----------
+pydantic>=2.5             # ✅ 2.13.5
+pydantic-settings>=2.2    # ✅ 2.15.0（提供 NoDecode，用于 CORS_ORIGINS 逗号写法）
+python-dotenv>=1.0        # ✅ 1.2.4（pydantic-settings 读 .env 依赖它）
+
+# ---------- 数据库 ----------
+sqlalchemy[asyncio]>=2.0  # ✅ 2.1.3（[asyncio] 会带入 greenlet）
+greenlet>=3.0             # ✅ 3.5.6（SQLAlchemy 异步 ORM 必需）
+asyncpg>=0.29             # ✅ 0.32.0（PostgreSQL 异步驱动）
+alembic>=1.13             # ⚠️ 未安装验证（数据库迁移）
+
+# ---------- 缓存与广播 ----------
+redis>=5.0                # ⚠️ 未安装验证（core/redis.py 用 redis.asyncio）
+
+# ---------- 认证 ----------
+bcrypt>=4.1               # ⚠️ 未安装验证（core/security.py 直接用 bcrypt，cost=12）
+python-jose[cryptography]>=3.3  # ⚠️ 未安装验证（core/security.py 用 jose 签发/校验 JWT）
+
+# ---------- 定时任务 ----------
+apscheduler>=3.10         # ⚠️ 未安装验证（tasks/ 调度 tick / 事件 / 分红 / 计息）
