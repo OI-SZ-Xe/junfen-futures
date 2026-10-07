@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 from app.core.database import session_scope
+from app.core.db_guard import run_db_task
 from app.services.dividend import (
     SCOPE_CLASS,
     SCOPE_PE,
@@ -78,6 +79,8 @@ class DividendTaskStats:
     ran_pe: bool = False
     results: List[DividendResult] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    # 因 DB 不可用/被关闭而跳过的分红步（降级运行，不算错误）
+    db_skipped: List[str] = field(default_factory=list)
 
     @property
     def total_paid(self) -> float:
@@ -90,6 +93,7 @@ class DividendTaskStats:
             "ran_pe": self.ran_pe,
             "total_paid": self.total_paid,
             "details": [result.as_dict() for result in self.results],
+            "db_skipped": list(self.db_skipped),
             "errors": list(self.errors),
         }
 
@@ -121,27 +125,44 @@ async def run_dividend_task() -> DividendTaskStats:
     if now - _state.last_class_ms >= CLASS_INTERVAL_S * 1000:
         stats.ran_class = True
         _state.last_class_ms = now
-        try:
+
+        async def _job_class() -> DividendResult:
             async with session_scope() as session:
-                result = await distribute_dividend(session, scope="class", now=now)
-            stats.results.append(result)
-            _log_result(result)
-        except Exception as exc:  # noqa: BLE001
+                return await distribute_dividend(session, scope="class", now=now)
+
+        try:
+            # run_db_task：DB 不可用时 2s 内返回 None 并熔断，不拖住调度器
+            result = await run_db_task(_job_class, label="dividend.class", fallback=None)
+        except Exception as exc:  # noqa: BLE001 - 非连接类异常（业务/代码缺陷）
             logger.exception("班级分红失败: %s", exc)
             stats.errors.append("class")
+        else:
+            if result is None:
+                stats.db_skipped.append("class")
+            else:
+                stats.results.append(result)
+                _log_result(result)
 
     # ---- 2) 体育分红（每 10 分钟）----
     if now - _state.last_pe_ms >= PE_INTERVAL_S * 1000:
         stats.ran_pe = True
         _state.last_pe_ms = now
-        try:
+
+        async def _job_pe() -> DividendResult:
             async with session_scope() as session:
-                result = await distribute_dividend(session, scope="pe", now=now)
-            stats.results.append(result)
-            _log_result(result)
+                return await distribute_dividend(session, scope="pe", now=now)
+
+        try:
+            result = await run_db_task(_job_pe, label="dividend.pe", fallback=None)
         except Exception as exc:  # noqa: BLE001
             logger.exception("体育分红失败: %s", exc)
             stats.errors.append("pe")
+        else:
+            if result is None:
+                stats.db_skipped.append("pe")
+            else:
+                stats.results.append(result)
+                _log_result(result)
 
     return stats
 

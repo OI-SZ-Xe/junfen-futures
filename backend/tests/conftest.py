@@ -213,3 +213,23 @@ def _isolate_price_cache():
     clear_price_cache()
     yield
     clear_price_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_circuit_breakers():
+    """每个用例前后重置 DB / Redis 两个熔断器。
+
+    ★ 为什么必须全局做（而不只在 test_tasks_degraded.py 里做）：
+      熔断状态是**进程级**的。test_tasks_degraded.py 会故意把 Redis 熔断打开，
+      若不在每个用例前重置，后续文件（如 test_market.py）的所有 Redis 断言
+      都会因为「熔断中直接被跳过」而失败 —— 且失败信息完全不指向真因。
+      放在 conftest 里才是可靠的隔离。
+    """
+    from app.core.db_guard import reset_db_guard
+    from app.core.redis_guard import reset_redis_guard
+
+    reset_db_guard()
+    reset_redis_guard()
+    yield
+    reset_db_guard()
+    reset_redis_guard()

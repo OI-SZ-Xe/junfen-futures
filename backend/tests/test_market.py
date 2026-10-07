@@ -438,10 +438,17 @@ class TestResilience:
 
     @pytest_asyncio.fixture
     async def broken_redis(self, monkeypatch):
-        """模拟 Redis 完全不可用。"""
+        """模拟 Redis 完全不可用。
+
+        ⚠️ 故意抛 ConnectionError 而不是 RuntimeError：
+           core/circuit.py 会用异常类型区分「连不上」与「代码写错」。
+           真实的 Redis 不可用就是 ConnectionError（redis.exceptions.ConnectionError
+           本身就是 ConnectionError 的子类），抛 RuntimeError 反而会被当成
+           业务 bug 而原样上抛 —— 而那不是我们想测的场景。
+        """
 
         def _boom():
-            raise RuntimeError("redis down")
+            raise ConnectionError("Error 22 connecting to localhost:6379")
 
         monkeypatch.setattr("app.services.market.get_redis_client", _boom)
         yield

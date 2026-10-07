@@ -12,7 +12,12 @@ from typing import Any, Dict, Final, Optional
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import (
+    DisconnectionError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import get_settings
@@ -36,6 +41,11 @@ class ErrorCode:
     CONFLICT: Final[str] = "CONFLICT"
     FORBIDDEN: Final[str] = "FORBIDDEN"
     RATE_LIMITED: Final[str] = "RATE_LIMITED"
+
+    # ---------- 基础设施不可用 ----------
+    # 与「业务错误」区分开：前端可以据此提示「稍后重试」而不是报错弹窗，
+    # 监控也可以把它们单独归类（不应与真实代码缺陷混在一起告警）。
+    DATABASE_UNAVAILABLE: Final[str] = "DATABASE_UNAVAILABLE"
 
     # ---------- 认证与用户 ----------
     AUTH_FAILED: Final[str] = "AUTH_FAILED"
@@ -78,11 +88,18 @@ class AppException(Exception):
     """所有可预期业务异常的基类。
 
     子类只需覆盖 code / message / status_code 三个类属性即可。
+
+    :cvar expected: 是否为「预期内的降级」而非故障。
+        默认 False。当依赖不可用（如 DatabaseUnavailableError，503）时置 True，
+        这样日志会以 WARNING 记录、**不打堆栈** —— 否则一个预期内的降级
+        会在每次请求时打印一整套 Traceback，把真正的错误淹没，
+        也会误导监控（把「依赖挂了」当成「代码有 bug」）。
     """
 
     code: str = ErrorCode.INTERNAL_ERROR
     message: str = "服务器内部错误"
     status_code: int = status.HTTP_400_BAD_REQUEST
+    expected: bool = False
 
     def __init__(
         self,
@@ -133,6 +150,26 @@ class RateLimitedError(AppException):
     code: str = ErrorCode.RATE_LIMITED
     message: str = "请求过于频繁，请稍后再试"
     status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
+
+
+class DatabaseUnavailableError(AppException):
+    """数据库暂时不可用（已熔断 / 连接失败 / 连接超时）。
+
+    为什么用 503 而不是 500：
+      · 500 会被当成「代码缺陷」，污染错误告警；
+      · 503 语义准确（服务暂时不可用），前端可提示「稍后重试」，
+        平台与网关也能识别出这是后端依赖问题而非程序 bug。
+    为什么必须**快速**抛出（见 api/deps.get_db）：
+      DB 不可达时 asyncpg 默认要等 21s（实测），加上连接超时后也要 ~2s；
+      若不快速失败，每个 API 请求都会挂 2s 再报 500，
+      在并发下很快耗尽连接池与 worker，把小故障放大成站点不可用。
+    """
+
+    code: str = ErrorCode.DATABASE_UNAVAILABLE
+    message: str = "数据库暂时不可用，请稍后重试"
+    status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE
+    # 预期内的降级：日志只记 WARNING、不打堆栈（见 AppException.expected 说明）
+    expected: bool = True
 
 
 # ===========================================================================
@@ -382,9 +419,15 @@ def _response_headers() -> Dict[str, str]:
 
 
 async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
-    """业务异常处理器：4xx 记为 warning，5xx 记为 error 并带堆栈。"""
+    """业务异常处理器：4xx 记为 warning，5xx 记为 error 并带堆栈。
+
+    例外：exc.expected = True（预期内的降级，如依赖不可用）即使是 5xx，
+    也只记 WARNING 且不打堆栈 —— 否则每次请求都喷一整套 Traceback，
+    既刷屏又会把「依赖挂了」误报成「代码 bug」。
+    """
     is_server_error = exc.status_code >= 500
-    log = logger.error if is_server_error else logger.warning
+    is_noisy = is_server_error and not exc.expected
+    log = logger.error if is_noisy else logger.warning
     log(
         "业务异常 %s %s -> %s(%s): %s",
         request.method,
@@ -392,7 +435,7 @@ async def app_exception_handler(request: Request, exc: AppException) -> JSONResp
         exc.code,
         exc.status_code,
         exc.message,
-        exc_info=is_server_error,
+        exc_info=is_noisy,
     )
     return JSONResponse(
         status_code=exc.status_code,
@@ -481,6 +524,33 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     )
 
 
+async def database_connectivity_handler(request: Request, exc: Exception) -> JSONResponse:
+    """数据库**连接类**异常（断连/超时）→ 503，并顺手触发熔断。
+
+    这是运行期间才发现 DB 挂掉的第一现场：熔断器此时还是关闭的，
+    真正的连接尝试在这里失败。把异常映射为 503（而不是 500）并标记熔断，
+    后续请求就会被 api/deps.get_db 在入口处**零开销**拒绝。
+    """
+    from app.core.db_guard import mark_db_unavailable
+
+    mark_db_unavailable(exc)
+    logger.warning(
+        "数据库连接异常 %s %s → 503（已触发熔断，后续请求将快速失败）: %s",
+        request.method,
+        request.url.path,
+        exc,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "code": ErrorCode.DATABASE_UNAVAILABLE,
+            "message": "数据库暂时不可用，请稍后重试",
+            "detail": None if settings.is_production else {"error": repr(exc)},
+        },
+        headers=_response_headers(),
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """在 FastAPI 应用上注册全部异常处理器（由 main.py 调用）。
 
@@ -490,5 +560,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
     app.add_exception_handler(IntegrityError, sqlalchemy_integrity_error_handler)  # type: ignore[arg-type]
+    # 连接类异常（断连/超时）→ 503 + 熔断。
+    # 注意不能注册 OSError（太宽）；只注册 SQLAlchemy 的连接/断开类异常。
+    for exc_type in (OperationalError, InterfaceError, DisconnectionError):
+        app.add_exception_handler(exc_type, database_connectivity_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(TimeoutError, database_connectivity_handler)  # type: ignore[arg-type]
     app.add_exception_handler(Exception, unhandled_exception_handler)
     logger.debug("全局异常处理器已注册")

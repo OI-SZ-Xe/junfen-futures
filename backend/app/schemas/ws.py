@@ -1,0 +1,163 @@
+# 文件路径: backend/app/schemas/ws.py
+# 用途: WebSocket 统一消息协议 —— 消息信封、消息类型、关闭码。
+#
+# 协议来源（设计文档 15.2 / 15.3，原文照抄）
+# ------------------------------------------------------------------
+#   15.2 消息格式：
+#       {"type": "message_type", "channel_id": 1, "timestamp": 1234567890, "data": {}}
+#   15.3 消息类型（完整清单）：
+#       tick             S→C  行情推送    {prices: {symbol: price}}
+#       event            S→C  事件触发    {event_type, symbols, magnitude, description}
+#       news             S→C  新闻推送    {content, symbol, source}
+#       player_update    S→C  玩家状态    {user_id, balance, positions}
+#       liquidation      S→C  强平通知    {user_id, total_loss, reason}
+#       announcement     S→C  导演公告    {content}
+#       channel_status   S→C  频道状态    {status}
+#       trade            C→S  交易请求    {symbol, side, quantity, leverage, type, price}
+#       trade_result     S→C  交易结果    {success, order_id, message}
+#       achievement      S→C  成就解锁    {code, name, description}
+#       price_set        S→C  导演改价    {symbol, price}
+#
+# 【timestamp 的单位：epoch 毫秒】（决策 D1）
+#   文档示例写的是 1234567890，这个量级更像「秒」；但本系统里：
+#     · ticks 表的 ts 列是**毫秒**（引擎 now_ms()）
+#     · K 线桶、限价单过期、事件调度全部按毫秒对齐
+#   若 WebSocket 用秒，前端就要在两套单位间来回换算，是最容易埋 bug 的地方。
+#   因此统一采用**毫秒**，并在每个消息里保持一致。
+#
+# 【本文件额外补充的类型（文档未定义，但真实运行必须有）】
+#   connected    S→C  连接就绪（回传 user_id / channel_id / 服务器时间）
+#   snapshot     S→C  首屏行情快照（连上就先给一份，不用等下一帧 tick）
+#   pong         S→C  心跳回应（客户端发 {"type":"ping"}）
+#   subscribed   S→C  订阅确认
+#   error        S→C  非致命错误（不关连接，避免客户端一行错误就重连）
+#   These are additive：客户端不认识时忽略即可（所有消息都带 type）。
+
+from __future__ import annotations
+
+import time
+from enum import Enum
+from typing import Any, Dict, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+__all__ = [
+    "WsMessageType",
+    "WsMessage",
+    "WsInbound",
+    "build_message",
+    "now_ms",
+    "WS_CLOSE_NORMAL",
+    "WS_CLOSE_AUTH_FAILED",
+    "WS_CLOSE_FORBIDDEN",
+    "WS_CLOSE_NOT_FOUND",
+    "WS_CLOSE_SLOW_CONSUMER",
+    "WS_CLOSE_REPLACED",
+    "WS_CLOSE_UNAVAILABLE",
+    "DROPPABLE_TYPES",
+]
+
+# ===========================================================================
+# 服务端 → 客户端 的消息类型
+# ===========================================================================
+class WsMessageType(str, Enum):
+    """全部消息类型（文档 15.3 + 本文件补充的 6 个系统消息）。"""
+
+    # ---- 文档 15.3 定义 ----
+    TICK = "tick"
+    EVENT = "event"
+    NEWS = "news"
+    PLAYER_UPDATE = "player_update"
+    LIQUIDATION = "liquidation"
+    ANNOUNCEMENT = "announcement"
+    CHANNEL_STATUS = "channel_status"
+    TRADE = "trade"                  # C→S（客户端发起）
+    TRADE_RESULT = "trade_result"
+    ACHIEVEMENT = "achievement"
+    PRICE_SET = "price_set"
+
+    # ---- 补充的系统消息 ----
+    CONNECTED = "connected"
+    SNAPSHOT = "snapshot"
+    PONG = "pong"
+    SUBSCRIBED = "subscribed"
+    ERROR = "error"
+
+
+# 允许「队列满时丢弃」的消息类型。
+# 行情是可再生的：丢一帧 tick，500ms 后就又来一帧，不影响正确性；
+# 但强平通知、公告、交易结果必须送达 —— 队列满说明该客户端已经彻底跟不上，
+# 这时直接断开比悄悄丢掉关键消息更安全（前端会自动重连并补齐状态）。
+DROPPABLE_TYPES: frozenset[str] = frozenset({WsMessageType.TICK.value})
+
+
+# ===========================================================================
+# 关闭码（WebSocket close code）
+# ===========================================================================
+# 4000-4999 为应用自定义区间（RFC 6455 约定）
+WS_CLOSE_NORMAL: int = 1000          # 正常关闭
+WS_CLOSE_UNAVAILABLE: int = 1013     # 服务暂时不可用（标准码）→ 数据库/Redis 不可用
+WS_CLOSE_AUTH_FAILED: int = 4001     # 认证失败（文档 12.2 伪代码用的就是 4001）
+WS_CLOSE_FORBIDDEN: int = 4003       # 已认证但无权限（非频道成员 / 非导演）
+WS_CLOSE_NOT_FOUND: int = 4004       # 频道不存在
+WS_CLOSE_SLOW_CONSUMER: int = 4008   # 客户端消费过慢，发送队列已满
+WS_CLOSE_REPLACED: int = 4009        # 同一账号在同一频道重复连接（新连接顶掉旧连接）
+
+
+# ===========================================================================
+# 消息信封
+# ===========================================================================
+def now_ms() -> int:
+    """当前时间（epoch 毫秒）—— 与引擎 / ticks 表同一口径。"""
+    return int(time.time() * 1000)
+
+
+class WsMessage(BaseModel):
+    """统一消息信封（服务端→客户端）。
+
+    channel_id 为 0 表示「Mode A 全局频道」（见 ws/deps.GLOBAL_CHANNEL_ID）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str = Field(description="消息类型，见 WsMessageType")
+    channel_id: int = Field(default=0, description="频道 ID；0 表示 Mode A 全局")
+    timestamp: int = Field(default_factory=now_ms, description="消息时间（epoch 毫秒）")
+    data: Dict[str, Any] = Field(default_factory=dict, description="载荷")
+
+
+class WsInbound(BaseModel):
+    """客户端→服务端的消息（宽松解析：未知字段忽略，未知类型由处理器兜底）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Optional[str] = Field(default=None, description="消息类型，如 ping / trade / subscribe")
+    data: Dict[str, Any] = Field(default_factory=dict, description="载荷")
+
+
+def build_message(
+    msg_type: str | WsMessageType,
+    data: Optional[Dict[str, Any]] = None,
+    *,
+    channel_id: int = 0,
+    timestamp: Optional[int] = None,
+) -> Dict[str, Any]:
+    """构造统一格式的消息字典。
+
+    统一走这个函数而不是各处手写 dict，好处：
+      · 键名不会写错（三个字段少一个前端就得做兼容）
+      · timestamp 永远存在且是毫秒，不用每个调用点自己取时间
+      · 返回**纯 dict**（不是 pydantic 对象），可以直接交给 ws.send_json
+
+    :param msg_type: 消息类型（字符串或枚举）
+    :param data:     载荷，None 视为空 dict
+    :param channel_id: 频道 ID；全局消息用 0
+    :param timestamp: 指定时间（测试用）；None 取当前毫秒
+    """
+    type_value = msg_type.value if isinstance(msg_type, WsMessageType) else str(msg_type)
+    return {
+        "type": type_value,
+        "channel_id": int(channel_id),
+        "timestamp": now_ms() if timestamp is None else int(timestamp),
+        "data": dict(data) if data else {},
+    }

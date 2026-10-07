@@ -15,6 +15,19 @@
 #   任何一步出错都只影响本步，绝不中断 500ms 的节奏，也不会让调度器停摆。
 #   所有错误汇总在返回的 TickStats.errors 里，便于监控与排查。
 #
+# 【DB 降级：步骤 4/5/6 都必须能在 DB 不可用时“秒退”（真实故障修复）】
+#   现象：无 PostgreSQL 启动时，步骤 5（撮合）查库会阻塞很久（实测丢包场景 21s），
+#   tick 一直不结束 → APScheduler 的 max_instances=1 生效 → 后续 tick 全部被 skip，
+#   日志被 maximum number of running instances reached 刷屏。
+#   修复：步骤 4/5/6 全部经 core/db_guard.run_db_task 执行，得到三层保护：
+#     · 硬超时 2s（asyncio.wait_for）        —— 保证单步耗时上限
+#     · 熔断 30s（首次失败后的零开销跳过）   —— 保证后续 tick 不再被拖
+#     · 日志只在状态变化时打（不刷屏）
+#   另：core/database.py 给引擎加了 connect_args timeout，让 asyncpg 自己快速失败。
+#   结果：DB 挂了，行情依旧 500ms 一跳（价格写 Redis/K 线照常），
+#   只是「撮合/巡检/采样」暂停，恢复后自动继续。
+#   被跳过的步骤记在 TickStats.db_skipped（不是 errors —— 降级不是故障）。
+#
 # 【引擎是进程级单例】
 #   Mode A 引擎持有全部品种的当前价格与 tick 计数，必须是单例；
 #   若每次 tick 新建一个，价格会不断被重置为初始值。
@@ -43,12 +56,14 @@ from typing import Any, Dict, List, Mapping, Optional
 from sqlalchemy import select
 
 from app.core.database import session_scope
+from app.core.db_guard import db_available_now, run_db_task
+from app.core.redis_guard import redis_available_now
 from app.models.base import ChannelMode, OrderSide, OrderStatus, OrderType, PositionStatus
 from app.models.order import Order
 from app.models.position import Position
 from app.models.tick import Tick
 from app.models.user import User
-from app.services import market
+from app.services import broadcast, market
 from app.services.engine import ModeAEngine, now_ms
 from app.services.liquidation import check_liquidation
 from app.services.position import now_utc
@@ -63,14 +78,19 @@ __all__ = [
     "get_mode_a_engine",
     "reset_mode_a_engine",
     "run_tick",
+    "match_limit_orders",
+    "scan_liquidations",
+    "_notify_liquidation",
 ]
 
 # 每多少个 tick 往 ticks 表写一组采样（默认 10 → 约 2.2 行/秒）
 TICK_DB_SAMPLE_EVERY: int = 10
 
-# 是否打印每 tick 的广播占位日志。开启后每秒 2 行；
-# 接入真正的 WebSocket 广播后建议置 False（或把级别降到 DEBUG）。
-LOG_TICK_BROADCAST: bool = True
+# 是否把每帧广播也打一条日志。
+# 现在已有**真正的 WebSocket 广播**（并会把送达连接数计入 TickStats），
+# 因此默认关闭 —— 否则每秒两行「tick 已广播」会把真正有用的日志淹掉。
+# 需要排查广播问题时把它设为 True（或看 /health 的 websocket 统计）。
+LOG_TICK_BROADCAST: bool = False
 
 
 # ===========================================================================
@@ -118,11 +138,24 @@ class TickStats:
     orders_expired: int = 0                              # 过期失效的限价单数
     liquidated_users: List[int] = field(default_factory=list)  # 本 tick 被强平的用户
     errors: List[str] = field(default_factory=list)      # 出错的步骤名，便于监控告警
+    # 因 DB 不可用/被关掉而**主动跳过**的步骤名。
+    # 单独一列而不是塞进 errors：降级不是故障 —— tick 循环仍然健康，
+    # 只是暂时不做 DB 相关工作；监控应区别对待这两类信号。
+    db_skipped: List[str] = field(default_factory=list)
+    # 本 tick 是否因 Redis 不可用而跳过了行情落 Redis（内存镜像仍然已更新）
+    redis_degraded: bool = False
+    # 本 tick 行情被推送给多少个 WebSocket 连接（0 = 无人在线，属正常）
+    clients_notified: int = 0
 
     @property
     def ok(self) -> bool:
-        """本次 tick 是否一切正常。"""
+        """本次 tick 是否一切正常（被跳过不算错误，见 db_skipped 说明）。"""
         return not self.errors
+
+    @property
+    def degraded(self) -> bool:
+        """本次 tick 是否处于降级运行（跳过了 DB 步骤，或 Redis 未能写入）。"""
+        return bool(self.db_skipped) or self.redis_degraded
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -135,6 +168,10 @@ class TickStats:
             "orders_expired": self.orders_expired,
             "liquidated_users": list(self.liquidated_users),
             "ok": self.ok,
+            "degraded": self.degraded,
+            "redis_degraded": self.redis_degraded,
+            "clients_notified": self.clients_notified,
+            "db_skipped": list(self.db_skipped),
             "errors": list(self.errors),
         }
 
@@ -169,38 +206,66 @@ async def run_tick() -> TickStats:
     try:
         applied = await market.publish_tick(prices, ts=ts, event_tag=engine.last_event_tag)
         stats.prices_written = len(applied)
+        # 内存镜像总是会更新（market 内部先写镜像再写 Redis），
+        # 因此这里只标记「Redis 侧是否降级」，价格本身仍然有效。
+        stats.redis_degraded = not redis_available_now()
     except Exception as exc:  # noqa: BLE001
         logger.exception("行情发布失败: %s", exc)
         stats.errors.append("market")
 
-    # ---- 步骤 3：广播（占位，等 ws/manager.py 接入）----
+    # ---- 步骤 3：广播（推送给所有 WebSocket 连接）----
+    # 经 services.broadcast：内部已吞掉所有异常（广播失败不能影响行情推进）。
     try:
-        _log_broadcast(engine, applied, ts)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("广播占位失败: %s", exc)
+        stats.clients_notified = await broadcast.broadcast_market(
+            applied, ts=ts, event_tag=engine.last_event_tag
+        )
+        if LOG_TICK_BROADCAST:
+            logger.info(
+                "[广播] tick #%d 已推送 %d 个连接（%d 个品种）",
+                engine.tick_index,
+                stats.clients_notified,
+                len(applied),
+            )
+    except Exception as exc:  # noqa: BLE001 - 双保险（broadcast 自身已容错）
+        logger.exception("行情广播失败: %s", exc)
         stats.errors.append("broadcast")
 
     # ---- 步骤 4：tick 采样落库（每 TICK_DB_SAMPLE_EVERY 个 tick 存一次）----
     if _tick_counter % TICK_DB_SAMPLE_EVERY == 0:
         try:
-            stats.tick_rows_saved = await _persist_tick_sample(prices, ts, engine.last_event_tag)
+            saved = await _persist_tick_sample(prices, ts, engine.last_event_tag)
+            stats.tick_rows_saved = saved
+            if saved == 0:
+                # 0 行有两种可能：被熔断跳过、或 DB 被主动关掉（ENABLE_DB_TASKS=false）。
+                # 单独记到 db_skipped：降级不是故障，不该污染 errors。
+                stats.db_skipped.append("persist_tick")
         except Exception as exc:  # noqa: BLE001
             logger.exception("tick 采样落库失败: %s", exc)
             stats.errors.append("persist_tick")
 
     # ---- 步骤 5：限价单撮合 ----
+    # run_db_task 保证：DB 不可用时 2s 内返回 (0,0,0) 并进入熔断，
+    # 绝不把 tick 卡住（见 core/db_guard.py 里的故障复盘与实测数据）。
     try:
         filled, cancelled, expired = await match_limit_orders()
         stats.orders_filled = filled
         stats.orders_cancelled = cancelled
         stats.orders_expired = expired
+        if (filled, cancelled, expired) == (0, 0, 0) and not db_available_now():
+            stats.db_skipped.append("match_orders")
     except Exception as exc:  # noqa: BLE001
         logger.exception("限价单撮合失败: %s", exc)
         stats.errors.append("match_orders")
 
     # ---- 步骤 6：爆仓巡检（按用户聚合，保证金率 ≤ 0.5% 即强平）----
     try:
-        stats.liquidated_users = await scan_liquidations()
+        liquidated = await scan_liquidations()
+        stats.liquidated_users = liquidated
+        if not liquidated and not db_available_now():
+            stats.db_skipped.append("liquidation")
+        # 强平通知只发给**当事玩家**（别人的爆仓不该出现在你的屏幕上）
+        for user_id in liquidated:
+            await _notify_liquidation(user_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception("爆仓巡检失败: %s", exc)
         stats.errors.append("liquidation")
@@ -209,10 +274,10 @@ async def run_tick() -> TickStats:
 
 
 def _log_broadcast(engine: ModeAEngine, prices: Mapping[str, Decimal], ts: int) -> None:
-    """广播占位实现：只打日志。
+    """【已废弃】旧的广播占位实现。
 
-    接入 ws/manager.py 后替换为：
-        await manager.broadcast_market(prices, ts=ts, event_tag=engine.last_event_tag)
+    真正的广播已在 run_tick 步骤 3 中经 services.broadcast.broadcast_market() 完成。
+    保留本函数仅为兼容可能的旧引用（含历史文档/测试），新代码不要调用它。
     """
     if not LOG_TICK_BROADCAST or not prices:
         return
@@ -223,6 +288,38 @@ def _log_broadcast(engine: ModeAEngine, prices: Mapping[str, Decimal], ts: int) 
         ts,
         len(prices),
         preview,
+    )
+
+
+async def _notify_liquidation(user_id: int) -> None:
+    """给被强平玩家推一条 liquidation 通知（带去向按钮文案）。
+
+    载荷按设计文档 15.3：{user_id, total_loss, reason}；
+    另外附上 detail（平仓笔数 + 去向文案），前端强平弹窗需要它。
+
+    金额从数据库现算（巡检刚结束，此刻余额就是爆仓后的真实值）。
+    """
+
+    async def _job() -> Dict[str, Any]:
+        async with session_scope() as session:
+            user = await session.get(User, user_id)
+            if user is None:
+                return {}
+            return {"balance": user.balance, "frozen": user.frozen}
+
+    info = await run_db_task(_job, label="tick.liquidation_notify", fallback=None, allow_probe=False)
+    if not info:
+        return
+
+    await broadcast.broadcast_liquidation(
+        user_id,
+        total_loss=info.get("balance", 0),
+        reason="liquidation_insufficient",
+        detail={
+            "balance_after": info.get("balance", 0),
+            "frozen": info.get("frozen", False),
+            "message": "保证金率低于 0.5%，已被强制平仓",
+        },
     )
 
 
@@ -253,16 +350,42 @@ async def _persist_tick_sample(
     if not rows:
         return 0
 
-    async with session_scope() as session:
-        session.add_all(rows)
-    return len(rows)
+    # 实际的 DB 写入放进 _job，交给 run_db_task 统一做超时/熔断保护。
+    # 返回 0 表示「本次未写入」（被熔断跳过、或 DB 被关掉），调用方据此记为降级。
+    async def _job() -> int:
+        async with session_scope() as session:
+            session.add_all(rows)
+        return len(rows)
+
+    saved = await run_db_task(
+        _job, label="tick.persist_sample", fallback=0, allow_probe=False
+    )
+    return int(saved or 0)
 
 
 # ===========================================================================
 # 步骤 5：限价单撮合
 # ===========================================================================
 async def match_limit_orders() -> tuple[int, int, int]:
-    """撮合所有挂单中的限价单（设计文档 6.5 / 决策 P4）。
+    """撮合所有挂单中的限价单（带快速失败保护）。
+
+    :return: (成交数, 因余额不足撤单数, 过期数)
+
+    本函数是**薄外层**：只负责把实际执行体交给 db_guard 保护，
+    因此 DB 不可用时能在 2s 内返回 (0, 0, 0) 并进入熔断，不会把 tick 卡住。
+    具体撮合规则见下面的 _match_limit_orders_job。
+    """
+    result = await run_db_task(
+        _match_limit_orders_job,
+        label="tick.match_orders",
+        fallback=(0, 0, 0),
+        allow_probe=False,
+    )
+    return (0, 0, 0) if result is None else result
+
+
+async def _match_limit_orders_job() -> tuple[int, int, int]:
+    """撮合的实际执行体（设计文档 6.5 / 决策 P4）。
 
     对每笔 pending 限价单依次判断：
       1) **已过期**（超过 3 分钟）→ 置 expired
@@ -270,8 +393,6 @@ async def match_limit_orders() -> tuple[int, int, int]:
       3) 达价 → 调 trade.fill_limit_order()：
            · 余额足够 → 成交（建仓 + 扣款 + 置 filled）
            · 余额不足 → 置 cancelled（P4 规则：不成交、不扣款）
-
-    :return: (成交数, 因余额不足撤单数, 过期数)
     """
     async with session_scope() as session:
         stmt = select(Order).where(
@@ -354,14 +475,31 @@ async def match_limit_orders() -> tuple[int, int, int]:
 # 步骤 6：爆仓巡检
 # ===========================================================================
 async def scan_liquidations() -> List[int]:
-    """巡检全部未平仓持仓，保证金率 ≤ 0.5% 的用户立即强平。
+    """巡检全部未平仓持仓并强平（带快速失败保护）。
+
+    :return: 本 tick 被强平的用户 ID 列表（DB 不可用时为空列表）
+
+    本函数是**薄外层**：DB 不可用时 2s 内返回空列表并进入熔断，
+    避免爆仓巡检把 tick 拖死。具体规则见 _scan_liquidations_job。
+    注意 fallback 用 None（而不是 []）—— 这样能区分
+    「巡检过、确实没人该强平」与「压根没巡检」，调用方据此上报降级。
+    """
+    result = await run_db_task(
+        _scan_liquidations_job,
+        label="tick.liquidation_scan",
+        fallback=None,
+        allow_probe=False,
+    )
+    return [] if result is None else result
+
+
+async def _scan_liquidations_job() -> List[int]:
+    """强平巡检的实际执行体。
 
     实现要点：
       · **一次**查出所有未平仓持仓，再按 user_id 聚合 —— 避免每个用户一次查询
       · 强平判定复用 liquidation.check_liquidation()（未触发时返回 None）
       · 单个用户强平失败不影响其他用户（内部 try/except）
-
-    :return: 本 tick 被强平的用户 ID 列表
     """
     async with session_scope() as session:
         stmt = select(Position).where(Position.status == PositionStatus.OPEN)

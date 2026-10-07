@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 from typing import Annotated, Optional
 
 from fastapi import Depends, Request
@@ -29,9 +30,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-# 复用已有的会话依赖（见文件头说明 1）
+# 复用已有的会话工厂（会话生命周期只写一份，见下方 get_db 的说明）
 from app.core.database import get_session
+from app.core.db_guard import db_available_now
 from app.core.exceptions import (
+    DatabaseUnavailableError,
     InvalidTokenError,
     PermissionDeniedError,
     UserNotFoundError,
@@ -63,8 +66,29 @@ __all__ = [
 # ===========================================================================
 # 基础依赖
 # ===========================================================================
-# 数据库会话：等价于 core.database.get_session
-get_db = get_session
+async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """请求级数据库会话依赖（含**快速失败**）。
+
+    ★ 为什么不能直接用 core.database.get_session：
+      DB 不可达时，建立连接要等 ~2s（已加 connect timeout；未加时是 21s），
+      而每个请求都要新建会话 —— 于是每个 API 请求都会挂 2s 再报 500，
+      并发下很快耗尽 worker 与连接池，把小故障放大成站点不可用。
+      （真实复现：/api/leaderboard/balance 返回 500 + TimeoutError。）
+      因此这里在入口先看熔断状态：已熔断 → **零开销**直接 503。
+
+    会话生命周期仍复用 core/database.get_session（只写一份，避免两处 config 不一致）。
+    这里用 async for 委托：外层生成器被关闭时，内层会在 finally 里 close 会话，
+    而 SQLAlchemy 的 close() 会隐式回滚未提交事务，不会泄连。
+    """
+    if not db_available_now():
+        raise DatabaseUnavailableError(
+            "数据库当前不可用（已熔断），该请求无法处理，请稍后重试",
+            detail={"retry_after_s": 30},
+        )
+
+    async for session in get_session():
+        yield session
+
 
 # Redis：等价于 core.redis.get_redis（共享进程级连接池，请求内不关闭）
 get_redis_dep = get_redis

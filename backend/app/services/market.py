@@ -54,6 +54,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from app.core.exceptions import SymbolNotFoundError
 from app.core.redis import RedisKeys, get_redis_client
+from app.core.redis_guard import redis_available_now, run_redis_task
 from app.services.engine.base import clamp_price, now_ms, quantize_price, to_decimal
 from app.services.engine.symbols import SYMBOLS, get_all_symbols, get_initial
 
@@ -270,12 +271,17 @@ async def update_price(
 
     # 不带快照：只更新镜像与全品种最新价 Hash
     _PRICE_MIRROR[symbol] = value
-    try:
+
+    async def _job() -> None:
         redis = get_redis_client()
         await redis.hset(RedisKeys.market_latest_prices(), symbol, str(value))
-    except Exception as exc:  # noqa: BLE001 - 缓存失败不应中断行情推进
-        logger.warning("写入 Redis 行情失败（已仅更新内存镜像）: %s %s: %s", symbol, value, exc)
 
+    # 经 run_redis_task：Redis 不可用时 2s 内返回并熔断，
+    # 后续 tick 零开销跳过（内存镜像已更新，行情不受影响）。
+    # 经 run_redis_task：Redis 不可用时 2s 内返回并熔断，
+    # 后续 tick 零开销跳过（内存镜像已更新，行情不受影响）。
+    # allow_probe=False —— 这是 500ms 热路径，不允许充当恢复探针（见 core/circuit.py）。
+    await run_redis_task(_job, label="market.update_price", fallback=None, allow_probe=False)
     return value
 
 
@@ -312,7 +318,7 @@ async def update_prices(prices: Mapping[str, Any], ts: Optional[int] = None) -> 
     if not applied:
         return applied
 
-    try:
+    async def _job() -> None:
         redis = get_redis_client()
         pipe = redis.pipeline()
         latest_key = RedisKeys.market_latest_prices()
@@ -323,8 +329,11 @@ async def update_prices(prices: Mapping[str, Any], ts: Optional[int] = None) -> 
                 snapshot["change_pct"] = f"{changes[symbol]:.8f}"
             pipe.hset(RedisKeys.market_tick(symbol), mapping=snapshot)
         await pipe.execute()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("批量写入 Redis 行情失败（已仅更新内存镜像）: %s", exc)
+
+    # 经 run_redis_task 保护：Redis 挂掉时本次最多花 2s，之后 30s 内全部零开销跳过。
+    # 注意：内存镜像在上面已经更新完毕，因此行情、撮合、盈亏、爆仓判断全部照常。
+    # allow_probe=False —— 热路径不当探针。
+    await run_redis_task(_job, label="market.update_prices", fallback=None, allow_probe=False)
 
     return applied
 
@@ -367,11 +376,14 @@ async def refresh_from_redis(symbols: Optional[Iterable[str]] = None) -> int:
     Redis 不可用时返回 0（不抛异常），镜像保持原样。
     """
     targets = list(symbols) if symbols is not None else get_all_symbols()
-    try:
+
+    async def _job() -> Dict[str, str]:
         redis = get_redis_client()
-        raw: Dict[str, str] = await redis.hgetall(RedisKeys.market_latest_prices())
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("从 Redis 刷新行情失败: %s", exc)
+        return await redis.hgetall(RedisKeys.market_latest_prices())
+
+    raw = await run_redis_task(_job, label="market.refresh_from_redis", fallback=None)
+    if raw is None:
+        # Redis 不可用（或被熔断跳过）→ 镜像保持原样，不报错
         return 0
 
     refreshed = 0
@@ -441,35 +453,42 @@ async def append_tick_to_kline(
     bucket = bucket_start(stamp, period)
     value = _normalize_price(price)
 
+    # 快路径：Redis 已被熔断时直接返回，连锁都不抢（
+    # 否则 11 个品种的并发追加会排队等锁，白白拉长首个 tick）。
+    if not redis_available_now():
+        return None
+
+    async def _job() -> Optional[Dict[str, Any]]:
+        redis = get_redis_client()
+        raw_last = await redis.lindex(key, -1)
+
+        if raw_last:
+            last = json.loads(raw_last)
+            if int(last.get("t", -1)) == bucket:
+                # 同一根 K 线：high 取大、low 取小、close 取最新，open 保持不变
+                bar = {
+                    "t": bucket,
+                    "o": last["o"],
+                    "h": str(max(to_decimal(last["h"]), value)),
+                    "l": str(min(to_decimal(last["l"]), value)),
+                    "c": str(value),
+                }
+                await redis.lset(key, -1, json.dumps(bar, ensure_ascii=False))
+                return bar
+
+        # 新的一根 K 线：四个价格都从当前 tick 起算
+        bar = {"t": bucket, "o": str(value), "h": str(value), "l": str(value), "c": str(value)}
+        pipe = redis.pipeline()
+        pipe.rpush(key, json.dumps(bar, ensure_ascii=False))
+        pipe.ltrim(key, -KLINE_MAX_BARS, -1)
+        await pipe.execute()
+        return bar
+
+    # 读-改-写必须串行（见文件头说明），因此锁在 run_redis_task 外面：
+    # 首次失败后熔断生效，后续调用会走上面的快路径 / 在锁内立即跳过。
+    # allow_probe=False —— K 线追加在 tick 热路径上，不当探针。
     async with _get_kline_lock():
-        try:
-            redis = get_redis_client()
-            raw_last = await redis.lindex(key, -1)
-
-            if raw_last:
-                last = json.loads(raw_last)
-                if int(last.get("t", -1)) == bucket:
-                    # 同一根 K 线：high 取大、low 取小、close 取最新，open 保持不变
-                    bar = {
-                        "t": bucket,
-                        "o": last["o"],
-                        "h": str(max(to_decimal(last["h"]), value)),
-                        "l": str(min(to_decimal(last["l"]), value)),
-                        "c": str(value),
-                    }
-                    await redis.lset(key, -1, json.dumps(bar, ensure_ascii=False))
-                    return bar
-
-            # 新的一根 K 线：四个价格都从当前 tick 起算
-            bar = {"t": bucket, "o": str(value), "h": str(value), "l": str(value), "c": str(value)}
-            pipe = redis.pipeline()
-            pipe.rpush(key, json.dumps(bar, ensure_ascii=False))
-            pipe.ltrim(key, -KLINE_MAX_BARS, -1)
-            await pipe.execute()
-            return bar
-        except Exception as exc:  # noqa: BLE001 - K 线写失败不影响行情主流程
-            logger.warning("写入 K 线失败: %s %s: %s", symbol, value, exc)
-            return None
+        return await run_redis_task(_job, label="market.append_kline", fallback=None, allow_probe=False)
 
 
 # ===========================================================================
@@ -523,20 +542,23 @@ async def get_kline(
 
     base_key = RedisKeys.market_kline(symbol, KLINE_BASE_PERIOD)
 
-    try:
+    async def _job() -> List[str]:
         redis = get_redis_client()
 
         if target_period == KLINE_BASE_PERIOD:
-            raw = await redis.lrange(base_key, -size, -1)
-        else:
-            # 需要多少根 1m 才能聚出 size 根目标周期：多取一根，避免边界处缺一根
-            ratio = period_seconds(target_period) // period_seconds(KLINE_BASE_PERIOD)
-            need = min(size * ratio + ratio, KLINE_MAX_BARS)
-            raw = await redis.lrange(base_key, -need, -1)
-            raw = [json.dumps(bar) for bar in aggregate_bars([json.loads(item) for item in raw], target_period)]
-            raw = raw[-size:]
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("读取 K 线失败: %s %s: %s", symbol, target_period, exc)
+            return list(await redis.lrange(base_key, -size, -1))
+
+        # 需要多少根 1m 才能聚出 size 根目标周期：多取一根，避免边界处缺一根
+        ratio = period_seconds(target_period) // period_seconds(KLINE_BASE_PERIOD)
+        need = min(size * ratio + ratio, KLINE_MAX_BARS)
+        raw_rows = list(await redis.lrange(base_key, -need, -1))
+        aggregated = aggregate_bars([json.loads(item) for item in raw_rows], target_period)
+        return [json.dumps(bar) for bar in aggregated][-size:]
+
+    # Redis 不可用时返回空列表（而不是抛异常）—— 前端拿到空 K 线可自行重试；
+    # 同时经熔断保护，不会每个请求都去等 2s。
+    raw = await run_redis_task(_job, label="market.get_kline", fallback=None)
+    if raw is None:
         return []
 
     bars: List[Dict[str, Any]] = []

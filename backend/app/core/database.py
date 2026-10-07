@@ -60,6 +60,13 @@ class Base(DeclarativeBase):
 # ---------------------------------------------------------------------------
 # 异步引擎（asyncpg 驱动）
 # ---------------------------------------------------------------------------
+# 【connect_args / pool_timeout 为什么必须设】
+#   实测：连一个「丢包不回 RST」的地址（如 Docker 未就绪、防火墙丢包、
+#   主机名解析到不存在的地址）时，asyncpg **默认要等 21 秒**才报错
+#   （OSError WinError 121），更长的情况可达 60s。而 tick 间隔只有 500ms，
+#   这会让 tick 任务持续不结束，转而触发 APScheduler 的 max_instances=1 保护，
+#   日志被 maximum number of running instances reached 刷屏。
+#   加上下面两个超时后，失败变为 2s（实测），配合 core/db_guard.py 的熔断彻底解决。
 engine: AsyncEngine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DB_ECHO,
@@ -67,6 +74,15 @@ engine: AsyncEngine = create_async_engine(
     pool_size=settings.DB_POOL_SIZE,
     max_overflow=settings.DB_MAX_OVERFLOW,
     pool_recycle=settings.DB_POOL_RECYCLE,
+    # 从池中取连接的最长等待（默认 30s 对 500ms 的 tick 太长）
+    pool_timeout=settings.DB_POOL_TIMEOUT_S,
+    # asyncpg 连接超时：让驱动自己快速失败，而不是让调用方干等
+    connect_args={
+        "timeout": settings.DB_CONNECT_TIMEOUT_S,
+        # 注：command_timeout 故意**不设** —— 它限制的是单条 SQL 的执行时长，
+        # 若设成 2s，日后跑大查询/迁移会莫名失败。单条命令的耗时由
+        # db_guard.run_db_task 在**任务层面**兜底（更精准，且不会误伤运维查询）。
+    },
     future=True,
 )
 
@@ -111,13 +127,18 @@ async def session_scope() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def ping_database() -> bool:
-    """数据库探活，供应用启动与健康检查使用。"""
+    """数据库探活，供应用启动与健康检查使用。
+
+    失败时记 **WARNING** 而非 ERROR：DB 不可用是「已知且有应对」的降级状态
+    （由 core/db_guard.py 熔断、/health 反映），而 /health 可能被平台每几秒轮询，
+    若每次失败都记 ERROR，会持续刷屏并触发「错误率」误告警。
+    """
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         return True
     except Exception as exc:  # noqa: BLE001 - 健康检查必须吞掉所有异常
-        logger.error("数据库连接失败: %s", exc)
+        logger.warning("数据库探活失败: %s", exc)
         return False
 
 

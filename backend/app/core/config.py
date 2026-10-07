@@ -56,6 +56,34 @@ class Settings(BaseSettings):
     #   这是本轮接入 main.py lifespan 时新增的开关，不改变任何业务规则。
     ENABLE_SCHEDULER: bool = True
 
+    # 是否允许后台任务访问数据库
+    #   true  → 正常：tick 会撮合限价单、巡检爆仓、采样落库；事件/分红/计息照常
+    #   false → **主动**跳过全部 DB 任务：价格引擎照常跑、照常写 Redis/K线，
+    #           但撮合、巡检、计息、分红全部不做。
+    #   适用场景：本地/演示环境没起 PostgreSQL，只想看行情跳动。
+    #   与下面的「自动熔断」不同：这是人为关闭，不影响健康检查的状态判断。
+    ENABLE_DB_TASKS: bool = True
+
+    # ==================== DB 快速失败与熔断（专治 tick 被卡死） ====================
+    # 单个 DB 任务的硬超时（秒）。
+    #   背景：无 PostgreSQL 时，asyncpg 连一个「丢包不回 RST」的地址默认要等 21s（实测），
+    #   而 tick 间隔只有 500ms，会造成任务堆积 + APScheduler 刷屏 skip 日志。
+    #   2s 足够完成任何正常的撮合/巡检（数据量很小），又不至于卡住 tick 节奏。
+    DB_TASK_TIMEOUT_S: float = Field(default=2.0, gt=0, le=60)
+    # 熔断冷却期（秒）：DB 判定不可用后，多久才放行一次「探针」重试。
+    # 这才真正解决「每个 tick 都卡 2 秒」—— 首次失败后，后续 tick 全部零开销跳过。
+    DB_RETRY_COOLDOWN_S: float = Field(default=30.0, gt=0, le=3600)
+    # 探针专用短超时（秒）：探针只问「你回来了吗」，不必等完整业务超时。
+    # 若探针也等 2s，则探针时刻仍会把 tick 卡住（真实复现中的 186 次 skip 刷屏即此）。
+    DB_PROBE_TIMEOUT_S: float = Field(default=0.5, gt=0, le=10)
+    # asyncpg 的连接超时（秒）。
+    #   实测：默认配置连丢包地址要 21s 才报错；设为 2 后 2s 即失败。
+    #   比靠外部 wait_for 取消更干净：不打断协程、连接池状态更可预期。
+    DB_CONNECT_TIMEOUT_S: float = Field(default=2.0, gt=0, le=60)
+    # 从连接池取连接的等待上限（秒）。默认 30s 对 500ms 的 tick 太长，
+    # 池耗尽时会拖死任务；5s 后直接报错，交由熔断接管。
+    DB_POOL_TIMEOUT_S: float = Field(default=5.0, gt=0, le=300)
+
     # ==================== 基础设施：PostgreSQL ====================
     DATABASE_URL: str = (
         "postgresql+asyncpg://jf:jf_dev_password@localhost:5432/jf_market"
@@ -68,6 +96,39 @@ class Settings(BaseSettings):
     # ==================== 基础设施：Redis ====================
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_MAX_CONNECTIONS: int = Field(default=50, ge=1)
+    # ---- Redis 快速失败（与 DB 同构；实测默认每次操作要 4.1s）----
+    # 连接超时（秒）：redis-py 默认无限等
+    REDIS_CONNECT_TIMEOUT_S: float = Field(default=2.0, gt=0, le=60)
+    # 读写命令超时（秒）：略大于连接超时，避免误伤正常但稍慢的批量读
+    REDIS_SOCKET_TIMEOUT_S: float = Field(default=3.0, gt=0, le=60)
+    # 单个 Redis 操作在任务层的硬超时（秒）
+    REDIS_TASK_TIMEOUT_S: float = Field(default=2.0, gt=0, le=60)
+    # 熔断冷却期（秒）：Redis 不可用后多久放行一次探针
+    REDIS_RETRY_COOLDOWN_S: float = Field(default=30.0, gt=0, le=3600)
+    # 探针专用短超时（秒），同 DB_PROBE_TIMEOUT_S
+    REDIS_PROBE_TIMEOUT_S: float = Field(default=0.5, gt=0, le=10)
+
+    # 恢复检测探针的调度间隔（秒）。
+    #   为什么需要专门一个任务：一旦熔断，热路径（tick）就**不再**发起任何连接，
+    #   因此必须有人主动去问「你回来了吗」。否则依赖恢复了系统也不知道，
+    #   会一直停留在降级状态。它只在熔断开启时才真的做 IO，平时零开销。
+    HEALTH_PROBE_INTERVAL_S: int = Field(default=30, gt=0, le=3600)
+
+    # ==================== WebSocket ====================
+    # 每个连接的发送队列长度。
+    #   为什么要队列：tick 每 500ms 广播一次，若直接 await ws.send_json()，
+    #   一个慢客户端（手机弱网、页面卡顿）就会把整个 tick 循环拖住，
+    #   连带影响行情推进与爆仓巡检 —— 与之前 DB/Redis 卡死同一类问题。
+    #   改成「入队即返回 + 独立发送任务」后，慢客户端只影响自己。
+    WS_QUEUE_MAXSIZE: int = Field(default=64, ge=8, le=4096)
+    # 发送单条消息的超时（秒）：超过则认为该连接已不可用，主动断开
+    WS_SEND_TIMEOUT_S: float = Field(default=5.0, gt=0, le=60)
+    # 心跳：客户端多久没发任何消息就认为需要提醒（前端据此发 ping）
+    WS_HEARTBEAT_INTERVAL_S: int = Field(default=30, gt=0, le=600)
+    # 断线冻结资金（设计文档 11.6：断线超 30 秒冻结资金、禁止交易）
+    WS_OFFLINE_FREEZE_S: int = Field(default=30, gt=0, le=3600)
+    # 在线状态巡检间隔（扫描断线超时用户并冻结其资金）
+    WS_PRESENCE_SWEEP_INTERVAL_S: int = Field(default=15, gt=0, le=3600)
 
     # ==================== 认证与令牌 ====================
     JWT_SECRET: str = DEFAULT_JWT_SECRET

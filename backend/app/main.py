@@ -43,10 +43,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.database import dispose_engine, ping_database
+from app.core.db_guard import db_guard_snapshot, mark_db_available, mark_db_unavailable
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestIdMiddleware, get_logger, setup_logging
 from app.core.redis import close_redis, ping_redis
+from app.core.redis_guard import (
+    mark_redis_available,
+    mark_redis_unavailable,
+    redis_guard_snapshot,
+)
 from app.services import market
+from app.ws import get_router_paths, get_routers
+from app.ws.manager import manager as ws_manager
 
 settings = get_settings()
 
@@ -81,14 +89,25 @@ async def _on_startup() -> None:
     )
 
     # ---- 1. 数据库探活 ----
+    # 探活失败（开发环境）时**立即标记熔断**：这样从第一个 tick 开始，
+    # 撮合/巡检/落库就都是零开销跳过，而不是每个 tick 先卡 2 秒再失败。
+    # （启用引擎 connect_args timeout 后，这里探测失败本身也只需 ~2s，不再等 21s+）
     db_ok = await ping_database()
     if not db_ok:
+        mark_db_unavailable(RuntimeError("启动探活失败：数据库不可达"))
         _handle_dependency_failure("数据库", settings.database_url_masked)
+    else:
+        mark_db_available(reason="startup-probe")
 
     # ---- 2. Redis 探活 ----
+    # 与 DB 同理：探活失败立即标记熔断，后续 tick 写 Redis 零开销跳过。
+    # （redis 客户端已设 socket 超时 + 关重试，探测失败本身也从 4.1s 降到 ~2s）
     redis_ok = await ping_redis()
     if not redis_ok:
+        mark_redis_unavailable(RuntimeError("启动探活失败：Redis 不可达"))
         _handle_dependency_failure("Redis", settings.redis_url_masked)
+    else:
+        mark_redis_available(reason="startup-probe")
 
     # ---- 3. 把 Redis 里的最新行情刷进内存镜像 ----
     # 不做这一步的话，进程启动后的一段时间内 get_current_price 会返回「初始价」，
@@ -136,6 +155,15 @@ async def _on_shutdown() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.error("关闭 Redis 失败: %s", exc)
 
+    # 关闭所有 WebSocket 连接：让前端立刻知道服务要停了（而不是等心跳超时），
+    # 也避免连接对象残留在内存里（测试与热重启时尤其重要）。
+    try:
+        closed = await ws_manager.close_all(reason="服务重启中")
+        if closed:
+            logger.info("已关闭 %d 条 WebSocket 连接", closed)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("关闭 WebSocket 连接失败: %s", exc)
+
     try:
         await dispose_engine()
     except Exception as exc:  # noqa: BLE001
@@ -146,7 +174,10 @@ async def _on_shutdown() -> None:
 
 def _handle_dependency_failure(name: str, target: str) -> None:
     """依赖不可用时的处理策略（见文件头说明：开发宽松、生产严格）。"""
-    message = f"{name}不可用：{target}"
+    # 中英混排加个空格更易读（"Redis 不可用" 而不是 "Redis不可用"），
+    # 中文名（数据库）则不需要
+    label = name if not name.isascii() else f"{name} "
+    message = f"{label}不可用：{target}"
     if settings.is_production:
         # 生产直接失败，避免坏实例接流量
         raise RuntimeError(message)
@@ -195,10 +226,21 @@ def create_app() -> FastAPI:
     # ---- 路由 ----
     application.include_router(api_router, prefix=settings.API_PREFIX)
 
+    # ---- WebSocket 路由 ----
+    # 三个端点的完整路径已在各自模块内写死（/ws/game、/ws/channel/{id}、/ws/director/{id}），
+    # 与设计文档 15.1 的连接地址逐字一致，因此这里不再加 prefix。
+    # get_routers() 内部惰性导入，避免 services.broadcast ↔ ws 端点的循环依赖。
+    for ws_router in get_routers():
+        application.include_router(ws_router)
+
     # ---- 健康检查与根路径 ----
     _register_health_routes(application)
 
-    logger.info("应用装配完成：CORS 允许来源 %s", settings.CORS_ORIGINS or "（空）")
+    logger.info(
+        "应用装配完成：CORS 允许来源 %s | WebSocket 端点 %s",
+        settings.CORS_ORIGINS or "（空）",
+        get_router_paths(settings.WS_PREFIX),
+    )
     return application
 
 
@@ -216,6 +258,10 @@ def _register_health_routes(application: FastAPI) -> None:
         """
         db_ok = await ping_database()
         redis_ok = await ping_redis()
+
+        # DB 任务守卫状态：能看到是否降级、跳过了多少次、下次重试还有多久
+        db_guard = db_guard_snapshot()
+        redis_guard = redis_guard_snapshot()
 
         scheduler_info: Dict[str, Any] = {"enabled": settings.ENABLE_SCHEDULER}
         if settings.ENABLE_SCHEDULER:
@@ -238,6 +284,11 @@ def _register_health_routes(application: FastAPI) -> None:
                 "database": "ok" if db_ok else "down",
                 "redis": "ok" if redis_ok else "down",
             },
+            # DB/Redis 不可用时服务仍可运行（价格引擎与内存镜像自足），故不返回 5xx，
+            # 只把降级事实与守卫指标放到 body 里。
+            "db_tasks": db_guard,
+            "redis_tasks": redis_guard,
+            "websocket": ws_manager.stats(),
             "market": {"symbols_loaded": price_count},
             "scheduler": scheduler_info,
         }

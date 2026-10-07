@@ -12,6 +12,8 @@ from typing import Final, Optional
 
 import redis.asyncio as aioredis
 from redis.asyncio import Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from app.core.config import get_settings
 
@@ -42,7 +44,18 @@ def _mask_redis_url(url: str) -> str:
 # 客户端与依赖
 # ---------------------------------------------------------------------------
 def get_redis_client() -> Redis:
-    """获取（惰性创建）全局 Redis 客户端。"""
+    """获取（惰性创建）全局 Redis 客户端。
+
+    【四个超时/重试参数为什么要显式设置】
+    redis-py 默认对连接错误**重试 3 次并指数退避**，且不设连接超时。
+    实测本机未启动 Redis 时：
+        hset 4.108s / ping 4.104s / pipeline 4.095s  ← 每次操作等 4 秒
+    而 tick 间隔只有 500ms，这会直接造成任务堆积与 APScheduler skip 刷屏。
+    显式设置后降到 2.0s（实测），再配合 core/redis_guard.py 的熔断（后续零开销跳过）彻底解决。
+
+    :param retry: Retry(NoBackoff(), 0) —— 不重试。
+          行情是「下一帧就能重算」的数据，重试毫无收益，只会拖慢失败。
+    """
     global _redis_client
     if _redis_client is None:
         _redis_client = aioredis.from_url(
@@ -52,6 +65,12 @@ def get_redis_client() -> Redis:
             max_connections=settings.REDIS_MAX_CONNECTIONS,
             health_check_interval=30,
             socket_keepalive=True,
+            # ---- 快速失败（见 docstring）----
+            socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT_S,
+            socket_timeout=settings.REDIS_SOCKET_TIMEOUT_S,
+            # 关闭自动重试：失败就快失败，由 redis_guard 熔断接管
+            retry=Retry(NoBackoff(), 0),
+            retry_on_timeout=False,
         )
         logger.info("Redis 连接池已初始化: %s", _mask_redis_url(settings.REDIS_URL))
     return _redis_client
@@ -67,11 +86,16 @@ async def get_redis() -> AsyncGenerator[Redis, None]:
 
 
 async def ping_redis() -> bool:
-    """Redis 探活，供应用启动与健康检查使用。"""
+    """Redis 探活，供应用启动与健康检查使用。
+
+    失败时记 **WARNING** 而非 ERROR：Redis 不可用是「已知且有应对」的降级状态
+    （由 core/redis_guard.py 熔断、/health 反映），而 /health 可能被平台每几秒轮询，
+    若每次失败都记 ERROR，会持续刷屏并触发「错误率」误告警。
+    """
     try:
         return bool(await get_redis_client().ping())
     except Exception as exc:  # noqa: BLE001 - 健康检查必须吞掉所有异常
-        logger.error("Redis 连接失败: %s", exc)
+        logger.warning("Redis 探活失败: %s", exc)
         return False
 
 

@@ -36,10 +36,11 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import session_scope
+from app.core.db_guard import run_db_task
 from app.models.base import EventType
 from app.models.event import ChannelEvent
 from app.models.news import News
-from app.services import market
+from app.services import broadcast, market
 from app.services.engine import (
     BLACK_SWAN_CHECK_INTERVAL_S,
     EVENT_INTERVALS_S,
@@ -227,8 +228,18 @@ async def _run_event_check() -> Optional[EventOutcome]:
     # ---- 7) 落库：channel_events + news ----
     await _persist_event(winner, generated.symbols, magnitude, news_items, now, superseded)
 
-    # ---- 8) 广播（占位）----
-    _log_broadcast(winner, generated.symbols, magnitude, directions, news_items)
+    # ---- 8) 广播（真正的 WebSocket 推送：事件描述 + 逐条新闻）----
+    # 经 services.broadcast：内部已吞掉异常，推送失败不会影响事件本身已施加到引擎。
+    await broadcast.broadcast_event(
+        event_type=winner,
+        symbols=list(generated.symbols),
+        magnitude=magnitude,
+        description=(
+            f"{EVENT_LABELS.get(winner, winner)}：影响 {len(generated.symbols)} 个品种"
+        ),
+        ts=now,
+    )
+    await broadcast.broadcast_news(news_items, ts=now)
 
     return EventOutcome(
         event_type=winner,
@@ -253,38 +264,45 @@ async def _persist_event(
     ts: int,
     superseded: List[str],
 ) -> None:
-    """把事件与新闻写入数据库。
+    """把事件与新闻写入数据库（DB 不可用时静默跳过）。
 
     · channel_id = None：Mode A 是全局行情，不属于任何频道
        （导演在 Mode B/C 手动触发的事件才带 channel_id，属频道模块）
     · symbols 存 JSONB 数组；magnitude 存实际施加的幅度（见文件头说明）
-    """
-    async with session_scope() as session:
-        session.add(
-            ChannelEvent(
-                channel_id=None,
-                event_type=EventType(event_type),
-                symbols=list(symbols),
-                magnitude=Decimal(str(magnitude)),
-                description=(
-                    f"{EVENT_LABELS.get(event_type, event_type)}："
-                    f"影响 {event_symbol_count(event_type, len(symbols))} 个品种"
-                    + (f"（{'、'.join(superseded)} 被冲突规则覆盖）" if superseded else "")
-                ),
-                ts=int(ts),
-            )
-        )
 
-        for item in news_items:
+    经 run_db_task 保护：DB 不可用时 2s 内返回并熔断，
+    事件本身仍然会施加到价格引擎（价格不受 DB 影响）。
+    """
+
+    async def _job() -> None:
+        async with session_scope() as session:
             session.add(
-                News(
+                ChannelEvent(
                     channel_id=None,
-                    content=str(item.get("content", "")),
-                    symbol=item.get("symbol"),
-                    source=item.get("source", "event"),
-                    ts=int(item.get("ts") or ts),
+                    event_type=EventType(event_type),
+                    symbols=list(symbols),
+                    magnitude=Decimal(str(magnitude)),
+                    description=(
+                        f"{EVENT_LABELS.get(event_type, event_type)}："
+                        f"影响 {event_symbol_count(event_type, len(symbols))} 个品种"
+                        + (f"（{'、'.join(superseded)} 被冲突规则覆盖）" if superseded else "")
+                    ),
+                    ts=int(ts),
                 )
             )
+
+            for item in news_items:
+                session.add(
+                    News(
+                        channel_id=None,
+                        content=str(item.get("content", "")),
+                        symbol=item.get("symbol"),
+                        source=item.get("source", "event"),
+                        ts=int(item.get("ts") or ts),
+                    )
+                )
+
+    await run_db_task(_job, label="event.persist", fallback=None)
 
 
 def _log_broadcast(
@@ -294,7 +312,11 @@ def _log_broadcast(
     directions: Dict[str, int],
     news_items: List[Dict[str, Any]],
 ) -> None:
-    """广播占位实现（等 ws/manager.py 完成后替换为真正的广播）。"""
+    """【已废弃】旧的事件广播占位。
+
+    已由 _run_event_check 里的 broadcast.broadcast_event / broadcast_news 取代。
+    保留仅为兼容旧引用。
+    """
     arrow = "、".join(f"{symbol}{'↑' if value > 0 else '↓'}" for symbol, value in directions.items())
     logger.info(
         "[广播占位] 事件触发 %s（%s）幅度 %.4f | %s | 新闻 %d 条：%s",
