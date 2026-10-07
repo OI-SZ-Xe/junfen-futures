@@ -49,6 +49,13 @@ class Settings(BaseSettings):
     API_PREFIX: str = "/api"
     WS_PREFIX: str = "/ws"
 
+    # 是否启用后台调度器（tick / 事件 / 分红 / 计息）
+    #   true  → 单实例部署（含本地开发）的默认值，行情会自动推进
+    #   false → 用于：① 单元测试（不让后台任务偷改数据库）
+    #                    ② 多副本部署（只让其中一个副本跑行情，避免价格被重复推进）
+    #   这是本轮接入 main.py lifespan 时新增的开关，不改变任何业务规则。
+    ENABLE_SCHEDULER: bool = True
+
     # ==================== 基础设施：PostgreSQL ====================
     DATABASE_URL: str = (
         "postgresql+asyncpg://jf:jf_dev_password@localhost:5432/jf_market"

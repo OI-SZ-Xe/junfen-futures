@@ -54,14 +54,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from app.core.exceptions import SymbolNotFoundError
 from app.core.redis import RedisKeys, get_redis_client
-from app.services.engine.base import (
-    MAX_PRICE,
-    MIN_PRICE,
-    clamp_price,
-    now_ms,
-    quantize_price,
-    to_decimal,
-)
+from app.services.engine.base import clamp_price, now_ms, quantize_price, to_decimal
 from app.services.engine.symbols import SYMBOLS, get_all_symbols, get_initial
 
 logger = logging.getLogger(__name__)
@@ -269,29 +262,17 @@ async def update_price(
     """
     _require_symbol(symbol)
     value = _normalize_price(price)
-    stamp = int(ts) if ts is not None else now_ms()
 
-    # 涨跌幅基于「更新前的镜像价」计算，因此必须在覆盖之前取
-    previous = _PRICE_MIRROR.get(symbol)
-    change_pct = None
-    if previous is not None and previous > 0:
-        change_pct = (value - previous) / previous
+    if write_tick_snapshot:
+        # 带快照的路径复用批量实现，避免两处各写一份 Redis 写入代码
+        applied = await update_prices({symbol: value}, ts=ts)
+        return applied.get(symbol, value)
 
-    # 先更新镜像：即使 Redis 挂了，读路径也立刻可见新价
+    # 不带快照：只更新镜像与全品种最新价 Hash
     _PRICE_MIRROR[symbol] = value
-
     try:
         redis = get_redis_client()
-        pipe = redis.pipeline()
-        # 全品种最新价（前端首屏一次性拉取）
-        pipe.hset(RedisKeys.market_latest_prices(), symbol, str(value))
-        if write_tick_snapshot:
-            snapshot: Dict[str, str] = {"price": str(value), "ts": str(stamp)}
-            if change_pct is not None:
-                snapshot["change_pct"] = f"{change_pct:.8f}"
-            # 单品种最新快照（Hash）
-            pipe.hset(RedisKeys.market_tick(symbol), mapping=snapshot)
-        await pipe.execute()
+        await redis.hset(RedisKeys.market_latest_prices(), symbol, str(value))
     except Exception as exc:  # noqa: BLE001 - 缓存失败不应中断行情推进
         logger.warning("写入 Redis 行情失败（已仅更新内存镜像）: %s %s: %s", symbol, value, exc)
 
@@ -301,19 +282,32 @@ async def update_price(
 async def update_prices(prices: Mapping[str, Any], ts: Optional[int] = None) -> Dict[str, Decimal]:
     """批量写入多个品种的最新价（tick 任务每 500ms 调用一次）。
 
+    一次 pipeline 写两类键：
+      · jf:market:prices   全品种最新价 Hash（前端首屏一次性拉取）
+      · jf:tick:{symbol}   单品种 tick 快照（price / ts / change_pct）
+
+    ⚠️ 为什么快照必须在这里写：tick 主循环走的是**批量**路径，
+       若快照只在 update_price（单品种）里写，生产环境根本没人调它，
+       jf:tick:{symbol} 将永远是空的，前端切到单品种页面就拿不到涨跌幅。
+
     :return: 成功写入的 {symbol: price}
     """
     stamp = int(ts) if ts is not None else now_ms()
     applied: Dict[str, Decimal] = {}
+    changes: Dict[str, Decimal] = {}
 
-    # 先批量更新镜像（同步、无 IO），再一次性写 Redis
+    # 先批量更新镜像（同步、无 IO），并记录涨跌幅（必须在覆盖之前取前值）
     for symbol, price in prices.items():
         if symbol not in SYMBOLS:
             continue
+        previous = _PRICE_MIRROR.get(symbol)
         try:
-            applied[symbol] = set_price_local(symbol, price)
+            value = set_price_local(symbol, price)
         except ValueError:
             continue
+        applied[symbol] = value
+        if previous is not None and previous > 0:
+            changes[symbol] = (value - previous) / previous
 
     if not applied:
         return applied
@@ -324,6 +318,10 @@ async def update_prices(prices: Mapping[str, Any], ts: Optional[int] = None) -> 
         latest_key = RedisKeys.market_latest_prices()
         for symbol, value in applied.items():
             pipe.hset(latest_key, symbol, str(value))
+            snapshot: Dict[str, str] = {"price": str(value), "ts": str(stamp)}
+            if symbol in changes:
+                snapshot["change_pct"] = f"{changes[symbol]:.8f}"
+            pipe.hset(RedisKeys.market_tick(symbol), mapping=snapshot)
         await pipe.execute()
     except Exception as exc:  # noqa: BLE001
         logger.warning("批量写入 Redis 行情失败（已仅更新内存镜像）: %s", exc)

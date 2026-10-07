@@ -43,7 +43,7 @@ __all__ = [
 
 # 班级与体育的分红间隔（秒），取自规则表，保证与 dividend.py 永不脱节
 CLASS_INTERVAL_S: int = min(dividend_interval_s(symbol) for symbol in SCOPE_CLASS)  # 300
-PE_INTERVAL_S: int = dividend_interval_s("PE")                                       # 600
+PE_INTERVAL_S: int = dividend_interval_s(SCOPE_PE[0])                                 # 600
 
 
 # ===========================================================================

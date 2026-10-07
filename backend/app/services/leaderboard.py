@@ -1,0 +1,325 @@
+# 文件路径: backend/app/services/leaderboard.py
+# 用途: 排行榜计算 —— 资金排行与盈利排行（设计文档 16.7）。
+#
+# 设计说明
+# ------------------------------------------------------------------
+# 【谁不上榜（这是**已确认规则**，不是我的发明）】
+#   文字版 4.3：导演是独立注册的账号……**导演不能上排行榜，不能参与交易**。
+#   文字版 4.2：匿名玩家……**不能上排行榜**（注册玩家才能上）。
+#   因此过滤条件是固定的两条：
+#     1) role = 'player'（排除 director / super_director）
+#     2) username IS NOT NULL（排除匿名玩家）
+#   注意：这两个条件也顺带保证了「上榜者一定是注册的普通玩家」，
+#   与文字版 4.3 的权限矩阵一致。
+#
+# 【两种排行的差别（需你确认的口径）】
+#   设计文档 16.7 只写了 `/api/leaderboard/balance` 与 `/profit` 都返回 `{list}`，
+#   没有定义「盈利」怎么算。若两者都按 users.balance 排序，
+#   因为初始资金是固定的 100000，两个接口会给出**完全相同的名次**，毫无意义。
+#   因此本实现取一个能真正区分的口径：
+#     · balance 排行 = 当前账户余额（含浮盈未实现部分之外的已实现结果）
+#     · profit  排行 = 已实现盈亏合计 = Σ(settlements.pnl − settlements.fee)
+#   即「靠交易赚了多少」，不含分红等非交易收入，也不含未平仓浮盈。
+#   ⚠️ 本条属于设计文档未定义的补充口径，已登记在 docs/08 的待确认清单（P12）。
+#      若你想改成「余额 − 初始资金」或「含浮盈的实时权益」，只需改 _profit_rows()。
+#
+# 【排行榜缓存】
+#   core/redis.RedisKeys.leaderboard() 已定义 ZSet 缓存键，但**当前未启用**：
+#   原因是盈亏要按 settlements 实时聚合，缓存写入点分散在平仓/强平/重置多处，
+#   漏一个写入点就会导致榜单长期错误（且不报错）。
+#   先保证正确性，等数据量上来（>1000 玩家）再加缓存并统一失效入口。
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Any, List, Optional, Tuple
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.base import UserRole
+from app.models.settlement import Settlement
+from app.models.user import User
+from app.schemas.leaderboard import LeaderboardEntry, LeaderboardResponse
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "SCOPE_BALANCE",
+    "SCOPE_PROFIT",
+    "LEADERBOARD_SCOPES",
+    "DEFAULT_LIMIT",
+    "MAX_LIMIT",
+    "ANONYMOUS_DISPLAY_NAME",
+    "normalize_scope",
+    "display_name_for",
+    "get_balance_leaderboard",
+    "get_profit_leaderboard",
+    "get_leaderboard",
+]
+
+# 排行维度
+SCOPE_BALANCE: str = "balance"
+SCOPE_PROFIT: str = "profit"
+LEADERBOARD_SCOPES: Tuple[str, ...] = (SCOPE_BALANCE, SCOPE_PROFIT)
+
+# 分页限制
+DEFAULT_LIMIT: int = 50
+MAX_LIMIT: int = 200
+
+# 匿名玩家在榜单上的统一展示名（不暴露任何标识，避免击穿匿名性）
+ANONYMOUS_DISPLAY_NAME: str = "匿名玩家"
+
+
+# ===========================================================================
+# 工具
+# ===========================================================================
+def normalize_scope(scope: str) -> str:
+    """规范化排行维度。
+
+    :raises ValueError: 未知维度
+    """
+    key = (scope or SCOPE_BALANCE).strip().lower()
+    if key not in LEADERBOARD_SCOPES:
+        raise ValueError(f"未知排行维度 {scope!r}，可选：balance / profit")
+    return key
+
+
+def display_name_for(user: User) -> str:
+    """展示名：有用户名用用户名，否则统一为「匿名玩家」。"""
+    return user.username or ANONYMOUS_DISPLAY_NAME
+
+
+def _clamp_limit(limit: int) -> int:
+    """把 limit 夹到 [1, MAX_LIMIT]，防止前端传 100000 把库拖垮。"""
+    return max(1, min(int(limit), MAX_LIMIT))
+
+
+def _build_entry(
+    user: User,
+    value: Decimal,
+    rank: int,
+    me_id: Optional[int],
+) -> LeaderboardEntry:
+    """把用户 + 数值 + 名次组装成一行。"""
+    return LeaderboardEntry(
+        rank=rank,
+        user_id=user.id,
+        username=user.username,
+        display_name=display_name_for(user),
+        role=user.role,
+        value=value,
+        is_me=(me_id is not None and user.id == me_id),
+    )
+
+
+def _eligible_condition() -> List[Any]:
+    """上榜资格过滤条件（见文件头说明：仅注册的普通玩家）。"""
+    return [
+        User.role == UserRole.PLAYER,
+        User.username.is_not(None),
+    ]
+
+
+# ===========================================================================
+# 资金排行
+# ===========================================================================
+async def _balance_rows(
+    session: AsyncSession,
+    limit: int,
+    offset: int,
+) -> Tuple[List[Tuple[User, Decimal]], int]:
+    """取资金排行的前 N 名 + 总人数。
+
+    :return: ([(用户, 余额)], 上榜总人数)
+    """
+    # 总人数：用于分页 meta，不随 limit 变化
+    total = int(
+        (await session.execute(select(func.count()).select_from(User).where(*_eligible_condition()))).scalar() or 0
+    )
+
+    stmt = (
+        select(User, User.balance)
+        .where(*_eligible_condition())
+        # 余额相同时按注册先后（id 升序）稳定排序，避免同一分数出现名次抖动
+        .order_by(User.balance.desc(), User.id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
+    return rows, total
+
+
+# ===========================================================================
+# 盈利排行
+# ===========================================================================
+async def _profit_rows(
+    session: AsyncSession,
+    limit: int,
+    offset: int,
+) -> Tuple[List[Tuple[User, Decimal]], int]:
+    """取盈利排行的前 N 名 + 总人数。
+
+    盈利 = Σ(settlements.pnl − settlements.fee)（见文件头口径说明）。
+    使用 LEFT JOIN：没有任何结算记录的上榜用户盈利为 0（而不是被排除），
+    否则新注册玩家会从榜单上消失，看起来像「账号没生效」。
+    """
+    profit_expr = func.coalesce(func.sum(Settlement.pnl - Settlement.fee), 0)
+    settled = (
+        select(Settlement.user_id.label("user_id"), profit_expr.label("profit"))
+        .group_by(Settlement.user_id)
+        .subquery()
+    )
+
+    # 总人数与资金榜一致（都是「有资格上榜的人」），保证两个榜单分页口径相同
+    total = int(
+        (await session.execute(select(func.count()).select_from(User).where(*_eligible_condition()))).scalar() or 0
+    )
+
+    stmt = (
+        select(User, func.coalesce(settled.c.profit, 0))
+        .outerjoin(settled, settled.c.user_id == User.id)
+        .where(*_eligible_condition())
+        .order_by(func.coalesce(settled.c.profit, 0).desc(), User.id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
+    return rows, total
+
+
+# ===========================================================================
+# 通用入口
+# ===========================================================================
+async def get_leaderboard(
+    session: AsyncSession,
+    scope: str = SCOPE_BALANCE,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    me_id: Optional[int] = None,
+) -> LeaderboardResponse:
+    """取排行榜。
+
+    :param session: 异步会话
+    :param scope:   balance / profit
+    :param limit:   返回条数，自动夹到 [1, MAX_LIMIT]
+    :param offset:  跳过条数
+    :param me_id:   当前登录用户 ID（用于标注 is_me 与补全自己的名次）
+    :return: LeaderboardResponse
+
+    「自己的名次」处理：
+      若自己不在本页返回的区间内，会单独查询自己的数值并计算名次
+      （名次 = 严格大于自己数值的人数 + 1），随响应一并返回。
+      这样前端无需翻页就能显示「我的排名」。
+    """
+    key = normalize_scope(scope)
+    safe_limit = _clamp_limit(limit)
+    safe_offset = max(0, int(offset))
+
+    if key == SCOPE_PROFIT:
+        rows, total = await _profit_rows(session, safe_limit, safe_offset)
+    else:
+        rows, total = await _balance_rows(session, safe_limit, safe_offset)
+
+    items = [
+        _build_entry(user, Decimal(str(value)), safe_offset + index + 1, me_id)
+        for index, (user, value) in enumerate(rows)
+    ]
+
+    me_entry: Optional[LeaderboardEntry] = None
+    if me_id is not None:
+        # 自己是否已在当前页
+        me_entry = next((item for item in items if item.user_id == me_id), None)
+        if me_entry is None:
+            me_entry = await _find_me(session, key, me_id)
+
+    return LeaderboardResponse(
+        scope=key,
+        items=items,
+        count=len(items),
+        me=me_entry,
+        updated_at_ms=None,  # 实时查询，无需时间戳；接入缓存后再填
+    )
+
+
+async def _find_me(
+    session: AsyncSession,
+    scope: str,
+    me_id: int,
+) -> Optional[LeaderboardEntry]:
+    """查询指定用户自己的数值与名次。
+
+    :return: 该用户有上榜资格则返回其条目；是导演/匿名玩家则返回 None
+    """
+    user = (await session.execute(select(User).where(User.id == me_id))).scalars().first()
+    if user is None:
+        return None
+    # 无资格上榜（导演 / 匿名）时明确返回 None，而不是给一个假名次
+    if user.role != UserRole.PLAYER or user.username is None:
+        return None
+
+    if scope == SCOPE_BALANCE:
+        value = Decimal(str(user.balance))
+        better = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(User)
+                    .where(*_eligible_condition())
+                    .where(User.balance > user.balance)
+                )
+            ).scalar()
+            or 0
+        )
+    else:
+        profit_expr = func.coalesce(func.sum(Settlement.pnl - Settlement.fee), 0)
+        value = Decimal(
+            str(
+                (
+                    await session.execute(
+                        select(profit_expr).where(Settlement.user_id == me_id)
+                    )
+                ).scalar()
+                or 0
+            )
+        )
+        better = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(
+                        select(Settlement.user_id, profit_expr.label("profit"))
+                        .group_by(Settlement.user_id)
+                        .having(profit_expr > value)
+                        .subquery()
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+
+    return _build_entry(user, value, better + 1, me_id)
+
+
+# ===========================================================================
+# 便捷别名
+# ===========================================================================
+async def get_balance_leaderboard(
+    session: AsyncSession,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    me_id: Optional[int] = None,
+) -> LeaderboardResponse:
+    """资金排行。"""
+    return await get_leaderboard(session, SCOPE_BALANCE, limit, offset, me_id)
+
+
+async def get_profit_leaderboard(
+    session: AsyncSession,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    me_id: Optional[int] = None,
+) -> LeaderboardResponse:
+    """盈利排行。"""
+    return await get_leaderboard(session, SCOPE_PROFIT, limit, offset, me_id)

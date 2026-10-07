@@ -32,6 +32,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import fakeredis.aioredis as fake_aioredis
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import BigInteger
@@ -105,6 +107,100 @@ async def session(engine) -> AsyncSession:  # noqa: ANN001
             yield async_session
         finally:
             await async_session.rollback()
+
+
+@pytest_asyncio.fixture
+async def session_factory(engine):  # noqa: ANN001
+    """会话工厂（API 测试用：每个请求由一个独立会话处理）。"""
+    return async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
+    )
+
+
+# ===========================================================================
+# API 测试夹具：httpx.AsyncClient + 内存 SQLite + fakeredis
+# ===========================================================================
+@pytest_asyncio.fixture
+async def fake_redis(monkeypatch):  # noqa: ANN001
+    """内存版 Redis，替换掉进程级真实客户端。
+
+    要同时替换两处：
+      1) app.core.redis.get_redis_client ——依赖注入 get_redis 用它
+      2) app.services.market.get_redis_client ——行情模块直接调它（不经过依赖注入）
+    只替换一处会出现「登录锁定走 fakeredis、但行情写到真实 Redis」的错配。
+    """
+    client = fake_aioredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr("app.core.redis._redis_client", client)
+    monkeypatch.setattr("app.services.market.get_redis_client", lambda: client)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+@pytest_asyncio.fixture
+async def client(engine, session_factory, fake_redis):  # noqa: ANN001, ARG001
+    """FastAPI 测试客户端（**不启动真实服务器**）。
+
+    关键点：
+      · httpx.ASGITransport 直接调用 ASGI 应用，不监听端口
+      · ASGITransport **不会触发 lifespan**，因此 main.py 里的调度器不会启动
+        —— 这正合期望：单测不该有后台任务偷改数据库
+      · 用 dependency_overrides 把 get_db / get_redis 指向测试资源，
+        不改任何生产代码
+
+    每个请求用一个新会话（与生产一致）；写接口自己 commit，
+    因此测试里通过 API 创建的数据，随后用 session 夹具能查到。
+    """
+    from app.api.deps import get_db, get_redis_dep
+    from app.main import app
+
+    async def _override_get_db():
+        async with session_factory() as async_session:
+            try:
+                yield async_session
+            except Exception:
+                await async_session.rollback()
+                raise
+
+    async def _override_get_redis():
+        # 与 core.redis.get_redis 语义一致：yield 共享客户端，不关闭
+        yield fake_redis
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_redis_dep] = _override_get_redis
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        try:
+            yield async_client
+        finally:
+            app.dependency_overrides.clear()
+
+
+# ===========================================================================
+# 便捷工具夹具
+# ===========================================================================
+@pytest_asyncio.fixture
+async def make_user(client):  # noqa: ANN001
+    """通过 API 注册并登录，返回 (用户信息 dict, 带令牌的请求头 dict)。
+
+    用法：
+        user, headers = await make_user("alice")
+        resp = await client.get("/api/auth/me", headers=headers)
+    """
+
+    async def _make(username: str, password: str = "pass123456") -> tuple[dict, dict]:
+        resp = await client.post(
+            "/api/auth/register",
+            json={"username": username, "password": password},
+        )
+        assert resp.status_code == 201, f"注册失败: {resp.status_code} {resp.text}"
+        data = resp.json()
+        headers = {"Authorization": f"Bearer {data['access_token']}"}
+        return data["user"], headers
+
+    return _make
 
 
 @pytest.fixture(autouse=True)

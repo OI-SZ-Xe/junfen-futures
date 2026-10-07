@@ -39,8 +39,12 @@ class TestDividendRules:
     """验证目标：比例与间隔必须与设计文档逐字一致。"""
 
     def test_symbol_set(self):
-        """派息品种恰好 4 个：三个班级 + 体育。"""
-        assert set(DIVIDEND_SYMBOLS) == {"CLS1", "CLS5", "CLS8", "PE"}
+        """派息品种恰好 4 个：三个班级 + 体育。
+
+        直接断言规则表本身（唯一真源），而不是各函数返回值的串法。
+        """
+        assert set(DIVIDEND_RULES) == {"CLS1", "CLS5", "CLS8", "PE"}
+        assert set(DIVIDEND_SYMBOLS) == set(DIVIDEND_RULES)
 
     @pytest.mark.parametrize(
         "symbol,rate,interval",
