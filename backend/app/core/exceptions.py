@@ -1,0 +1,494 @@
+# 文件路径: backend/app/core/exceptions.py
+# 用途: 业务异常体系与全局异常处理器。
+# 约定: 所有错误响应统一为 {"code": ..., "message": ..., "detail": ...}
+#       前端按 code 做分支处理，不要依赖 message 文案（文案可能改动）。
+# 用法: raise InsufficientMarginError(required=1200, available=800)
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, Final, Optional
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.core.config import get_settings
+from app.core.logging import REQUEST_ID_HEADER, get_request_id
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+
+# ===========================================================================
+# 错误码
+# ===========================================================================
+class ErrorCode:
+    """错误码常量。"""
+
+    # ---------- 通用 ----------
+    INTERNAL_ERROR: Final[str] = "INTERNAL_ERROR"
+    VALIDATION_ERROR: Final[str] = "VALIDATION_ERROR"
+    HTTP_ERROR: Final[str] = "HTTP_ERROR"
+    NOT_FOUND: Final[str] = "NOT_FOUND"
+    CONFLICT: Final[str] = "CONFLICT"
+    FORBIDDEN: Final[str] = "FORBIDDEN"
+    RATE_LIMITED: Final[str] = "RATE_LIMITED"
+
+    # ---------- 认证与用户 ----------
+    AUTH_FAILED: Final[str] = "AUTH_FAILED"
+    TOKEN_EXPIRED: Final[str] = "TOKEN_EXPIRED"
+    TOKEN_INVALID: Final[str] = "TOKEN_INVALID"
+    USER_NOT_FOUND: Final[str] = "USER_NOT_FOUND"
+    USERNAME_TAKEN: Final[str] = "USERNAME_TAKEN"
+
+    # ---------- 交易 ----------
+    INSUFFICIENT_BALANCE: Final[str] = "INSUFFICIENT_BALANCE"
+    INSUFFICIENT_MARGIN: Final[str] = "INSUFFICIENT_MARGIN"
+    LEVERAGE_EXCEEDED: Final[str] = "LEVERAGE_EXCEEDED"
+    INVALID_QUANTITY: Final[str] = "INVALID_QUANTITY"
+    INVALID_PRICE: Final[str] = "INVALID_PRICE"
+    LIMIT_ORDER_EXPIRED: Final[str] = "LIMIT_ORDER_EXPIRED"
+    SYMBOL_NOT_FOUND: Final[str] = "SYMBOL_NOT_FOUND"
+    MARKET_CLOSED: Final[str] = "MARKET_CLOSED"
+
+    # ---------- 持仓与订单 ----------
+    POSITION_NOT_FOUND: Final[str] = "POSITION_NOT_FOUND"
+    POSITION_LIQUIDATED: Final[str] = "POSITION_LIQUIDATED"
+    ORDER_NOT_FOUND: Final[str] = "ORDER_NOT_FOUND"
+
+    # ---------- 贷款 ----------
+    LOAN_NOT_FOUND: Final[str] = "LOAN_NOT_FOUND"
+    LOAN_LIMIT_EXCEEDED: Final[str] = "LOAN_LIMIT_EXCEEDED"
+    LOAN_REPAY_EXCEEDED: Final[str] = "LOAN_REPAY_EXCEEDED"
+    LOAN_OVERDUE: Final[str] = "LOAN_OVERDUE"
+
+    # ---------- 频道 ----------
+    CHANNEL_NOT_FOUND: Final[str] = "CHANNEL_NOT_FOUND"
+    CHANNEL_JOIN_FAILED: Final[str] = "CHANNEL_JOIN_FAILED"
+    CHANNEL_KICKED: Final[str] = "CHANNEL_KICKED"
+
+
+# ===========================================================================
+# 业务异常基类
+# ===========================================================================
+class AppException(Exception):
+    """所有可预期业务异常的基类。
+
+    子类只需覆盖 code / message / status_code 三个类属性即可。
+    """
+
+    code: str = ErrorCode.INTERNAL_ERROR
+    message: str = "服务器内部错误"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        detail: Any = None,
+        code: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> None:
+        # 优先使用实例级覆盖值，其次使用类属性，便于同一异常携带不同文案
+        self.code = code or type(self).code
+        self.message = message or type(self).message
+        self.detail = detail
+        if status_code is not None:
+            self.status_code = status_code
+        super().__init__(self.message)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为统一错误响应体。"""
+        return {"code": self.code, "message": self.message, "detail": self.detail}
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
+        return f"<{type(self).__name__} code={self.code} status={self.status_code}>"
+
+
+# ===========================================================================
+# 通用异常
+# ===========================================================================
+class ResourceNotFoundError(AppException):
+    """请求的资源不存在。"""
+
+    code: str = ErrorCode.NOT_FOUND
+    message: str = "资源不存在"
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+class ConflictError(AppException):
+    """资源状态冲突（如重复注册、并发写入）。"""
+
+    code: str = ErrorCode.CONFLICT
+    message: str = "资源冲突"
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+class RateLimitedError(AppException):
+    """请求过于频繁。"""
+
+    code: str = ErrorCode.RATE_LIMITED
+    message: str = "请求过于频繁，请稍后再试"
+    status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
+
+
+# ===========================================================================
+# 认证与权限异常
+# ===========================================================================
+class AuthenticationError(AppException):
+    """用户名或密码错误。"""
+
+    code: str = ErrorCode.AUTH_FAILED
+    message: str = "用户名或密码错误"
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+class TokenExpiredError(AppException):
+    """访问令牌已过期。"""
+
+    code: str = ErrorCode.TOKEN_EXPIRED
+    message: str = "登录已过期，请重新登录"
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+class InvalidTokenError(AppException):
+    """令牌非法（签名错误、类型不符、缺少声明）。"""
+
+    code: str = ErrorCode.TOKEN_INVALID
+    message: str = "登录凭证无效，请重新登录"
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+class PermissionDeniedError(AppException):
+    """已登录但权限不足（如非导演访问导演接口）。"""
+
+    code: str = ErrorCode.FORBIDDEN
+    message: str = "没有执行该操作的权限"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class UserNotFoundError(ResourceNotFoundError):
+    """用户不存在。"""
+
+    code: str = ErrorCode.USER_NOT_FOUND
+    message: str = "用户不存在"
+
+
+class UsernameAlreadyExistsError(ConflictError):
+    """用户名已被占用。"""
+
+    code: str = ErrorCode.USERNAME_TAKEN
+    message: str = "用户名已被占用"
+
+
+# ===========================================================================
+# 交易异常
+# ===========================================================================
+class InsufficientBalanceError(AppException):
+    """可用资金不足，无法下单或还款。"""
+
+    code: str = ErrorCode.INSUFFICIENT_BALANCE
+    message: str = "可用资金不足"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        required: Optional[float] = None,
+        available: Optional[float] = None,
+    ) -> None:
+        super().__init__(message, detail={"required": required, "available": available})
+
+
+class InsufficientMarginError(AppException):
+    """保证金不足，无法开仓。"""
+
+    code: str = ErrorCode.INSUFFICIENT_MARGIN
+    message: str = "保证金不足，无法开仓"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        required: Optional[float] = None,
+        available: Optional[float] = None,
+    ) -> None:
+        super().__init__(message, detail={"required": required, "available": available})
+
+
+class LeverageExceededError(AppException):
+    """杠杆倍数超出允许范围（0–1000 倍，且受纯资金分级限制）。"""
+
+    code: str = ErrorCode.LEVERAGE_EXCEEDED
+    message: str = "杠杆倍数超出允许范围"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        leverage: Optional[float] = None,
+        allowed_max: Optional[float] = None,
+    ) -> None:
+        super().__init__(
+            message, detail={"leverage": leverage, "allowed_max": allowed_max}
+        )
+
+
+class InvalidQuantityError(AppException):
+    """下单数量不合法：最小 1 手，大于 1 手允许小数。"""
+
+    code: str = ErrorCode.INVALID_QUANTITY
+    message: str = "下单数量不合法：最小 1 手，超过 1 手可带小数"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class InvalidPriceError(AppException):
+    """限价单价格不合法。"""
+
+    code: str = ErrorCode.INVALID_PRICE
+    message: str = "委托价格不合法"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class LimitOrderExpiredError(AppException):
+    """限价单已过期（有效期 3 分钟）。"""
+
+    code: str = ErrorCode.LIMIT_ORDER_EXPIRED
+    message: str = "限价单已过期（有效期 3 分钟）"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class SymbolNotFoundError(ResourceNotFoundError):
+    """交易品种不存在。"""
+
+    code: str = ErrorCode.SYMBOL_NOT_FOUND
+    message: str = "交易品种不存在"
+
+
+class MarketClosedError(AppException):
+    """行情未开启或频道已结束，不接受下单。"""
+
+    code: str = ErrorCode.MARKET_CLOSED
+    message: str = "行情未开启或已结束，暂不可交易"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+# ===========================================================================
+# 持仓 / 订单异常
+# ===========================================================================
+class PositionNotFoundError(ResourceNotFoundError):
+    """持仓不存在或已平仓。"""
+
+    code: str = ErrorCode.POSITION_NOT_FOUND
+    message: str = "持仓不存在或已平仓"
+
+
+class OrderNotFoundError(ResourceNotFoundError):
+    """订单不存在。"""
+
+    code: str = ErrorCode.ORDER_NOT_FOUND
+    message: str = "订单不存在"
+
+
+class PositionLiquidatedError(AppException):
+    """该持仓已因保证金率 ≤ 0.5% 被强制平仓。"""
+
+    code: str = ErrorCode.POSITION_LIQUIDATED
+    message: str = "该持仓已爆仓平仓"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+# ===========================================================================
+# 贷款异常
+# ===========================================================================
+class LoanNotFoundError(ResourceNotFoundError):
+    """当前没有未结清的贷款。"""
+
+    code: str = ErrorCode.LOAN_NOT_FOUND
+    message: str = "当前没有未结清的贷款"
+
+
+class LoanLimitExceededError(AppException):
+    """借款金额超出上限（最高 200000）。"""
+
+    code: str = ErrorCode.LOAN_LIMIT_EXCEEDED
+    message: str = "借款金额超出上限"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        amount: Optional[float] = None,
+        limit: Optional[float] = None,
+    ) -> None:
+        super().__init__(message, detail={"amount": amount, "limit": limit})
+
+
+class LoanRepayExceededError(AppException):
+    """还款金额超出应还金额。"""
+
+    code: str = ErrorCode.LOAN_REPAY_EXCEEDED
+    message: str = "还款金额超出应还金额"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class LoanOverdueError(AppException):
+    """借款超过 100000 且已逾期：必须在 1 小时内还清，否则强制平仓。"""
+
+    code: str = ErrorCode.LOAN_OVERDUE
+    message: str = "借款超过 100000，必须在 1 小时内还清"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+# ===========================================================================
+# 频道异常
+# ===========================================================================
+class ChannelNotFoundError(ResourceNotFoundError):
+    """频道不存在。"""
+
+    code: str = ErrorCode.CHANNEL_NOT_FOUND
+    message: str = "频道不存在"
+
+
+class ChannelJoinFailedError(AppException):
+    """加入频道失败（邀请码错误、频道已结束等）。"""
+
+    code: str = ErrorCode.CHANNEL_JOIN_FAILED
+    message: str = "加入频道失败，请检查邀请码"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class ChannelKickedError(AppException):
+    """已被导演移出频道。"""
+
+    code: str = ErrorCode.CHANNEL_KICKED
+    message: str = "你已被移出该频道"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+# ===========================================================================
+# 全局异常处理器
+# ===========================================================================
+def _response_headers() -> Dict[str, str]:
+    """把当前 request_id 回传给前端，便于排查线上问题。"""
+    return {REQUEST_ID_HEADER: get_request_id()}
+
+
+async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
+    """业务异常处理器：4xx 记为 warning，5xx 记为 error 并带堆栈。"""
+    is_server_error = exc.status_code >= 500
+    log = logger.error if is_server_error else logger.warning
+    log(
+        "业务异常 %s %s -> %s(%s): %s",
+        request.method,
+        request.url.path,
+        exc.code,
+        exc.status_code,
+        exc.message,
+        exc_info=is_server_error,
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_dict(),
+        headers=_response_headers(),
+    )
+
+
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """请求参数校验失败（Pydantic）→ 422。"""
+    errors = [
+        {
+            "field": ".".join(str(part) for part in err.get("loc", ())),
+            "message": err.get("msg", ""),
+            "type": err.get("type", ""),
+        }
+        for err in exc.errors()
+    ]
+    logger.warning(
+        "参数校验失败 %s %s: %s", request.method, request.url.path, errors
+    )
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={
+            "code": ErrorCode.VALIDATION_ERROR,
+            "message": "请求参数不合法",
+            "detail": {"errors": errors},
+        },
+        headers=_response_headers(),
+    )
+
+
+async def http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse:
+    """Starlette / FastAPI 的 HTTPException → 统一响应体。"""
+    code_by_status: Dict[int, str] = {
+        status.HTTP_401_UNAUTHORIZED: ErrorCode.AUTH_FAILED,
+        status.HTTP_403_FORBIDDEN: ErrorCode.FORBIDDEN,
+        status.HTTP_404_NOT_FOUND: ErrorCode.NOT_FOUND,
+        status.HTTP_409_CONFLICT: ErrorCode.CONFLICT,
+        status.HTTP_429_TOO_MANY_REQUESTS: ErrorCode.RATE_LIMITED,
+    }
+    code = code_by_status.get(exc.status_code, ErrorCode.HTTP_ERROR)
+    if exc.status_code >= 500:
+        logger.error("%s %s -> HTTP %s", request.method, request.url.path, exc.status_code)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"code": code, "message": str(exc.detail), "detail": None},
+        headers=_response_headers(),
+    )
+
+
+async def sqlalchemy_integrity_error_handler(
+    request: Request, exc: IntegrityError
+) -> JSONResponse:
+    """数据库唯一约束 / 外键约束冲突 → 409（常见于并发写入）。"""
+    logger.error(
+        "数据库完整性约束冲突 %s %s: %s", request.method, request.url.path, exc.orig
+    )
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "code": ErrorCode.CONFLICT,
+            "message": "数据冲突，请刷新后重试",
+            # 生产环境不暴露底层 SQL 细节
+            "detail": None if settings.is_production else {"error": str(exc.orig)},
+        },
+        headers=_response_headers(),
+    )
+
+
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """兜底处理器：任何未捕获异常 → 500，并记录完整堆栈。"""
+    logger.exception("未处理异常 %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "code": ErrorCode.INTERNAL_ERROR,
+            "message": "服务器内部错误，请稍后重试",
+            "detail": None if settings.is_production else {"error": repr(exc)},
+        },
+        headers=_response_headers(),
+    )
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """在 FastAPI 应用上注册全部异常处理器（由 main.py 调用）。
+
+    注册顺序不影响匹配：FastAPI 按异常类型精确匹配，Exception 仅作兜底。
+    """
+    app.add_exception_handler(AppException, app_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(IntegrityError, sqlalchemy_integrity_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(Exception, unhandled_exception_handler)
+    logger.debug("全局异常处理器已注册")

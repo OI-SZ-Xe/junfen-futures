@@ -1,0 +1,145 @@
+# 文件路径: backend/app/core/redis.py
+# 用途: Redis 异步连接池、FastAPI 依赖，以及缓存键命名规范。
+# 依赖: redis>=5.0（redis.asyncio）
+# 说明: decode_responses=True，读写均为 str，避免到处手动 decode。
+#       行情缓存、频道状态、排行榜缓存键统一由 RedisKeys 生成，禁止手写字符串。
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncGenerator
+from typing import Final, Optional
+
+import redis.asyncio as aioredis
+from redis.asyncio import Redis
+
+from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+settings = get_settings()
+
+# 进程级单例：Redis 客户端内部自带连接池，无需每个请求新建
+_redis_client: Optional[Redis] = None
+
+
+# ---------------------------------------------------------------------------
+# 内部工具
+# ---------------------------------------------------------------------------
+def _mask_redis_url(url: str) -> str:
+    """隐藏 Redis URL 中的密码，供日志输出。"""
+    if "//" not in url or "@" not in url:
+        return url
+    scheme, rest = url.split("//", 1)
+    credentials, host = rest.split("@", 1)
+    if ":" in credentials:
+        user, _password = credentials.split(":", 1)
+        credentials = f"{user}:***"
+    return f"{scheme}//{credentials}@{host}"
+
+
+# ---------------------------------------------------------------------------
+# 客户端与依赖
+# ---------------------------------------------------------------------------
+def get_redis_client() -> Redis:
+    """获取（惰性创建）全局 Redis 客户端。"""
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = aioredis.from_url(
+            settings.REDIS_URL,
+            encoding="utf-8",
+            decode_responses=True,
+            max_connections=settings.REDIS_MAX_CONNECTIONS,
+            health_check_interval=30,
+            socket_keepalive=True,
+        )
+        logger.info("Redis 连接池已初始化: %s", _mask_redis_url(settings.REDIS_URL))
+    return _redis_client
+
+
+async def get_redis() -> AsyncGenerator[Redis, None]:
+    """FastAPI 依赖：注入共享 Redis 客户端。
+
+    注意：此处 **不** 关闭客户端，其生命周期与应用一致（由 close_redis 负责）。
+    不要在请求里调用 aclose()，否则会破坏连接池。
+    """
+    yield get_redis_client()
+
+
+async def ping_redis() -> bool:
+    """Redis 探活，供应用启动与健康检查使用。"""
+    try:
+        return bool(await get_redis_client().ping())
+    except Exception as exc:  # noqa: BLE001 - 健康检查必须吞掉所有异常
+        logger.error("Redis 连接失败: %s", exc)
+        return False
+
+
+async def close_redis() -> None:
+    """应用关闭时释放连接池。"""
+    global _redis_client
+    if _redis_client is not None:
+        await _redis_client.aclose()
+        _redis_client = None
+        logger.info("Redis 连接池已释放")
+
+
+# ---------------------------------------------------------------------------
+# 缓存键规范
+# ---------------------------------------------------------------------------
+class RedisKeys:
+    """集中管理缓存键，避免字符串散落在各 service 中拼错。
+
+    命名规范：jf:{域}:{标识}[:{子标识}]
+    """
+
+    PREFIX: Final[str] = "jf"
+
+    # ---------- 行情 ----------
+    @staticmethod
+    def market_tick(symbol: str) -> str:
+        """单品种最新 tick 快照（Hash：price / ts / change_pct ...）。"""
+        return f"jf:tick:{symbol}"
+
+    @staticmethod
+    def market_kline(symbol: str, period: str = "1m") -> str:
+        """K 线缓存（List）。"""
+        return f"jf:kline:{symbol}:{period}"
+
+    @staticmethod
+    def market_latest_prices() -> str:
+        """全品种最新价（Hash：symbol -> price），前端首屏一次性拉取。"""
+        return "jf:market:prices"
+
+    # ---------- 频道（Mode B / C） ----------
+    @staticmethod
+    def channel_state(channel_id: int) -> str:
+        """频道运行状态（Hash）：模式、是否暂停、导演目标路径等。"""
+        return f"jf:channel:{channel_id}:state"
+
+    @staticmethod
+    def channel_players(channel_id: int) -> str:
+        """频道在线玩家集合（Set of user_id）。"""
+        return f"jf:channel:{channel_id}:players"
+
+    @staticmethod
+    def channel_price(channel_id: int, symbol: str) -> str:
+        """Mode C 下导演手动设定的价格。"""
+        return f"jf:channel:{channel_id}:price:{symbol}"
+
+    # ---------- 排行榜 ----------
+    @staticmethod
+    def leaderboard(scope: str) -> str:
+        """排行榜缓存（ZSet）。scope 例如 global / profit / channel:12。"""
+        return f"jf:leaderboard:{scope}"
+
+    # ---------- 订单与资产 ----------
+    @staticmethod
+    def limit_order(symbol: str) -> str:
+        """限价单待触发队列（ZSet，score 为到期时间戳，用于 3 分钟过期清理）。"""
+        return f"jf:orders:limit:{symbol}"
+
+    @staticmethod
+    def user_asset(user_id: int) -> str:
+        """用户资产快照，降低高频读取数据库的压力。"""
+        return f"jf:user:{user_id}:asset"
