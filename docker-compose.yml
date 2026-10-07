@@ -1,0 +1,111 @@
+# =============================================================
+# 文件路径: docker-compose.yml
+# 用途: 本地开发编排（PostgreSQL + Redis + 后端 FastAPI + 前端 Vite）
+# 说明: 所有敏感信息走 .env，本文件不硬编码任何密钥
+# 启动: docker compose up -d
+# =============================================================
+
+services:
+  # ---------- 数据库: PostgreSQL 16 ----------
+  postgres:
+    image: postgres:16-alpine
+    container_name: jf-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jf}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jf_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-jf_market}
+      # 中文排序与编码
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jf} -d ${POSTGRES_DB:-jf_market}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------- 缓存: Redis 7 ----------
+  redis:
+    image: redis:7-alpine
+    container_name: jf-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-}"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------- 后端: FastAPI ----------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: jf-backend
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      # 容器内网络地址覆盖，避免连到宿主机 localhost
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-jf}:${POSTGRES_PASSWORD:-jf_dev_password}@postgres:5432/${POSTGRES_DB:-jf_market}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      DEBUG: ${DEBUG:-true}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      # 开发期热重载；生产请删除此挂载
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 首次启动自动建表 + 灌入初始数据（品种/成就/管理员）
+    command: >
+      sh -c "alembic upgrade head &&
+             python -m scripts.seed_data &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  # ---------- 前端: Vue3 + Vite ----------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: dev
+    container_name: jf-frontend
+    restart: unless-stopped
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+      VITE_WS_BASE_URL: ${VITE_WS_BASE_URL:-ws://localhost:8000/ws}
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      # 保留容器内 node_modules，避免被宿主机覆盖
+      - /app/node_modules
+    depends_on:
+      - backend
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+
+  # ---------- 可选: 数据库可视化 ----------
+  adminer:
+    image: adminer:latest
+    container_name: jf-adminer
+    restart: unless-stopped
+    ports:
+      - "${ADMINER_PORT:-8080}:8080"
+    depends_on:
+      - postgres
+    profiles: ["tools"]   # 仅在 `docker compose --profile tools up` 时启动
+
+volumes:
+  pgdata:
+  redisdata:
