@@ -66,7 +66,7 @@ from app.models.user import User
 from app.services import broadcast, market
 from app.services.engine import ModeAEngine, now_ms
 from app.services.liquidation import check_liquidation
-from app.services.position import now_utc
+from app.services.position import money, now_utc
 from app.services.trade import fill_limit_order
 
 logger = logging.getLogger(__name__)
@@ -75,6 +75,7 @@ __all__ = [
     "TICK_DB_SAMPLE_EVERY",
     "LOG_TICK_BROADCAST",
     "TickStats",
+    "LiquidationNotice",
     "get_mode_a_engine",
     "reset_mode_a_engine",
     "run_tick",
@@ -264,8 +265,8 @@ async def run_tick() -> TickStats:
         if not liquidated and not db_available_now():
             stats.db_skipped.append("liquidation")
         # 强平通知只发给**当事玩家**（别人的爆仓不该出现在你的屏幕上）
-        for user_id in liquidated:
-            await _notify_liquidation(user_id)
+        for notice in liquidated:
+            await _notify_liquidation(notice)
     except Exception as exc:  # noqa: BLE001
         logger.exception("爆仓巡检失败: %s", exc)
         stats.errors.append("liquidation")
@@ -291,34 +292,52 @@ def _log_broadcast(engine: ModeAEngine, prices: Mapping[str, Decimal], ts: int) 
     )
 
 
-async def _notify_liquidation(user_id: int) -> None:
-    """给被强平玩家推一条 liquidation 通知（带去向按钮文案）。
+async def _notify_liquidation(notice: "LiquidationNotice") -> None:
+    """给被强平玩家推一条 liquidation 通知（带去向按钮文案与强平明细）。
 
     载荷按设计文档 15.3：{user_id, total_loss, reason}；
-    另外附上 detail（平仓笔数 + 去向文案），前端强平弹窗需要它。
+    另外附上 detail，前端强平弹窗需要它：
+      · action_code / action_label —— 去向（buji / stay / rooftop）与按钮文案
+      · closed                      —— 被强平的持仓（**含强平价**，弹窗要显示）
+      · closed_count / is_insolvent / balance_after / frozen / message
+
+    ⚠️ 这里曾经有两个问题（本步一并修掉，否则「上天台」界面永远出不来）：
+      1) `_scan_liquidations_job` 明明算出了 result.action，却只把 user_id 传出来，
+         action 被丢掉了 —— 于是自动强平（**最常见的那条路径**）
+         从来不告诉前端玩家去了哪里，前端根本无法判断要不要显示上天台；
+      2) `total_loss` 传的是 `info["balance"]`，也就是**强平后的余额**，
+         而不是亏损额（字段名与语义不符，负余额被当成「亏损」）。
+         现在改为传 result.total_pnl（平仓的已实现盈亏，亏损时为负）。
 
     金额从数据库现算（巡检刚结束，此刻余额就是爆仓后的真实值）。
     """
 
     async def _job() -> Dict[str, Any]:
         async with session_scope() as session:
-            user = await session.get(User, user_id)
+            user = await session.get(User, notice.user_id)
             if user is None:
                 return {}
-            return {"balance": user.balance, "frozen": user.frozen}
+            return {"frozen": user.frozen}
 
     info = await run_db_task(_job, label="tick.liquidation_notify", fallback=None, allow_probe=False)
     if not info:
         return
 
     await broadcast.broadcast_liquidation(
-        user_id,
-        total_loss=info.get("balance", 0),
+        notice.user_id,
+        total_loss=notice.total_pnl,
         reason="liquidation_insufficient",
         detail={
-            "balance_after": info.get("balance", 0),
+            "balance_after": float(notice.balance_after),
             "frozen": info.get("frozen", False),
             "message": "保证金率低于 0.5%，已被强制平仓",
+            # ---- 去向（前端据此决定弹窗按钮文案 / 是否显示上天台）----
+            "action_code": notice.action_code,
+            "action_label": notice.action_label,
+            "is_insolvent": notice.is_insolvent,
+            # ---- 强平明细（弹窗显示「强平价格」）----
+            "closed_count": notice.closed_count,
+            "closed": notice.closed,
         },
     )
 
@@ -474,15 +493,47 @@ async def _match_limit_orders_job() -> tuple[int, int, int]:
 # ===========================================================================
 # 步骤 6：爆仓巡检
 # ===========================================================================
-async def scan_liquidations() -> List[int]:
+@dataclass
+class LiquidationNotice:
+    """一次强平的通告对象（巡检 → 通知广播的载体）。
+
+    ★ 为什么需要这个类型，而不是像以前那样只传 user_id：
+      巡检内部明明算出了 `result.action`（去向：buji/stay/rooftop）与
+      `result.closed`（被平的持仓，**含强平价格**），却只把 user_id 返回出去，
+      两者就被丢掉了 —— 结果自动强平这条**最常见**的路径
+      从来不告诉前端玩家去了哪里，前端无法判断要不要显示上天台。
+      把通知需要的一切打包成一个对象往回传，是修这个缺口的最小改法。
+    """
+
+    user_id: int
+    #: 去向：buji / stay / rooftop（None 表示服务层未给出，前端按降级处理）
+    action_code: Optional[str] = None
+    #: 去向按钮文案（后端给的中文，前端直接用）
+    action_label: Optional[str] = None
+    #: 被平掉的持仓笔数
+    closed_count: int = 0
+    #: 本次强平的已实现盈亏（亏损时为**负数**）
+    total_pnl: Decimal = Decimal("0")
+    #: 强平后余额（可能为负 = 资不抵债）
+    balance_after: Decimal = Decimal("0")
+    #: 强平后是否资不抵债（余额 < 0）
+    is_insolvent: bool = False
+    #: 被平持仓的**精简**明细（弹窗要显示强平价，故保留关键字段）
+    closed: List[Dict[str, Any]] = field(default_factory=list)
+
+
+async def scan_liquidations() -> List[LiquidationNotice]:
     """巡检全部未平仓持仓并强平（带快速失败保护）。
 
-    :return: 本 tick 被强平的用户 ID 列表（DB 不可用时为空列表）
+    :return: 本 tick 被强平的**通知对象**列表（含去向与强平明细）；DB 不可用时为空列表
 
     本函数是**薄外层**：DB 不可用时 2s 内返回空列表并进入熔断，
     避免爆仓巡检把 tick 拖死。具体规则见 _scan_liquidations_job。
     注意 fallback 用 None（而不是 []）—— 这样能区分
     「巡检过、确实没人该强平」与「压根没巡检」，调用方据此上报降级。
+
+    ⚠️ 返回类型曾经是 List[int]（只有 user_id）—— 那把去向与强平价格全丢了，
+       详见 LiquidationNotice 的说明。现在返回对象列表，调用方取 `.user_id`。
     """
     result = await run_db_task(
         _scan_liquidations_job,
@@ -493,13 +544,42 @@ async def scan_liquidations() -> List[int]:
     return [] if result is None else result
 
 
-async def _scan_liquidations_job() -> List[int]:
+def _compact_closed(result: Any) -> List[Dict[str, Any]]:
+    """把被平持仓压成给前端用的小对象（只保留弹窗需要展示的字段）。
+
+    为什么不全量 `result.closed` 的 as_dict() 直接传：
+      · 里面含 released_margin / remaining_quantity / reason 等前端弹窗用不到的量，
+        白白撑大 WS 载荷；
+      · `quantity` 等 Decimal 还要经 to_jsonable 转换，字段越多出错机会越多。
+      前端真正需要的只有：哪个品种、什么方向、平了多少、**以什么价平的**、亏了多少。
+    """
+    items: List[Dict[str, Any]] = []
+    for item in getattr(result, "closed", []) or []:
+        try:
+            items.append(
+                {
+                    "symbol": item.symbol,
+                    "side": item.side.value if hasattr(item.side, "value") else str(item.side),
+                    "quantity": float(item.quantity),
+                    "close_price": float(item.close_price),
+                    "open_price": float(item.open_price),
+                    "pnl": float(item.pnl),
+                }
+            )
+        except (AttributeError, TypeError, ValueError):
+            # 跳过格式异常的条目，不让一条脏数据毁掉整条通知
+            continue
+    return items
+
+
+async def _scan_liquidations_job() -> List[LiquidationNotice]:
     """强平巡检的实际执行体。
 
     实现要点：
       · **一次**查出所有未平仓持仓，再按 user_id 聚合 —— 避免每个用户一次查询
       · 强平判定复用 liquidation.check_liquidation()（未触发时返回 None）
       · 单个用户强平失败不影响其他用户（内部 try/except）
+      · 把 result.action 与 result.closed 一并带回（修复「通知丢去向」的缺口）
     """
     async with session_scope() as session:
         stmt = select(Position).where(Position.status == PositionStatus.OPEN)
@@ -511,7 +591,7 @@ async def _scan_liquidations_job() -> List[int]:
         for position in positions:
             grouped[position.user_id].append(position)
 
-        liquidated: List[int] = []
+        notices: List[LiquidationNotice] = []
 
         for user_id, user_positions in grouped.items():
             user = await session.get(User, user_id)
@@ -526,15 +606,27 @@ async def _scan_liquidations_job() -> List[int]:
             if result is None:
                 continue
 
-            liquidated.append(user_id)
-            action = result.action.code if result.action is not None else "unknown"
+            action = result.action
+            action_code = action.code if action is not None else None
+            notices.append(
+                LiquidationNotice(
+                    user_id=user_id,
+                    action_code=action_code,
+                    action_label=action.label if action is not None else None,
+                    closed_count=len(result.closed),
+                    total_pnl=money(result.total_pnl),
+                    balance_after=money(result.balance_after),
+                    is_insolvent=bool(result.is_insolvent),
+                    closed=_compact_closed(result),
+                )
+            )
             logger.warning(
                 "用户 %s 爆仓强平：平仓 %d 笔，余额 %s，去向 %s（%s）",
                 user_id,
                 len(result.closed),
                 result.balance_after,
-                action,
-                result.action.label if result.action is not None else "-",
+                action_code or "unknown",
+                action.label if action is not None else "-",
             )
 
-        return liquidated
+        return notices

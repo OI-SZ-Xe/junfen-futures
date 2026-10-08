@@ -11,9 +11,16 @@
 #   这样只注册一个 job 就能同时满足两种间隔，避免为体育单独开一条 10 分钟的时间线
 #   （两条时间线各自漂移，会导致「体育分红时而早时而晚」）。
 #
-# 【间隔数字的来源】
-#   间隔与比例全部取自 services/dividend.py 的 DIVIDEND_RULES（唯一真源），
+# 【间隔数字的来源（P10 已改）】
+#   间隔与比例全部取自 services/dividend.py 的规则查询函数
+#   （dividend_interval_s / dividend_rate），它们会叠加 core/config.py 的配置，
 #   本文件不重复写 300 / 600 这些常量，避免改一处漏一处。
+#
+# ⚠️ **必须运行期求值，不能写成模块级常量**（docs/08 的 A29）：
+#   CLASS_INTERVAL_S 原本在模块**导入时**就调用 dividend_interval_s() 求值。
+#   一旦分红间隔可配置，它就会永远停在「导入那一刻」的值 ——
+#   改配置不生效，而且日志里显示的仍是旧间隔，属于最难排查的一类 bug。
+#   因此改为两个函数，在 run_dividend_task() 内调用。
 
 from __future__ import annotations
 
@@ -37,14 +44,32 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CLASS_INTERVAL_S",
     "PE_INTERVAL_S",
+    "class_interval_s",
+    "pe_interval_s",
     "DividendTaskStats",
     "run_dividend_task",
     "reset_dividend_state",
 ]
 
-# 班级与体育的分红间隔（秒），取自规则表，保证与 dividend.py 永不脱节
-CLASS_INTERVAL_S: int = min(dividend_interval_s(symbol) for symbol in SCOPE_CLASS)  # 300
-PE_INTERVAL_S: int = dividend_interval_s(SCOPE_PE[0])                                 # 600
+
+def class_interval_s() -> int:
+    """班级分红的间隔（秒）—— **运行期读取**，因此可用环境变量调。
+
+    取三个班级中最小的间隔（三者目前都是 300s；若日后只调其中一个，
+    以最小者为唤醒依据才能保证「改了配置的那个班」不被落掉）。
+    """
+    return min(dividend_interval_s(symbol) for symbol in SCOPE_CLASS)
+
+
+def pe_interval_s() -> int:
+    """体育分红的间隔（秒）—— 运行期读取。"""
+    return dividend_interval_s(SCOPE_PE[0])
+
+
+# 保留这两个名字作**默认值快照**（供文档/监控展示与向后兼容），
+# 但调度逻辑**不得**再用它们 —— 它们是导入时刻的冻结值。
+CLASS_INTERVAL_S: int = class_interval_s()
+PE_INTERVAL_S: int = pe_interval_s()
 
 
 # ===========================================================================
@@ -109,6 +134,10 @@ async def run_dividend_task() -> DividendTaskStats:
     stats = DividendTaskStats()
     now = now_ms()
 
+    # P10：**在本次调用里**取间隔（而不是用模块级常量），否则改配置不生效
+    class_interval = class_interval_s()
+    pe_interval = pe_interval_s()
+
     # ---- 首次运行：把两个计时基准对齐到现在，避免启动瞬间立刻分红 ----
     if not _state.ready:
         _state.last_class_ms = now
@@ -116,13 +145,13 @@ async def run_dividend_task() -> DividendTaskStats:
         _state.ready = True
         logger.info(
             "分红调度已初始化：班级每 %d 秒、体育每 %d 秒发放",
-            CLASS_INTERVAL_S,
-            PE_INTERVAL_S,
+            class_interval,
+            pe_interval,
         )
         return stats
 
-    # ---- 1) 班级分红（每 5 分钟）----
-    if now - _state.last_class_ms >= CLASS_INTERVAL_S * 1000:
+    # ---- 1) 班级分红（默认每 5 分钟）----
+    if now - _state.last_class_ms >= class_interval * 1000:
         stats.ran_class = True
         _state.last_class_ms = now
 
@@ -143,8 +172,8 @@ async def run_dividend_task() -> DividendTaskStats:
                 stats.results.append(result)
                 _log_result(result)
 
-    # ---- 2) 体育分红（每 10 分钟）----
-    if now - _state.last_pe_ms >= PE_INTERVAL_S * 1000:
+    # ---- 2) 体育分红（默认每 10 分钟）----
+    if now - _state.last_pe_ms >= pe_interval * 1000:
         stats.ran_pe = True
         _state.last_pe_ms = now
 

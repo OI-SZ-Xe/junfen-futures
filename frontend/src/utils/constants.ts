@@ -1,0 +1,471 @@
+/**
+ * 文件路径: frontend/src/utils/constants.ts
+ * 用途: 前端常量 —— 品种兜底表与运行时加载、图表色板、业务阈值与文案映射。
+ *
+ * 【品种数据的两级来源（P27 之后的最终方案）】
+ * ------------------------------------------------------------------
+ *   本步后端补上了 `GET /api/symbols`（8 科目 + 3 班级，含 code/name/type/
+ *   initial/sigma）。因此品种数据现在是：
+ *     1) **运行时真源**：后端接口 —— 由 stores/symbol.ts 持有并做成响应式
+ *     2) **本地兜底**：FALLBACK_SYMBOLS（本文件）—— 仅在「接口挂了 + 本地没缓存」时用
+ *   这样既消除了以前那种「前后端两份真源、改一边忘一边」的隐患，
+ *   又保留了离线/后端未启动时页面仍能渲染品种名的能力。
+ *
+ *   加载顺序（loadSymbols）：接口 → localStorage 缓存 → 本地兜底。
+ *   ★ 失败**不抛异常**：品种表是展示性数据，拿不到就退化用兜底，
+ *     绝不能因为它失败而把整个应用卡在启动阶段。
+ *
+ *   对齐来源：backend/app/services/engine/symbols.py（价格的唯一真源）
+ *             backend/app/api/symbols.py（接口）
+ */
+
+import type { EventType, SymbolInfo } from '@/types/model'
+import { STORAGE_KEYS, getRaw, setRaw } from '@/utils/storage'
+import type { ApiSymbol } from '@/types/api'
+import { fetchSymbols } from '@/api/symbol'
+
+// ===========================================================================
+// 品种：本地兜底表
+// ===========================================================================
+/**
+ * 班级平均总分（仅用于展示「隐含均分」这一列）。
+ *
+ * ⚠️ 它**不是价格**，也不参与任何运算 —— 后端 engine/symbols.py 里同样写着
+ *    「仅作登记备查」，且「班级价格如何跟随总分浮动」（待确认项 P1）尚未裁定。
+ *    因此后端 /api/symbols **刻意不返回**它，本表只用于界面展示，
+ *    等 P1 有结论后由接口提供。
+ */
+export const CLASS_TOTALS_FALLBACK: Record<string, number> = {
+  CLS1: 600,
+  CLS5: 545,
+  CLS8: 430,
+}
+
+/**
+ * 本地兜底品种表（8 科 + 3 班级），顺序与后端 SYMBOLS 一致。
+ *
+ * ⚠️ 仅在「/api/symbols 不可用 且 本地无缓存」时使用。
+ *    新增/修改品种时**优先改后端**（那是真源）；本表只需保证数值不误导玩家即可，
+ *    但建议顺手同步，否则后端长期不可用时展示会与真实价格不一致。
+ */
+export const FALLBACK_SYMBOLS: SymbolInfo[] = [
+  // ---------------- 8 个科目 ----------------
+  { code: 'CHN', name: '语文', initial: 8.0, type: 'subject', sigma: 0.0005, impliedAverage: 80 },
+  { code: 'MAT', name: '数学', initial: 8.1, type: 'subject', sigma: 0.0005, impliedAverage: 81 },
+  { code: 'ENG', name: '英语', initial: 8.5, type: 'subject', sigma: 0.0005, impliedAverage: 85 },
+  { code: 'POL', name: '政治', initial: 4.1, type: 'subject', sigma: 0.0005, impliedAverage: 41 },
+  { code: 'HIS', name: '历史', initial: 5.35, type: 'subject', sigma: 0.0005, impliedAverage: 53.5 },
+  { code: 'PHY', name: '物理', initial: 5.5, type: 'subject', sigma: 0.0005, impliedAverage: 55 },
+  { code: 'CHE', name: '化学', initial: 5.5, type: 'subject', sigma: 0.0005, impliedAverage: 55 },
+  // 体育的 sigma 明显小于其它科目（4.90 的价格 + 0.0001 波动），后端如此
+  { code: 'PE', name: '体育', initial: 4.9, type: 'subject', sigma: 0.0001, impliedAverage: 49 },
+
+  // ---------------- 3 个班级 ----------------
+  { code: 'CLS1', name: '素养班', initial: 50.0, type: 'class', sigma: 0.0002, impliedAverage: 600 },
+  { code: 'CLS5', name: '平行班', initial: 25.0, type: 'class', sigma: 0.0005, impliedAverage: 545 },
+  { code: 'CLS8', name: '差班', initial: 10.0, type: 'class', sigma: 0.001, impliedAverage: 430 },
+]
+
+/** 兜底表按 code 建索引（仅供 loadSymbols 内部合并展示字段使用） */
+const FALLBACK_BY_CODE: Record<string, SymbolInfo> = FALLBACK_SYMBOLS.reduce<
+  Record<string, SymbolInfo>
+>((acc, item) => {
+  acc[item.code] = item
+  return acc
+}, {})
+
+// ===========================================================================
+// 品种：运行时加载（接口 → 缓存 → 兜底）
+// ===========================================================================
+/** 品种数据的来源（供 UI 显示「当前用的是哪一份」与排查） */
+export type SymbolSource = 'api' | 'cache' | 'fallback'
+
+/** 加载结果 */
+export interface SymbolLoadResult {
+  items: SymbolInfo[]
+  source: SymbolSource
+  /** 接口失败时的原因（用于控制台告警；成功时为 undefined） */
+  error?: string
+}
+
+
+/**
+ * 把接口响应规范化成前端内部使用的 SymbolInfo[]。
+ *
+ * 两件事：
+ *   1) **防御性校验**：接口返回畸形数据（字段缺失/类型不对）时返回空数组，
+ *      由调用方回退到缓存/兜底 —— 绝不能让一个坏响应把页面搞崩。
+ *   2) 补上**展示用**的 impliedAverage（接口刻意不返回它）：
+ *        · 科目：initial × 10（后端不变量「价格 = 均分 ÷ 10」），
+ *          从接口值现算，因此后端改均分时这里自动跟随
+ *        · 班级：取本地登记的平均总分（CLASS_TOTALS_FALLBACK，仅展示）
+ */
+export function normalizeSymbolPayload(raw: unknown): SymbolInfo[] {
+  // 兼容两种形状：{symbols: [...]} 与裸数组（便于将来后端简化响应）
+  const list: unknown = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? (raw as { symbols?: unknown }).symbols
+      : undefined
+
+  if (!Array.isArray(list) || list.length === 0) {
+    return []
+  }
+
+  const result: SymbolInfo[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const { code, name, type, initial, sigma } = item as Partial<ApiSymbol>
+
+    // 必需字段缺一不可；价格与 sigma 必须为正数（与后端不变量一致）
+    if (typeof code !== 'string' || !code) continue
+    if (typeof name !== 'string' || !name) continue
+    if (type !== 'subject' && type !== 'class') continue
+    if (typeof initial !== 'number' || !Number.isFinite(initial) || initial <= 0) continue
+    if (typeof sigma !== 'number' || !Number.isFinite(sigma) || sigma <= 0) continue
+
+    result.push({
+      code,
+      name,
+      type,
+      initial,
+      sigma,
+      // 隐含均分：科目现算（权威），班级用本地登记值（展示用）
+      impliedAverage:
+        type === 'subject'
+          ? Math.round(initial * 10 * 10) / 10 // 保留 1 位小数（53.5 这类均分）
+          : (CLASS_TOTALS_FALLBACK[code] ?? FALLBACK_BY_CODE[code]?.impliedAverage ?? null),
+    })
+  }
+
+  return result
+}
+
+/** 读取本地缓存的品种表；缓存损坏或为空时返回 null */
+export function readSymbolCache(): SymbolInfo[] | null {
+  const raw = getRaw(STORAGE_KEYS.SYMBOLS)
+  if (!raw) return null
+  try {
+    // 缓存里存的是已规范化的数据，但仍再跑一遍 normalize：
+    // 旧版本可能存过不同形状；校验一次的成本极低，能避免一整类启动崩溃。
+    const items = normalizeSymbolPayload(JSON.parse(raw))
+    return items.length > 0 ? items : null
+  } catch {
+    // 缓存被手改坏了：当它不存在（下一次成功请求会覆盖）
+    return null
+  }
+}
+
+/** 写入本地缓存（失败静默：隐私模式下写不了，不影响功能） */
+export function writeSymbolCache(items: SymbolInfo[]): void {
+  try {
+    setRaw(STORAGE_KEYS.SYMBOLS, JSON.stringify(items))
+  } catch {
+    // 忽略：缓存只是优化，不是功能依赖
+  }
+}
+
+/**
+ * 从后端拉取并规范化品种表。
+ *
+ * ★ 请求本身在 `api/symbol.ts`（静态引入 request）：
+ *   一是分层约定（本项目 HTTP 调用都在 api/ 下），
+ *   二是避开 Vite 的「动静混用」构建警告 —— 详见那个文件的头部说明。
+ *   本函数只负责「拉取 + 规范化」这一步，回退策略在 loadSymbols()。
+ */
+export async function fetchSymbolsFromApi(): Promise<SymbolInfo[]> {
+  const data = await fetchSymbols()
+  return normalizeSymbolPayload(data)
+}
+
+/**
+ * 加载品种表：**接口 → 缓存 → 本地兜底**，永不抛异常。
+ *
+ * 为什么要写成「永不抛」：
+ *   品种表是展示性数据（把 MAT 显示成「数学」）。若它抛异常而调用方没接住，
+ *   会连锁导致应用启动失败 —— 为了一个中文名把整个交易界面卡住，完全不值。
+ *   因此这里兜到最后一层（本地常量）后依然返回成功结果。
+ */
+export async function loadSymbols(): Promise<SymbolLoadResult> {
+  try {
+    const items = await fetchSymbolsFromApi()
+    if (items.length > 0) {
+      // 顺序也要对：接口承诺「科目在前、班级在后」，
+      // 与本地兜底表顺序一致，所以列表不会因为数据源切换而重排。
+      writeSymbolCache(items)
+      return { items, source: 'api' }
+    }
+    // 接口通了但内容不可用（规范化后为空）→ 视为失败
+    throw new Error('接口返回的品种表为空或格式不合法')
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+
+    const cached = readSymbolCache()
+    if (cached) {
+      return { items: cached, source: 'cache', error: reason }
+    }
+
+    return { items: FALLBACK_SYMBOLS, source: 'fallback', error: reason }
+  }
+}
+
+// ===========================================================================
+// 分红（文字版 5.7 / 9.2）—— 前端展示用，数值真源在后端
+// ===========================================================================
+/**
+ * 吃分红的品种（后端 services/dividend.DIVIDEND_RULES 的键集）。
+ *
+ * 注意后端规则：**八个科目不吃分红**，只有三个班级 + 体育（PE）吃。
+ * 「体育属于科目却吃分红」是设计文档 9.2 单独规定的，不是笔误。
+ */
+export const DIVIDEND_SYMBOLS: readonly string[] = ['CLS1', 'CLS5', 'CLS8', 'PE']
+
+/** 判断某品种是否派分红（用于在行情列表/持仓上打「吃息」标记） */
+export function isDividendSymbol(code: string): boolean {
+  return DIVIDEND_SYMBOLS.includes(code)
+}
+
+// ===========================================================================
+// 事件（文字版 5.3）
+// ===========================================================================
+/** 事件类型 → 中文名（与后端 EVENT_LABELS 对应，前端展示用） */
+export const EVENT_LABELS: Record<string, string> = {
+  quiz: '小测',
+  monthly: '月考',
+  final: '期末',
+  adaptive: '适应性考试',
+  black_swan: '黑天鹅',
+}
+
+/** 事件类型 → 图标 emoji（UI 文档 2.6 的关键图标约定） */
+export const EVENT_ICONS: Record<string, string> = {
+  quiz: '📝',
+  monthly: '📊',
+  final: '🎓',
+  adaptive: '🎯',
+  black_swan: '🦢',
+}
+
+/** 事件类型清单（供导演控制台的下拉框） */
+export const EVENT_TYPES: EventType[] = ['quiz', 'monthly', 'final', 'adaptive', 'black_swan']
+
+/** 事件与新闻在屏幕上停留的时长（毫秒），用于高亮衰减 */
+export const EVENT_HIGHLIGHT_MS = 4000
+
+// ===========================================================================
+// 交易业务阈值（前端只用于「提前提示」，真正的校验一律在后端）
+// ===========================================================================
+/** 手续费率（0.01%），仅用于下单前的预览估算 */
+export const FEE_RATE = 0.0001
+
+/** 杠杆档位（文字版 6.1：按纯资金分级，0~1000） */
+export interface LeverageTier {
+  /** 纯资金上限（含） */
+  maxCapital: number
+  /** 该档位允许的最大杠杆 */
+  maxLeverage: number
+  /** 文案 */
+  label: string
+}
+
+export const LEVERAGE_TIERS: LeverageTier[] = [
+  { maxCapital: 99_999, maxLeverage: 100, label: '0 ~ 99999' },
+  { maxCapital: 499_999, maxLeverage: 500, label: '100000 ~ 499999' },
+  { maxCapital: Number.POSITIVE_INFINITY, maxLeverage: 1000, label: '500000 及以上' },
+]
+
+/** 单笔允许的最大杠杆（滑动条上限兜底） */
+export const MAX_LEVERAGE = 1000
+
+/** 最小下单手数（1 手 = 1 币；大于 1 手允许小数） */
+export const MIN_QUANTITY = 1
+
+/** 爆仓线：保证金率 ≤ 0.5%（前端用于把 0.5% 显示成「危险」） */
+export const MAINTENANCE_MARGIN = 0.005
+
+/** 限价单有效期（3 分钟），用于倒计时展示 */
+export const LIMIT_ORDER_TTL_MS = 3 * 60 * 1000
+
+/** 贷款规则（前端展示与校验提示用；真源在后端 settings） */
+export const LOAN_RULES = {
+  maxAmount: 200_000,
+  interestRate: 0.05,
+  interestIntervalS: 30,
+  dueThreshold: 100_000,
+  dueSeconds: 3600,
+} as const
+
+// ===========================================================================
+// 图表色板 ★
+// ===========================================================================
+/**
+ * 图表配色（ECharts / Lightweight Charts 专用）。
+ *
+ * ★ 为什么必须硬编码 hex，而不是用 CSS 变量：
+ *   ECharts 与 Lightweight Charts 把颜色写进 canvas，**无法解析** `var(--color-up)`。
+ *   传进去会得到画不出颜色的图（或被静默忽略变成黑色）。
+ *   因此这里保留一份真实色值。
+ *
+ * ⚠️ 与 tailwind.config.js 的 `term` 命名空间一一对应（那边是 DOM 侧的真源，
+ *    这里是图表侧的真源）。改色时**两处一起改**。
+ */
+export const CHART_COLORS = {
+  dark: {
+    background: '#0D1117',
+    panel: '#161B22',
+    grid: '#30363D',
+    text: '#E6EDF3',
+    textDim: '#8B949E',
+    up: '#F85149',
+    down: '#3FB950',
+    accent: '#58A6FF',
+    warning: '#D29922',
+    danger: '#DA3633',
+    upBg: 'rgba(248,81,73,0.15)',
+    downBg: 'rgba(63,185,80,0.15)',
+  },
+  light: {
+    background: '#FFFFFF',
+    panel: '#F6F8FA',
+    grid: '#D0D7DE',
+    text: '#1F2328',
+    textDim: '#656D76',
+    up: '#CF222E',
+    down: '#1A7F37',
+    accent: '#0969DA',
+    warning: '#9A6700',
+    danger: '#CF222E',
+    upBg: 'rgba(207,34,46,0.12)',
+    downBg: 'rgba(26,127,55,0.12)',
+  },
+} as const
+
+/** 当前主题的图表色板（由图表组件传入实际主题，避免它们各自判断） */
+export function chartColors(theme: 'dark' | 'light') {
+  return CHART_COLORS[theme]
+}
+
+// ===========================================================================
+// K 线周期（UI 文档 6.2 / 后端 services/market.py）
+// ===========================================================================
+/**
+ * 后端 KLINE_PERIODS 的键（= 合法的基础/聚合周期）。
+ *
+ * ⚠️ 必须与 `backend/app/services/market.py` 的 `KLINE_PERIODS` 逐一对应。
+ *   后端有测试（test_api_market.test_period_literal_matches_service）
+ *   钉住「接口的 Literal 与服务的常量一致」，但那份断言管不到前端，
+ *   所以改后端周期时这里也要同步。
+ */
+export const BACKEND_KLINE_PERIODS = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'] as const
+
+export type BackendKLinePeriod = (typeof BACKEND_KLINE_PERIODS)[number]
+
+/** 后端基础（唯一落库）周期 */
+export const KLINE_BASE_PERIOD: BackendKLinePeriod = '1m'
+
+/**
+ * 前端展示用的周期档位。
+ *
+ * 与后端周期的差异：前端多一个「分时」档。
+ *   分时不是 K 线的「周期」，而是一种**渲染方式**：
+ *   它取 1 分钟数据、只画收盘价的折线（带面积渐变），
+ *   对标 A 股软件里的分时图，而不是蜡烛图。
+ *   因此 `apiPeriod` 仍然是 '1m'，只是 `chartType` 不同。
+ */
+export type KLinePeriodKey = 'timeline' | '1m' | '5m' | '15m' | '1d'
+
+export interface KLinePeriodSpec {
+  /** 前端档位键（UI 选中态用它） */
+  key: KLinePeriodKey
+  /** 按钮文案 */
+  label: string
+  /** 请求后端 /api/market/klines 时传的 period */
+  apiPeriod: BackendKLinePeriod
+  /** 该周期的毫秒数（用于算时间桶；分时也是 1 分钟桶） */
+  ms: number
+  /** 渲染方式：line = 分时折线；candlestick = 蜡烛图 */
+  chartType: 'line' | 'candlestick'
+}
+
+/**
+ * 周期档位表。顺序即按钮显示顺序（分时在最左，符合国内软件习惯）。
+ *
+ * ★ `ms` 必须等于 `apiPeriod` 的秒数 × 1000。
+ *   它同时用于两件事：① 算实时 tick 落在哪个桶；② 切换周期时给出加载提示。
+ *   写错会导致「实时最后一根 K 线落到错误的桶里」（表现：最后一根不停地左右跳）。
+ *   tests 里没有前端单测，因此这里有注释提醒 + 后端那份周期断言作为参照。
+ */
+export const PERIODS: readonly KLinePeriodSpec[] = [
+  { key: 'timeline', label: '分时', apiPeriod: '1m', ms: 60 * 1000, chartType: 'line' },
+  { key: '1m', label: '1分', apiPeriod: '1m', ms: 60 * 1000, chartType: 'candlestick' },
+  { key: '5m', label: '5分', apiPeriod: '5m', ms: 5 * 60 * 1000, chartType: 'candlestick' },
+  { key: '15m', label: '15分', apiPeriod: '15m', ms: 15 * 60 * 1000, chartType: 'candlestick' },
+  { key: '1d', label: '1日', apiPeriod: '1d', ms: 24 * 60 * 60 * 1000, chartType: 'candlestick' },
+] as const
+
+/** key → 周期描述 的查表 */
+export const PERIOD_MAP: Record<KLinePeriodKey, KLinePeriodSpec> = PERIODS.reduce(
+  (acc, spec) => {
+    acc[spec.key] = spec
+    return acc
+  },
+  {} as Record<KLinePeriodKey, KLinePeriodSpec>,
+)
+
+/** 默认周期：分时（打开图表先看到最熟悉的形态） */
+export const DEFAULT_KLINE_PERIOD: KLinePeriodKey = 'timeline'
+
+/** 取周期描述；未知 key 回退到默认周期（不返回 undefined，避免各处判空） */
+export function periodSpec(key: KLinePeriodKey | string): KLinePeriodSpec {
+  return PERIOD_MAP[key as KLinePeriodKey] ?? PERIOD_MAP[DEFAULT_KLINE_PERIOD]
+}
+
+/**
+ * 取周期的毫秒数。
+ *
+ * ★ 它为什么重要：时间桶对齐是「实时更新最后一根 K 线」正确性的基础。
+ *   Lightweight Charts 的 `series.update(bar)` 规则是：
+ *     · bar.time == 最后一根 → 替换它
+ *     · bar.time >  最后一根 → 追加
+ *     · bar.time <  最后一根 → **不会报错，但也不生效**（静默失效）
+ *   所以桶算错时表现是「最后一根不更新或乱跳」，很容易被当成后端问题。
+ */
+export function periodMs(key: KLinePeriodKey | string): number {
+  return periodSpec(key).ms
+}
+
+/**
+ * 把毫秒时间戳对齐到指定周期的时间桶起点（毫秒）。
+ *
+ * 与后端 `market.bucket_start` **同一算法**（整数除法，UTC 对齐）：
+ *   前端需要对实时 tick 分桶，后端需要对落库 tick 分桶；
+ *   两边公式必须一致，否则实时那根会与历史那根错位。
+ */
+export function bucketStartMs(tsMs: number, key: KLinePeriodKey | string): number {
+  const size = periodMs(key)
+  return Math.floor(tsMs / size) * size
+}
+
+/**
+ * K 线最多请求多少根。
+ *
+ * 后端上限是 1500（KLINE_MAX_BARS，约 25 小时的 1m 数据），
+ * 前端默认取 300：足够铺满屏幕，又不会让首屏 JSON 太大。
+ */
+export const KLINE_FETCH_LIMIT = 300
+
+// ===========================================================================
+// 免责声明（项目硬性要求：片头片尾都要有）
+// ===========================================================================
+export const DISCLAIMER_TEXT =
+  '本片为虚构创作，所有交易均为模拟，不鼓励任何形式的赌博。成绩请靠踏实努力获得。'
+
+// ===========================================================================
+// 界面尺寸（与 tailwind.config.js 的 width/height 令牌对应）
+// ===========================================================================
+export const LAYOUT = {
+  headerHeight: 56,
+  footerHeight: 32,
+  marketListWidth: 240,
+  orderPanelWidth: 320,
+} as const

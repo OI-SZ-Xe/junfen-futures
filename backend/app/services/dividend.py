@@ -35,6 +35,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.models.audit import AuditLog
 from app.models.base import PositionSide, PositionStatus
 from app.models.position import Position
@@ -66,8 +67,17 @@ __all__ = [
 ]
 
 # ===========================================================================
-# 规则表（唯一真源）
+# 规则表（结构真源 + 默认值）
 # ===========================================================================
+# 【为什么保留这张表：它回答「哪些品种吃分红」，而不是「分多少」】
+#   本表原本同时承担两个职责：键集（哪些品种吃息）+ 数值（比例与间隔）。
+#   P10 接入配置后，**数值改由 core/config.py 提供**，本表退化为：
+#     · 键集真源：DIVIDEND_RULES 的 key 就是「吃分红的品种」全集
+#     · 默认值：与设计文档一致，也让本模块能脱离应用单独使用
+#   因此 **不要** 直接从 DIVIDEND_RULES 读数值做计算 ——
+#   一律走 dividend_rate() / dividend_interval_s()，它们会叠加配置。
+#   （tests/test_dividend.py 里断言键集的用例语义不变）
+#
 # symbol -> (分红比例, 分红间隔秒数)
 DIVIDEND_RULES: Dict[str, Tuple[Decimal, int]] = {
     "CLS1": (Decimal("0.05"), 300),   # 素养班：5% / 5 分钟
@@ -85,6 +95,54 @@ SCOPE_ALL: Tuple[str, ...] = DIVIDEND_SYMBOLS
 
 
 # ===========================================================================
+# 配置覆盖（P10：分红比例与间隔可中环境变量调）
+# ===========================================================================
+# 本模块属于 app 层（已经 import SQLAlchemy / models），读配置**不违反**
+# 任何约束 —— 那条「只依赖标准库」的硬约束只针对 services/engine/。
+# 用 float 经 str 转 Decimal（而非 Decimal(float)），避免 0.025 这种值
+# 在二进制下变成 0.02500000000000000138… 的尾巴。
+def _configured_rules() -> Dict[str, Tuple[Decimal, int]]:
+    """把 DIVIDEND_RULES 的**键集**与配置里的**数值**合成为当前生效规则表。
+
+    每次调用都重读 get_settings()：get_settings() 是进程级缓存，
+    开销极小；这样也保证测试里 reset_settings_cache() 后能立刻生效。
+    """
+    settings = get_settings()
+
+    # 按品种逐个取配置。写成显式映射（而不是循环拼字段名）：
+    # 字段名写错会在导入时就报 AttributeError，而不是静默用默认值。
+    configured: Dict[str, Tuple[Decimal, int]] = {
+        "CLS1": (
+            Decimal(str(settings.DIVIDEND_CLASS_ELITE_PCT)),
+            int(settings.DIVIDEND_CLASS_ELITE_INTERVAL_S),
+        ),
+        "CLS5": (
+            Decimal(str(settings.DIVIDEND_CLASS_NORMAL_PCT)),
+            int(settings.DIVIDEND_CLASS_NORMAL_INTERVAL_S),
+        ),
+        "CLS8": (
+            Decimal(str(settings.DIVIDEND_CLASS_POOR_PCT)),
+            int(settings.DIVIDEND_CLASS_POOR_INTERVAL_S),
+        ),
+        "PE": (
+            Decimal(str(settings.DIVIDEND_PE_PCT)),
+            int(settings.DIVIDEND_PE_INTERVAL_S),
+        ),
+    }
+
+    # 自检：两边键集必须完全一致。
+    # 若不一致，说明「加了一个分红品种却没加配置项」（或反之），
+    # 此时直接报错比默默漏算一个品种的分红安全得多。
+    if set(configured) != set(DIVIDEND_RULES):
+        missing = set(DIVIDEND_RULES) - set(configured)
+        extra = set(configured) - set(DIVIDEND_RULES)
+        raise RuntimeError(
+            f"分红规则表与配置项不同步：缺配置 {sorted(missing)}，多配置 {sorted(extra)}"
+        )
+    return configured
+
+
+# ===========================================================================
 # 规则查询（纯函数）
 # ===========================================================================
 def is_dividend_symbol(symbol: str) -> bool:
@@ -98,16 +156,18 @@ def is_dividend_symbol(symbol: str) -> bool:
 
 
 def dividend_rate(symbol: str) -> Decimal:
-    """该品种的分红比例（占持有市值的比例）。
+    """该品种当前生效的分红比例（占持有市值的比例）。
+
+    取值来自配置（P10），不再直接读 DIVIDEND_RULES 的数值。
 
     :raises KeyError: 该品种不派分红
     """
-    return DIVIDEND_RULES[symbol][0]
+    return _configured_rules()[symbol][0]
 
 
 def dividend_interval_s(symbol: str) -> int:
-    """该品种的分红间隔（秒）。"""
-    return DIVIDEND_RULES[symbol][1]
+    """该品种当前生效的分红间隔（秒）。取值来自配置（P10）。"""
+    return _configured_rules()[symbol][1]
 
 
 def symbols_for_scope(scope: str = "all") -> Tuple[str, ...]:

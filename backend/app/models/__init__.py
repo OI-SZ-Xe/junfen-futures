@@ -8,7 +8,7 @@
 #    因此 alembic/env.py 里应写 `import app.models  # noqa: F401`，
 #    而不是逐个导入具体模块。
 #
-# 表清单（16 张，对应设计文档 5.2 的 15 个 DDL 小节 + 成就关联表）
+# 表清单（17 张，对应设计文档 5.2 的 15 个 DDL 小节 + 成就关联表 + 导演申请表）
 # ------------------------------------------------------------------
 #   users                 用户
 #   channels              频道
@@ -26,6 +26,7 @@
 #   audit_logs            操作审计日志（无外键）
 #   rooftop_records       上天台记录
 #   director_logs         导演操作日志
+#   director_applications 导演申请与审批历史（P24）
 
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ from app.models.base import (
     ChannelMode,
     ChannelStatus,
     CreatedAtMixin,
+    DirectorApplicationStatus,
     EventType,
     IdMixin,
     LoanStatus,
@@ -55,6 +57,7 @@ from app.models.base import (
 from app.models.achievement import Achievement, UserAchievement
 from app.models.audit import AuditLog
 from app.models.channel import Channel, ChannelMember
+from app.models.director_application import DirectorApplication
 from app.models.director_log import DirectorLog
 from app.models.event import ChannelEvent
 from app.models.loan import Loan
@@ -90,6 +93,7 @@ __all__ = [
     "SettlementReason",
     "EventType",
     "RooftopReason",
+    "DirectorApplicationStatus",
     # ---- 数据表 ----
     "User",
     "Channel",
@@ -107,4 +111,5 @@ __all__ = [
     "AuditLog",
     "RooftopRecord",
     "DirectorLog",
+    "DirectorApplication",
 ]

@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
 __all__ = [
     "Money",
+    "Number",
     "Ratio",
     "OptionalMoney",
     "OrmModel",
@@ -57,6 +58,15 @@ def _json_ratio(value: Optional[Decimal]) -> Optional[float]:
 
 # 金额：Decimal → float
 Money = Annotated[Decimal, PlainSerializer(_json_money, return_type=float, when_used="json")]
+
+# 普通数值：Decimal → float。
+# 与 Money 的**区别只在语义**（序列化行为完全相同）：
+#   Money  用于金额/价格（有「元/币」含义，前端会加千分位与 2 位小数）
+#   Number 用于其它数值（波动率 sigma、比率、计数等），
+#          前端不对它做货币格式化。
+# 为什么需要它：这类字段以前只能被迫用 Money（语义错误，会误导后来人
+# 以为它是金额）或写成 float（丢掉 Decimal 的精确解析能力）。
+Number = Annotated[Decimal, PlainSerializer(_json_money, return_type=float, when_used="json")]
 
 # 可空金额
 OptionalMoney = Annotated[

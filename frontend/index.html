@@ -1,0 +1,71 @@
+<!doctype html>
+<!--
+  文件路径: frontend/index.html
+  用途: Vite 入口 HTML（单页应用的唯一 HTML）。
+
+  说明
+  ------------------------------------------------------------------
+  · lang="zh-CN"：影响字体回退与浏览器翻译提示（本项目全中文界面）。
+  · data-theme="dark" 写在 html 标签上作为**初始值**（深色是默认主题，UI 文档 3.1），
+    并被下面的内联脚本按本地缓存覆盖 —— 见「防闪白」注释。
+  · 没有引 favicon：脚手架里的 public/favicon.ico 是 0 字节占位，
+    引用它只会让浏览器控制台多一条 404。等有正式图标再补。
+-->
+<html lang="zh-CN" data-theme="dark" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0D1117" />
+    <title>均分期货模拟交易系统</title>
+    <meta
+      name="description"
+      content="校园模拟交易平台：以各科平均分为标的物的模拟期货。所有交易均为模拟。"
+    />
+
+    <!--
+      ★ 防主题闪白（FOUC）
+      必须在 <body> 渲染前就把 data-theme / .dark 设好，否则深色用户会先看到一帧白屏。
+      因此这段脚本**内联在 head 里、且不用 defer/async**。
+      它刻意重复了 src/utils/storage.ts 里的键名与取值逻辑：
+        · 内联脚本不能 import（会变成异步模块，来不及在首帧前执行）；
+        · 键名一旦不一致，就会出现「刷新后主题回到默认」这种难查的问题。
+      因此改动时**必须同步** src/utils/storage.ts 的 STORAGE_KEYS.THEME 与
+      src/stores/theme.ts 的取值集合（'dark' | 'light' | 'system'）。
+    -->
+    <script>
+      ;(function () {
+        try {
+          var MODES = ['dark', 'light', 'system']
+          var saved = localStorage.getItem('jf:theme')
+          var mode = MODES.indexOf(saved) >= 0 ? saved : 'dark'
+
+          // 跟随系统：用操作系统偏好决定实际主题
+          var resolved =
+            mode === 'system'
+              ? window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+              : mode
+
+          var root = document.documentElement
+          root.setAttribute('data-theme', resolved)
+          // Element Plus 的暗色主题以 .dark 类为开关，与 data-theme 同步
+          root.classList.toggle('dark', resolved === 'dark')
+          root.style.colorScheme = resolved
+        } catch (e) {
+          // localStorage 被禁用（隐私模式 / 跨域 iframe）时静默降级到默认深色
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>
+      <div style="padding: 24px; font-family: sans-serif">
+        本系统需要启用 JavaScript 才能运行（行情实时推送与图表依赖它）。
+      </div>
+    </noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

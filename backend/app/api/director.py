@@ -621,6 +621,14 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
                 detail={
                     "closed_count": len(result.closed),
                     "action": result.action.as_dict() if result.action else None,
+                    # ★ 同时给扁平字段：WS 载荷里 `action` 是嵌套对象（含 total_assets
+                    #   / total_debt 等详情），而前端的通知类型读的是顶层
+                    #   `action_code` / `action_label`。只在嵌套里给，
+                    #   前端就拿到 undefined，无法判断是否该显示上天台。
+                    #   两处都补上（嵌套保留兼容，扁平供前端直接用）。
+                    "action_code": result.action.code if result.action else None,
+                    "action_label": result.action.label if result.action else None,
+                    "is_insolvent": bool(result.is_insolvent),
                 },
             )
             await notify_player_update(user_id, balance=player.balance)
@@ -750,6 +758,10 @@ async def force_liquidate(
                 "closed_count": closed_count,
                 "action": result.action.as_dict() if result.action else None,
                 "by_director": True,
+                # 同 insert_pin：扁平字段供前端直接使用（见那里的说明）
+                "action_code": result.action.code if result.action else None,
+                "action_label": result.action.label if result.action else None,
+                "is_insolvent": bool(result.is_insolvent),
             },
         )
         await notify_player_update(target.id, balance=target.balance)

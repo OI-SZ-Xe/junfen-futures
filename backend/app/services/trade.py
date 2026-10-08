@@ -55,6 +55,7 @@ from app.core.exceptions import (
     LeverageExceededError,
     PermissionDeniedError,
     SymbolNotFoundError,
+    UserBannedError,
 )
 from app.models.base import LoanStatus, OrderSide, OrderStatus, OrderType, PositionSide, PositionStatus
 from app.models.loan import Loan
@@ -403,6 +404,7 @@ async def place_order(
 
     :raises SymbolNotFoundError:     品种不存在
     :raises PermissionDeniedError:   账户被冻结（断线超 30 秒）
+    :raises UserBannedError:         账户被超级导演封禁
     :raises InvalidQuantityError:    数量非法
     :raises LeverageExceededError:   杠杆超限
     :raises InvalidPriceError:       限价单价格非法
@@ -412,9 +414,16 @@ async def place_order(
     if symbol not in SYMBOLS:
         raise SymbolNotFoundError(f"未知品种 {symbol!r}")
 
-    # ---- 2. 账户冻结校验（设计文档 11.6：断线超 30 秒冻结资金、禁止交易）----
+    # ---- 2. 账户冻结 / 封禁校验 ----
+    # 两个冻结位必须分开判（都是 403，但错误码不同）：
+    #   frozen —— 断线超 30 秒（设计文档 11.6），重连即解
+    #   banned —— 运营封禁（超级导演手动），需人工解封
+    # ⚠️ 不要合并成 `if user.frozen or user.banned` 抛同一个异常，
+    #    否则前端无法区分「等一下重连就行」与「你被封号了」。
     if user.frozen:
         raise PermissionDeniedError("账户已被冻结（断线超 30 秒），暂时无法交易")
+    if user.banned:
+        raise UserBannedError("账号已被封禁，暂时无法交易")
 
     # ---- 3. 方向 / 类型 / 数量 ----
     order_side = _coerce_side(side)

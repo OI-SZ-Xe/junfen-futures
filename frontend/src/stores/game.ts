@@ -1,0 +1,403 @@
+/**
+ * 文件路径: frontend/src/stores/game.ts
+ * 用途: Mode A 全局行情 store —— 持有**唯一**的 /ws/game 连接，并派生行情/新闻/事件状态。
+ *
+ * ★★ 为什么必须有一个「唯一的连接持有者」（这是本文件存在的核心理由）★★
+ *   后端 ws/manager.connect() 的约定是：**同一用户在同一频道只保留一条连接**，
+ *   新连接会以 4009 关闭旧连接（"该账号已在其它位置登录"）。
+ *   如果 App.vue 建一条（为了新闻滚动条）、交易页再建一条（为了行情），
+ *   两个连接会持续互踢 —— 表现是「行情一会儿有一会儿没有」，极难排查。
+ *   因此：全应用只在这里创建一个 WSClient('/game')，页面通过本 store 读数据。
+ *   频道端（/ws/channel/{id}）与导演端（/ws/director/{id}）后续各自有独立
+ *   store，因为它们是**不同的频道 id**，与全局连接互不冲突。
+ *
+ * 数据来源（后端 services/broadcast.py 各函数的 payload）
+ *   tick            {prices, event_tag}
+ *   snapshot        {prices, event_tag}        ← 连上立刻给一份，不必等下一帧
+ *   event           {event_type, symbols, magnitude, description}
+ *   news            {content, symbol, source, ts}
+ *   player_update   {user_id, balance, positions}
+ *   liquidation     {user_id, total_loss, reason, ...}
+ *   announcement    {content}
+ *   achievement     {code, name, description}
+ *   connected       服务器时间与心跳间隔
+ *   error           非致命错误
+ *
+ * 与 user store 的关系：player_update 只携带 balance（不含完整 profile），
+ * 因此这里用 patchProfile({ balance }) 增量更新，而不是重建整个用户对象
+ * （重建会导致顶栏昵称等字段闪烁）。
+ */
+
+import { defineStore } from 'pinia'
+import { computed, reactive, ref, shallowRef } from 'vue'
+
+import { WSClient, type WsState } from '@/utils/websocket'
+import { EVENT_HIGHLIGHT_MS } from '@/utils/constants'
+import { nowMs } from '@/utils/format'
+import { useMarketStore } from '@/stores/market'
+import { usePositionStore } from '@/stores/position'
+import { useUserStore } from '@/stores/user'
+import type {
+  WsAchievementData,
+  WsAnnouncementData,
+  WsEventData,
+  WsLiquidationData,
+  WsNewsData,
+  WsPlayerUpdateData,
+  WsPricesData,
+} from '@/types/ws'
+
+// ===========================================================================
+// 内部类型
+// ===========================================================================
+/** 新闻滚动条的一条（在 WS 载荷基础上补一个本地 id，供 v-for 的 key 使用） */
+export interface NewsItem extends WsNewsData {
+  /** 本地自增 id（WS 载荷里没有唯一键；用时间戳+序号做 Vue 的 key） */
+  id: number
+  /** 收到时间（毫秒） */
+  receivedAt: number
+  /** 来源：news 或 announcement（导演公告也走滚动条） */
+  kind: 'news' | 'announcement'
+}
+
+/** 最近一次事件（用于顶部短暂高亮） */
+export interface ActiveEvent extends WsEventData {
+  id: number
+  at: number
+}
+
+/** 强平通知（只发给当事玩家；前端弹窗用） */
+export interface LiquidationNotice extends WsLiquidationData {
+  at: number
+}
+
+/** 成就解锁通知（toast 队列） */
+export interface AchievementNotice extends WsAchievementData {
+  at: number
+}
+
+/** 新闻滚动条最多保留条数（避免长时间挂机后数组无限增长） */
+const MAX_NEWS_ITEMS = 50
+
+export const useGameStore = defineStore('game', () => {
+  // =========================================================================
+  // state
+  // =========================================================================
+  /**
+   * WS 客户端实例。
+   *
+   * 用 shallowRef 而不是 ref：WSClient 是一个带内部状态与定时的普通对象，
+   * 交给 Vue 做深层响应式代理会：
+   *   · 代理 WebSocket 实例与定时器（可能出现难以预期的行为）；
+   *   · 每次状态变化都触发深度遍历，纯属浪费。
+   * 我们只关心它的「引用」与手动维护的 state，不关心其内部字段。
+   */
+  const client = shallowRef<WSClient | null>(null)
+
+  /** 连接状态（供 UI 显示「行情中断」等） */
+  const connectionState = ref<WsState>('idle')
+
+  /** 状态说明文案 */
+  const connectionMessage = ref('未连接')
+
+  /** 关闭码（调试与提示用） */
+  const lastCloseCode = ref<number | undefined>(undefined)
+
+  /**
+   * 当前价（品种代码 → 价格）。
+   * 用 reactive 对象而不是 ref<Map>：模板里 `prices['MAT']` 的写法更自然，
+   * 且 Vue 3 对普通对象属性的增删也是响应式的。
+   */
+  const prices = reactive<Record<string, number>>({})
+
+  /**
+   * 上一帧价格（用于算涨跌方向与闪烁动画）。
+   * 每次 tick 先把当前 prices 快照到这里，再覆盖 prices。
+   */
+  const prevPrices = reactive<Record<string, number>>({})
+
+  /** 行情最后更新时间（毫秒） */
+  const lastTickAt = ref(0)
+
+  /** 当前帧是否带事件标记（如 "quiz"），供 UI 短暂高亮对应品种 */
+  const eventTag = ref<string | null>(null)
+
+  /** 新闻与公告（统一按时间倒序保留最近 N 条，滚动条取最新的若干条） */
+  const news = ref<NewsItem[]>([])
+
+  /** 最近一次事件（用于事件横幅） */
+  const activeEvent = ref<ActiveEvent | null>(null)
+
+  /** 待处理的强平通知（可能有多条，逐条弹） */
+  const liquidations = ref<LiquidationNotice[]>([])
+
+  /** 待展示的成就解锁（toast） */
+  const achievements = ref<AchievementNotice[]>([])
+
+  /** 服务器时间与本地的偏移（毫秒）—— 用于倒计时对齐，避免用玩家的本地时钟 */
+  const serverTimeOffsetMs = ref(0)
+
+  /** 自增序号（news/event 的本地 id） */
+  let seq = 0
+
+  // =========================================================================
+  // getters
+  // =========================================================================
+  /** 是否已连接（含「连着但行情静默」的情况） */
+  const isConnected = computed(() => connectionState.value === 'open' || connectionState.value === 'stalled')
+
+  /** 是否处于行情中断（需求要求 UI 显示「行情中断」） */
+  const isMarketStalled = computed(() => connectionState.value === 'stalled')
+
+  /** 是否需要显示连接层提示条（连接中/重连中/中断/失败） */
+  const showConnectionBanner = computed(() =>
+    ['reconnecting', 'stalled', 'failed', 'closed', 'connecting'].includes(connectionState.value),
+  )
+
+  /** 最近 10 条新闻（滚动条用） */
+  const recentNews = computed(() => news.value.slice(0, 10))
+
+  /** 行情是否已有数据（用于区分「首次加载」与「真没行情」） */
+  const hasPrices = computed(() => Object.keys(prices).length > 0)
+
+  /** 某品种的当前价（未收到行情时回退到本地初始价，避免界面出现空白） */
+  function priceOf(symbol: string): number {
+    return prices[symbol] ?? 0
+  }
+
+  /** 某品种相对上一帧的涨跌方向：1 涨 / -1 跌 / 0 平 */
+  function directionOf(symbol: string): 1 | -1 | 0 {
+    const current = prices[symbol]
+    const previous = prevPrices[symbol]
+    if (current === undefined || previous === undefined) return 0
+    if (current > previous) return 1
+    if (current < previous) return -1
+    return 0
+  }
+
+  /** 某品种相对初始价的涨跌幅（小数比率） */
+  function changePctOf(symbol: string, initial: number): number | null {
+    const current = prices[symbol]
+    if (current === undefined || !initial) return null
+    return (current - initial) / initial
+  }
+
+  // =========================================================================
+  // 消息处理
+  // =========================================================================
+  /**
+   * 行情帧（tick 与 snapshot 共用同一处理器）。
+   *
+   * :param data  {prices, event_tag}
+   * :param tsMs  这一帧的时间戳（epoch 毫秒，取自 WS 信封）。
+   *              ★ 必须是**信封上的 timestamp**而不是本地 Date.now()：
+   *                本地时钟可能偏快/偏慢，用它给 K 线分桶会让最后一根
+   *                落到错误的时间桶里（表现：最后一根不停左右跳）。
+   */
+  function handlePrices(data: WsPricesData, tsMs?: number): void {
+    if (!data || typeof data.prices !== 'object' || data.prices === null) return
+
+    // 先把当前价快照进 prevPrices（用于算方向），再写入新价
+    for (const key of Object.keys(prices)) {
+      prevPrices[key] = prices[key]
+    }
+
+    for (const [symbol, value] of Object.entries(data.prices)) {
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        prices[symbol] = value
+      }
+    }
+
+    const stamp = typeof tsMs === 'number' && tsMs > 0 ? tsMs : nowMs()
+    lastTickAt.value = stamp
+    eventTag.value = data.event_tag ?? null
+
+    // ---- 把这一帧转交给行情 store 做 K 线分桶与缓存 ----
+    // 为什么由 game store 主动调用、而不是 market 去 watch：
+    //   tick 是每 500ms 一次的热路径，显式调用比 watch 一个含 11 个键的
+    //   响应式对象更便宜、也更容易看出数据流向（单向依赖：game → market）。
+    useMarketStore().ingestTick(prices, stamp)
+  }
+
+  function handleEvent(data: WsEventData): void {
+    seq += 1
+    activeEvent.value = { ...data, id: seq, at: nowMs() }
+    // 高亮自动衰减：事件横幅只停留一会儿，不常驻（UI 文档的动效原则）
+    setTimeout(() => {
+      if (activeEvent.value && nowMs() - activeEvent.value.at >= EVENT_HIGHLIGHT_MS - 100) {
+        activeEvent.value = null
+      }
+    }, EVENT_HIGHLIGHT_MS)
+  }
+
+  function pushNews(item: Omit<NewsItem, 'id' | 'receivedAt'>): void {
+    seq += 1
+    const entry: NewsItem = { ...item, id: seq, receivedAt: nowMs() }
+    // 最新的放最前面，并裁剪长度
+    news.value = [entry, ...news.value].slice(0, MAX_NEWS_ITEMS)
+  }
+
+  function handleNews(data: WsNewsData): void {
+    pushNews({ ...data, kind: 'news' })
+  }
+
+  function handleAnnouncement(data: WsAnnouncementData): void {
+    // 导演公告也进滚动条（它本质上就是一条「重要新闻」），但标注来源以便区别样式
+    pushNews({ content: data.content, symbol: null, source: '导演公告', ts: null, kind: 'announcement' })
+  }
+
+  function handlePlayerUpdate(data: WsPlayerUpdateData): void {
+    // 直接调 user store 的 patchProfile（而不是整份替换）：
+    // player_update 只携带 balance，重建整个 profile 会让顶栏昵称等字段闪烁。
+    // 注意这里无法用 `const s = useUserStore()` 在模块顶层获取 ——
+    // store 只能在 pinia 安装后创建，因此在函数内部取（此时一定已安装）。
+    const userStore = useUserStore()
+    if (data && typeof data.balance === 'number') {
+      userStore.patchProfile({ balance: data.balance })
+    }
+  }
+
+  function handleLiquidation(data: WsLiquidationData): void {
+    liquidations.value = [...liquidations.value, { ...data, at: nowMs() }]
+
+    // ★ 转交给持仓 store（单向依赖：game → position）。
+    //   它会立即刷新持仓与交易规则 —— 强平改变了持仓与余额，
+    //   若只弹窗不刷新，玩家关掉弹窗后看到的还是强平前的持仓列表，
+    //   会以为「我的仓位还在」，这是最危险的一种界面状态。
+    usePositionStore().handleLiquidation(data)
+  }
+
+  function handleAchievement(data: WsAchievementData): void {
+    achievements.value = [...achievements.value, { ...data, at: nowMs() }]
+  }
+
+  // =========================================================================
+  // actions
+  // =========================================================================
+  /** 清空强平通知（弹窗消费掉后调用） */
+  function shiftLiquidation(): LiquidationNotice | null {
+    const [first, ...rest] = liquidations.value
+    if (!first) return null
+    liquidations.value = rest
+    return first
+  }
+
+  /** 清空成就通知（toast 消费掉后调用） */
+  function shiftAchievement(): AchievementNotice | null {
+    const [first, ...rest] = achievements.value
+    if (!first) return null
+    achievements.value = rest
+    return first
+  }
+
+  /** 连接（幂等）。已登录才需要调用 —— 后端会校验令牌。 */
+  function connect(): void {
+    if (client.value) {
+      client.value.connect()
+      return
+    }
+
+    const ws = new WSClient({
+      path: '/game',
+      // tick 是 500ms 一帧；3 秒（6 帧）没动静就算行情中断，
+      // 比默认的 5 秒更灵敏 —— 交易界面上「价格停住」比「转圈」更危险
+      staleThresholdMs: 3_000,
+      debug: import.meta.env.DEV,
+    })
+
+    // ---- 状态订阅：统一写入 store，UI 只读 store ----
+    ws.onStateChange((event) => {
+      connectionState.value = event.state
+      connectionMessage.value = event.message
+      lastCloseCode.value = event.code
+    })
+
+    // ---- 绑定各类型处理器 ----
+    // ⚠️ 这里**不再写 `payload as WsPricesData` 这类断言**：
+    //   ws.on(type, handler) 的泛型会让 payload 自动收窄成对应类型的载荷
+    //   （见 utils/websocket 的 WsHandler 定义），手写断言属于冗余噪声。
+    // 注意 tick 处理器要用**第二个参数**（消息信封），才能拿到服务端时间戳。
+    ws.on('snapshot', (payload, message) => handlePrices(payload, message.timestamp))
+    ws.on('tick', (payload, message) => handlePrices(payload, message.timestamp))
+    ws.on('event', (payload) => handleEvent(payload))
+    ws.on('news', (payload) => handleNews(payload))
+    ws.on('announcement', (payload) => handleAnnouncement(payload))
+    ws.on('player_update', (payload) => handlePlayerUpdate(payload))
+    ws.on('liquidation', (payload) => handleLiquidation(payload))
+    ws.on('achievement', (payload) => handleAchievement(payload))
+
+    // connected：用服务器时间校准本地时钟偏移
+    ws.on('connected', (payload) => {
+      if (typeof payload?.server_time_ms === 'number') {
+        serverTimeOffsetMs.value = payload.server_time_ms - nowMs()
+      }
+    })
+
+    client.value = ws
+    ws.connect()
+  }
+
+  /** 断开（登出时调用；主动断开后不会再自动重连） */
+  function disconnect(): void {
+    client.value?.close('用户登出')
+    client.value = null
+    connectionState.value = 'idle'
+    connectionMessage.value = '未连接'
+  }
+
+  /** 强制重连（用户点「重新连接」或令牌刷新成功后） */
+  function reconnect(): void {
+    client.value?.reconnectNow()
+  }
+
+  /** 清空所有行情状态（切换账号/重置时用，避免上一个账号的新闻残留） */
+  function reset(): void {
+    Object.keys(prices).forEach((key) => delete prices[key])
+    Object.keys(prevPrices).forEach((key) => delete prevPrices[key])
+    news.value = []
+    activeEvent.value = null
+    liquidations.value = []
+    achievements.value = []
+    lastTickAt.value = 0
+    eventTag.value = null
+    // K 线相关状态（历史缓存、实时桶）一并清掉 —— 属于「行情数据」，
+    // 与本 store 的新闻/事件同生命周期。
+    useMarketStore().reset()
+    // 持仓/订单/规则也清掉：它们是**上一个账号的私有数据**，
+    // 切换账号后残留会让玩家看到别人的持仓。
+    usePositionStore().reset()
+  }
+
+  return {
+    // state
+    client,
+    connectionState,
+    connectionMessage,
+    lastCloseCode,
+    prices,
+    prevPrices,
+    lastTickAt,
+    eventTag,
+    news,
+    activeEvent,
+    liquidations,
+    achievements,
+    serverTimeOffsetMs,
+    // getters
+    isConnected,
+    isMarketStalled,
+    showConnectionBanner,
+    recentNews,
+    hasPrices,
+    priceOf,
+    directionOf,
+    changePctOf,
+    // actions
+    connect,
+    disconnect,
+    reconnect,
+    reset,
+    shiftLiquidation,
+    shiftAchievement,
+  }
+})

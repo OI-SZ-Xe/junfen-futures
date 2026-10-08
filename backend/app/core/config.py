@@ -2,6 +2,15 @@
 # 用途: 全局配置唯一入口。所有敏感信息与业务参数一律从环境变量读取，禁止硬编码密钥。
 # 依赖: pydantic>=2.5, pydantic-settings>=2.2
 # 用法: from app.core.config import get_settings; settings = get_settings()
+#
+# 配置项的组织约定
+# ------------------------------------------------------------------
+# 每项都写明「对应哪条已确认规则」，以及**取值边界**（用 Field 的 gt/ge/le 表达）：
+# 将非法值挡在进程启动阶段，而不是等某次调度跑出奇怪结果再回头排查。
+#
+# ⚠️ 引擎包（app/services/engine/）**不读本模块** —— 它只依赖标准库。
+#    因此这里的玩法参数由 app 层（tasks/ 等）在调用引擎时**作为入参传进去**，
+#    详见 docs/08 的 A25。
 
 from __future__ import annotations
 
@@ -46,7 +55,20 @@ class Settings(BaseSettings):
     APP_NAME: str = "均分期货模拟交易系统"
     APP_ENV: str = "development"
     DEBUG: bool = True
+    # ---- 路由前缀 ----
+    # API_PREFIX 会**真正**拼到所有 REST 路由上（main.py 的 include_router(prefix=...)），
+    # 且会在根路径响应里回显。改它就能把 /api 整体换成 /v2 之类。
     API_PREFIX: str = "/api"
+
+    # ⚠️ WS_PREFIX **不参与路由注册**，请勿把它当成可配项（已从三份 .env.example 移除）。
+    # 真相：三个 WebSocket 端点的路径是**硬编码字面量**
+    #   （ws/game.py 的 @router.websocket("/ws/game")，与设计文档 15.1 逐字一致），
+    #   main.py 对 ws 路由**不加 prefix**。
+    # 本字段目前的唯一用途：拼出启动日志里那行「WebSocket 端点 ...」的展示文本
+    #   （main.py → ws.get_router_paths(settings.WS_PREFIX)）。
+    # 后果：把它改成 /socket，端点实际仍挂在 /ws/game —— 日志会说谎，比不改还糟。
+    # 保留本字段（而不删）是因为日志函数在用它；若将来真要让 WS 前缀可配，
+    # 必须同时把三个 ws 模块里的字面量改成拼 prefix，并同步设计文档 15.1。
     WS_PREFIX: str = "/ws"
 
     # 是否启用后台调度器（tick / 事件 / 分红 / 计息）
@@ -175,6 +197,49 @@ class Settings(BaseSettings):
     LOAN_DUE_THRESHOLD: float = Field(default=100000, ge=0)
     # 大额借款必须 1 小时内还清
     LOAN_DUE_SECONDS: int = Field(default=3600, gt=0)
+
+    # ==================== 事件间隔（P10 接入） ====================
+    # 对应文字版 5.3（小测 / 月考 / 期末 / 适应性考试 / 黑天鹅）。
+    #
+    # 【为什么是「间隔」而不是「调度周期」】
+    #   这些是**玩法规则**：决定小测多久来一次。而 tasks/scheduler.py 里的
+    #   EVENT_CHECK_INTERVAL_S（60s）是**调度器唤醒周期**，只决定「最晚晚多久发现该触发了」，
+    #   两者不同。把间隔配得比唤醒周期还小，事件不会漏，但会晚触发 —— 见 event_task 的告警。
+    #
+    # 小测：间隔 150s
+    QUIZ_INTERVAL_S: int = Field(default=150, gt=0)
+    # 月考：间隔 450s
+    MONTHLY_INTERVAL_S: int = Field(default=450, gt=0)
+    # 期末：间隔 900s
+    # （.env.example 原来只预留了它的幅度倍率 FINAL_MULTIPLIER，漏了间隔，此处补上）
+    FINAL_INTERVAL_S: int = Field(default=900, gt=0)
+    # 适应性考试：间隔 1800s
+    ADAPTIVE_INTERVAL_S: int = Field(default=1800, gt=0)
+
+    # ---- 黑天鹅 ----
+    # 每 600s 掷一次骰子
+    BLACKSWAN_CHECK_INTERVAL_S: int = Field(default=600, gt=0)
+    # 1% 概率触发
+    BLACKSWAN_PROB: float = Field(default=0.01, ge=0, le=1)
+    # 每小时最多触发一次（冷却 3600s）
+    BLACKSWAN_COOLDOWN_S: int = Field(default=3600, gt=0)
+
+    # ==================== 分红（P10 接入） ====================
+    # 对应文字版 5.7 / 9.1 / 9.2。四个品种各自一项比例 + 一项间隔。
+    # 比例是「占持有市值的百分比小数」（0.05 = 5%），故边界为 0~1。
+    #
+    # 素养班：5% / 5 分钟
+    DIVIDEND_CLASS_ELITE_PCT: float = Field(default=0.05, ge=0, le=1)
+    DIVIDEND_CLASS_ELITE_INTERVAL_S: int = Field(default=300, gt=0)
+    # 平行班：2.5% / 5 分钟
+    DIVIDEND_CLASS_NORMAL_PCT: float = Field(default=0.025, ge=0, le=1)
+    DIVIDEND_CLASS_NORMAL_INTERVAL_S: int = Field(default=300, gt=0)
+    # 差班：1% / 5 分钟
+    DIVIDEND_CLASS_POOR_PCT: float = Field(default=0.01, ge=0, le=1)
+    DIVIDEND_CLASS_POOR_INTERVAL_S: int = Field(default=300, gt=0)
+    # 体育：1% / 10 分钟
+    DIVIDEND_PE_PCT: float = Field(default=0.01, ge=0, le=1)
+    DIVIDEND_PE_INTERVAL_S: int = Field(default=600, gt=0)
 
     # ==================== 校验器 ====================
     @field_validator("CORS_ORIGINS", mode="before")

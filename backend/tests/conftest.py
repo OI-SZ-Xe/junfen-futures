@@ -48,6 +48,7 @@ from app.core.sqlite_compat import register_sqlite_type_hooks  # noqa: E402
 from app.models.achievement import Achievement, UserAchievement  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.channel import Channel, ChannelMember  # noqa: E402
+from app.models.director_application import DirectorApplication  # noqa: E402
 from app.models.director_log import DirectorLog  # noqa: E402
 from app.models.loan import Loan  # noqa: E402
 from app.models.news import News  # noqa: E402
@@ -88,6 +89,8 @@ SQLITE_TABLES = [
     Channel.__table__,
     ChannelMember.__table__,
     News.__table__,
+    # 导演申请与审批历史（api/admin.py 的申请 / 审批 / 列表接口都要读它）
+    DirectorApplication.__table__,
 ]
 
 

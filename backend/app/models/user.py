@@ -8,6 +8,18 @@
 # 注册用户才有登录名与 bcrypt 哈希（见 core/security.hash_password）。
 # 因此 username 与 password_hash 都是可空的，唯一约束对 NULL 不生效
 # （PostgreSQL 允许多行 NULL），正好满足「多个匿名玩家并存」的需求。
+#
+# 【为什么「冻结」要拆成 frozen / banned 两个字段（关键，勿合并）】
+#   frozen ：**断线自动冻结**，由 ws/manager.enforce_offline_policy 写入。
+#            离线超过 WS_OFFLINE_FREEZE_S(30s) 置 True，重连后自动置回 False。
+#   banned ：**运营封禁**，由超级导演在后台手动写入（api/admin.py），
+#            只有同一个人手动解封才会恢复。
+#   合并成一个字段会产生一个隐蔽且严重的 bug：
+#     ws/manager 在巡检时看到 `user.frozen is True` 会把它认领为「自己冻的」
+#     （frozen_by_us = True，以便重连时解冻）。于是被封禁的账号只要断线一次
+#     再重连，封禁就被静默解除 —— 玩家完全不需要做任何事就能绕开封禁。
+#   拆开后：WS 只碰 frozen，后台只碰 banned，两边互不干扰。
+#   禁止交易等门槛必须**同时**检查两者（见 services/trade.place_order）。
 
 from __future__ import annotations
 
@@ -92,6 +104,16 @@ class User(IdMixin, CreatedAtMixin, Base):
         comment="是否冻结（断线超 30 秒冻结，禁止交易）",
     )
 
+    # 运营封禁（超级导演在 /api/admin/users/:id/freeze 手动设置）。
+    # ⚠️ 与 frozen 刻意分开，原因见文件头「为什么冻结要拆成两个字段」。
+    banned: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="是否被封禁（超级导演手动设置，不受断线巡检影响）",
+    )
+
     last_login: Mapped[Optional[datetime]] = mapped_column(
         DateTime,
         nullable=True,
@@ -129,3 +151,15 @@ class User(IdMixin, CreatedAtMixin, Base):
     def is_super_director(self) -> bool:
         """是否为超级导演（全系统唯一）。"""
         return self.role == UserRole.SUPER_DIRECTOR
+
+    @property
+    def can_trade(self) -> bool:
+        """当前是否可以交易。
+
+        同时检查两个冻结位：
+          · frozen —— 断线超 30 秒（WS 自动）
+          · banned —— 运营封禁（超级导演手动）
+        任一为真都不允许交易。新增冻结原因时**只能**加到这里，
+        不要在业务代码里各写各的判断，否则必然漏掉某一处。
+        """
+        return not (self.frozen or self.banned)

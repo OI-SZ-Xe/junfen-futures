@@ -1,0 +1,271 @@
+# 文件路径: backend/app/services/account.py
+# 用途: 账号重置（设计文档 9.3 reset_account）—— 「重新开始」。
+#
+# 本文件为什么存在
+# ------------------------------------------------------------------
+#   `services/liquidation.py` 的注释里写着：
+#     「事后余额会被重置（设计文档 9.3 reset_account）」
+#   `users.reset_count` 列也早就建好了（注释：「账号重置次数（供成就系统统计）」），
+#   成就系统里还有 `reset`（卸载又装，count=5）与三条 `reset_3_*` 判定，
+#   并且 achievement.check_achievements 会自动从 user 上注入 `reset_count`
+#   （见 services/achievement.py 的 ctx.setdefault("reset_count", ...)）。
+#
+#   但**全仓搜索没有任何 `reset_account` 的实现**：
+#     · 没有 service 函数
+#     · 没有任何 API 路由
+#     · 没有一行代码会去改 `reset_count`
+#   也就是说：这一整套东西（列 / 成就 / 注释引用）全都在等一个不存在的函数。
+#   而前端的「上天台 → 重新开始」必须调用它，所以本文件把这块补上。
+#
+# 【重置的边界：什么该清、什么必须留】
+#   ✅ 恢复：balance → INITIAL_BALANCE（100000）
+#   ✅ 累加：reset_count += 1（成就系统靠它判定）
+#   ✅ 清除：未平仓持仓（持仓没有历史价值；结算单通过 ON DELETE SET NULL 保留）
+#   ✅ 取消：pending 限价单（挂单不该跨世留存）
+#   ✅ 结清：未还贷款（否则一重开就欠钱，玩家无法开始）
+#   ✅ 解冻：frozen → False（断线冻结是会话状态，不是处罚）
+#   ❌ **不动 banned**（运营封禁）—— 理由见下
+#   ❌ 不删结算单 / 成交记录（玩家的历史战绩要留着，成就也要用）
+#
+# 【为什么绝对不能在重置时清掉 banned（安全）】
+#   与 users 模型把 frozen / banned 拆开是**同一个原因**（见 models/user.py 文件头）：
+#   frozen 是「你掉线了」，banned 是「你不许玩了」。
+#   如果重置顺手把 banned 也清掉，那么被超级导演封禁的玩家
+#   只要去点一下「重新开始」就解封了 —— 封禁形同虚设。
+#   因此这里显式**只**重置 frozen，并把这条约束写进测试。
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import AccountResetNotAllowedError
+from app.models.base import (
+    INITIAL_BALANCE,
+    LoanStatus,
+    OrderStatus,
+    PositionStatus,
+)
+from app.models.loan import Loan
+from app.models.order import Order
+from app.models.position import Position
+from app.models.user import User
+from app.services.achievement import EVENT_RESET, safe_check_achievements
+from app.services.position import money
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ResetResult",
+    "can_reset",
+    "reset_account",
+]
+
+
+@dataclass
+class ResetResult:
+    """一次账号重置的结果（供 API 组装响应与前端展示「你重开了第几次」）。"""
+
+    user_id: int
+    #: 重置前的余额（可能是负数 —— 上天台的前提就是资不抵债）
+    balance_before: Decimal = Decimal("0")
+    #: 重置后的余额（= 初始资金）
+    balance_after: Decimal = INITIAL_BALANCE
+    #: 本次是第几次重置（累加后的值）
+    reset_count: int = 0
+    #: 被清除的未平仓持仓数
+    closed_positions: int = 0
+    #: 被取消的挂单数
+    cancelled_orders: int = 0
+    #: 被结清的贷款数
+    cleared_loans: int = 0
+    #: 已结清的贷款总欠款（本金 + 利息），便于前端展示「你被免掉了多少」
+    waived_debt: Decimal = Decimal("0")
+    #: 本次解锁的成就（供前端 toast）
+    unlocked: List[Dict[str, Any]] = field(default_factory=list)
+
+    def as_dict(self) -> Dict[str, Any]:
+        """给 API 响应用的扁平字典（金额用 float，便于 JSON 序列化）。"""
+        return {
+            "user_id": self.user_id,
+            "balance_before": float(self.balance_before),
+            "balance_after": float(self.balance_after),
+            "reset_count": self.reset_count,
+            "closed_positions": self.closed_positions,
+            "cancelled_orders": self.cancelled_orders,
+            "cleared_loans": self.cleared_loans,
+            "waived_debt": float(self.waived_debt),
+            "unlocked": self.unlocked,
+        }
+
+
+def can_reset(user: User) -> bool:
+    """当前是否允许重置。
+
+    条件是「已资不抵债」：余额为负（爆仓到欠钱）。
+
+    :return: True 表示可以重置
+    """
+    return money(user.balance) < 0
+
+
+async def reset_account(
+    session: AsyncSession,
+    user: User,
+    *,
+    enforce_insolvent: bool = True,
+    now: Optional[datetime] = None,
+) -> ResetResult:
+    """重置账号到初始状态（设计文档 9.3）。
+
+    :param enforce_insolvent: 是否强制「必须资不抵债才能重置」（默认 True，见下方理由）
+    :param now: 当前时间（测试注入用；默认取 UTC now）
+    :raises AccountResetNotAllowedError: enforce_insolvent 为真且余额非负
+
+    为什么默认强制「资不抵债」（设计文档未明确规定，本实现取保守策略）：
+      重置会把余额恢复成 100000 并免掉所有欠款。
+      若任何时候都能重置，玩家一亏损就能点「重新开始」把亏损抹掉 ——
+      相当于一个无成本的撤销键，整套模拟盘的风险教育意义就没了。
+      而「上天台」本身就是「余额为负」的产物，因此这条门槛
+      恰好与上天台画面的出现条件完全一致，两条路径天然对齐。
+
+    ⚠️ 调用方（api/account.py）**不要**在本函数之外重复校验，
+       否则门槛就分成了两处，将来改规则必然漏改一处。
+    """
+    if enforce_insolvent and not can_reset(user):
+        raise AccountResetNotAllowedError(
+            f"当前余额为 {money(user.balance)}，未资不抵债，无法重置",
+            balance=float(money(user.balance)),
+        )
+
+    stamp = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    result = ResetResult(user_id=user.id, balance_before=money(user.balance))
+
+    # ------------------------------------------------------------------
+    # 1) 清除未平仓持仓
+    # ------------------------------------------------------------------
+    # 直接删除而不是标记 closed：
+    #   · 持仓表没有历史价值（成交记录 trades 才是历史）
+    #   · settlements.position_id 是 ON DELETE SET NULL，删持仓不会破坏结算历史
+    #     （见 models/settlement.py 的注释：「重置账号时会删除持仓，但结算单要留着」）
+    open_positions = (
+        await session.execute(
+            select(Position).where(
+                Position.user_id == user.id,
+                Position.status == PositionStatus.OPEN,
+            )
+        )
+    ).scalars().all()
+
+    for position in open_positions:
+        await session.delete(position)
+    result.closed_positions = len(open_positions)
+
+    # ------------------------------------------------------------------
+    # 2) 取消挂单中的限价单
+    # ------------------------------------------------------------------
+    # 保留行（标记 cancelled），因为「我的订单」列表要能看到历史撤单；
+    # 若直接删除，玩家会觉得记录莫名其妙少了几条。
+    pending_orders = (
+        await session.execute(
+            select(Order).where(
+                Order.user_id == user.id,
+                Order.status == OrderStatus.PENDING,
+            )
+        )
+    ).scalars().all()
+
+    for order in pending_orders:
+        order.status = OrderStatus.CANCELLED
+        order.cancelled_at = stamp
+    result.cancelled_orders = len(pending_orders)
+
+    # ------------------------------------------------------------------
+    # 3) 结清未还贷款（免债）
+    # ------------------------------------------------------------------
+    # 为什么是「标记已还清」而不是删除：
+    #   · 成就「花呗少年」系列按累计借款额判定，需要保留历史
+    #   · 逾期调度任务按 status=active 筛选，标记 repaid 后自然不再被扫到
+    active_loans = (
+        await session.execute(
+            select(Loan).where(
+                Loan.user_id == user.id,
+                Loan.status == LoanStatus.ACTIVE,
+            )
+        )
+    ).scalars().all()
+
+    waived = Decimal("0")
+    for loan in active_loans:
+        waived += money(loan.remaining) + money(loan.interest)
+        loan.remaining = money(0)
+        loan.interest = money(0)
+        loan.status = LoanStatus.REPAID
+        loan.repaid_at = stamp
+        # 期限一并清掉：否则逾期巡检可能仍把它当作「曾逾期」的依据
+        loan.due_at = None
+    result.cleared_loans = len(active_loans)
+    result.waived_debt = money(waived)
+
+    # ------------------------------------------------------------------
+    # 4) 重置余额与次数，解冻（★ 不解封，见文件头说明）
+    # ------------------------------------------------------------------
+    user.balance = INITIAL_BALANCE
+    user.reset_count = (user.reset_count or 0) + 1
+    # 只解冻 frozen（会话状态）；**不要**动 banned（运营封禁）
+    user.frozen = False
+    result.reset_count = user.reset_count
+    result.balance_after = INITIAL_BALANCE
+
+    # 先 flush 让 user.reset_count 落到会话里 —— 成就判定会从 user 上读它
+    # （achievement ctx.setdefault("reset_count", user.reset_count)），
+    # 不 flush 的话读到的是旧值，重置类成就要到下一次才解锁。
+    await session.flush()
+
+    # ------------------------------------------------------------------
+    # 5) 成就判定（reset 类）
+    # ------------------------------------------------------------------
+    # 已知缺口（**不属本次修复范围**，如实记录）：
+    #   成就「实验之路春常在 / 布吉人 / 欸庄家」需要 ctx["last_3_outcomes"]，
+    #   即「最近三次重开后的去向列表（buji / stay / rooftop）」。
+    #   但 buji 与 stay 这两种去向**没有落库**（models/rooftop.py 明确写着
+    #   「三种去向中只有 rooftop 落库」），因此这个上下文真的算不出来 ——
+    #   需要新增存储才能实现。属于既有设计缺口，本函数照实不传该键，
+    #   三条 reset_3_* 成就会因此永不触发（而不是错误地乱触发）。
+    unlocked_records = await safe_check_achievements(
+        session,
+        user,
+        EVENT_RESET,
+        {
+            "reset_count": user.reset_count,
+            "balance_before": float(result.balance_before),
+        },
+    )
+    result.unlocked = [
+        {
+            "code": item.code,
+            "name": item.name,
+            "description": getattr(item, "description", None),
+        }
+        for item in unlocked_records
+    ]
+
+    logger.warning(
+        "账号已重置 user=%s 第 %s 次：余额 %s → %s，清除持仓 %d 笔 / 挂单 %d 笔 / 结清贷款 %d 笔（免债 %s）",
+        user.id,
+        result.reset_count,
+        result.balance_before,
+        result.balance_after,
+        result.closed_positions,
+        result.cancelled_orders,
+        result.cleared_loans,
+        result.waived_debt,
+    )
+
+    return result

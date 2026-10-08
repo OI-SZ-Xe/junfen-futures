@@ -56,6 +56,7 @@ __all__ = [
     "SettlementReason",
     "EventType",
     "RooftopReason",
+    "DirectorApplicationStatus",
 ]
 
 
@@ -297,3 +298,22 @@ class RooftopReason(str, PyEnum):
     """
 
     LIQUIDATION_INSUFFICIENT = "liquidation_insufficient"  # 爆仓后仍资不抵债
+
+
+class DirectorApplicationStatus(str, PyEnum):
+    """导演申请审批状态（待确认项 P24：导演注册与审批）。
+
+    设计文档只说「导演是独立注册的账号，需要管理员审批」，未定义状态取值。
+    这里按最经典的三态审批流实现，不额外发明「撤回」等状态：
+
+        pending（待审批） ──批准──> approved（已通过）
+                 └────拒绝──> rejected（已拒绝）
+
+    ⚠️ 被拒绝后允许用**同一用户名**重新申请，因此该列（或 username 列）
+       都不能建唯一约束 —— 「同一用户名只能有一条待审批申请」这条规则
+       由 API 层在事务内校验（见 api/admin.py 的 _ensure_no_active_application）。
+    """
+
+    PENDING = "pending"    # 待审批
+    APPROVED = "approved"  # 已通过（已据此创建导演账号）
+    REJECTED = "rejected"  # 已拒绝

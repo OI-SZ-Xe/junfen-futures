@@ -1,0 +1,498 @@
+/**
+ * 文件路径: frontend/src/stores/market.ts
+ * 用途: 行情 store —— K 线历史缓存、实时 tick 分桶、以及「按周期聚合」的兜底实现。
+ *
+ * 数据从哪来（两条来源，各司其职）
+ * ------------------------------------------------------------------
+ *   1) **历史**：GET /api/market/klines（后端从 Redis 读、长周期现场聚合）
+ *      —— 权威来源。前端**不再自己聚合长周期**，否则两边算法一旦有差异，
+ *         会出现「5 分钟图的收盘价与 1 分钟图对不上」这类极难排查的现象。
+ *   2) **实时**：/ws/game 的 tick（每 500ms）由 stores/game.ts 转交进来
+ *      —— 用于把**当前未收线的那一根**实时打好补丁，避免每 500ms 去请求一次接口。
+ *
+ * ★★ 实时补丁的三个坑（都在本文件里处理，值得逐条看懂）★★
+ *
+ *   坑 1：本地的 `open` 不能直接当 K 线的 open。
+ *     页面可能在某一分钟的中途才打开。此时后端历史里**已经**有这一分钟的桶，
+ *     其 open 是「这一分钟的第一个 tick」，而我们收到的第一个 tick 只是
+ *     「我们连接后的第一个 tick」。若直接用本地桶覆盖，最后一根 K 线的
+ *     开盘价会跳变（玩家会看到蜡烛「变形」）。
+ *     → 解法：若历史里存在同一时间桶，则以历史为基准，只把 close 换成最新价、
+ *       high/low 取并集（见 getLiveBar）。
+ *
+ *   坑 2：时间桶必须与后端用**同一个对齐算法**。
+ *     后端 market.bucket_start 用整数除法按 UTC 对齐（`(ts // size) * size`）。
+ *     前端 constants.bucketStartMs 是同一公式。两边不一致时，
+ *     实时那根会落到相邻的桶里（表现：最后一根不停地在两个位置之间跳）。
+ *
+ *   坑 3：Lightweight Charts 的 `series.update()` 对「时间比最后一根还早」
+ *     的 bar **不报错也不生效**（静默失败）。所以 update 之前必须判桶，
+ *     否则会以为「实时更新坏了」，其实是数据被静默丢弃。
+ *
+ * 为什么这里**不**持有 WebSocket
+ * ------------------------------------------------------------------
+ *   后端规定「同一用户在同一频道只保留一条连接」（新连接以 4009 顶掉旧的）。
+ *   连接由 stores/game.ts 独占持有，本 store 只接收它转交的 tick。
+ *   多建一条连接会让两条连接互相踢，表现为「行情一会有一会没有」。
+ *
+ * 与 stores/game.ts 的分工
+ * ------------------------------------------------------------------
+ *   game  ：连接状态、新闻、事件、强平/成就通知、以及行情列表用的 `prices`
+ *   market：K 线相关的一切（历史缓存、实时桶、周期聚合）
+ *   两者都从同一条 WS 的 tick 取数，但只服务不同 UI，互不依赖（单向：game → market）。
+ */
+
+import { defineStore } from 'pinia'
+import { computed, reactive, ref } from 'vue'
+
+import { fetchKline } from '@/api/market'
+import {
+  DEFAULT_KLINE_PERIOD,
+  KLINE_FETCH_LIMIT,
+  PERIODS,
+  bucketStartMs,
+  periodMs,
+  periodSpec,
+  type KLinePeriodKey,
+} from '@/utils/constants'
+import type { BackendKLinePeriod } from '@/utils/constants'
+import type { KlineBar } from '@/types/api'
+
+/** 缓存键：`${symbol}|${apiPeriod}` */
+function cacheKey(symbol: string, apiPeriod: BackendKLinePeriod): string {
+  return `${symbol}|${apiPeriod}`
+}
+
+/** 加载状态 */
+export type KLineStatus = 'idle' | 'loading' | 'ready' | 'error'
+
+/** 本地兜底历史最多保留多少根 1m K 线（约 5 小时的行情） */
+const LOCAL_HISTORY_LIMIT = 300
+
+/**
+ * 把基础周期 K 线聚合成更长周期（**纯函数**）。
+ *
+ * ⚠️ 这是**兜底**路径用的：正常情况下长周期由后端聚合（权威）。
+ *    只有「接口不可用 + 本地已积累了一些 tick」时才用它，
+ *    让玩家至少还能看到一张在动的图，而不是空白。
+ *
+ * 规则与后端 aggregate_bars 保持一致（否则兜底图与真实图会不一样）：
+ *   每个时间桶内 open 取首根、high 取最大、low 取最小、close 取末根。
+ *
+ * :param baseBars 基础周期 K 线，按时间升序（time 单位：秒）
+ * :param periodKey 目标周期档位（用它的 ms 算桶）
+ */
+export function aggregateBars(baseBars: KlineBar[], periodKey: KLinePeriodKey): KlineBar[] {
+  if (baseBars.length === 0) {
+    return []
+  }
+
+  const sizeMs = periodMs(periodKey)
+  const buckets = new Map<number, KlineBar>()
+  const order: number[] = []
+
+  for (const bar of baseBars) {
+    // bar.time 是秒 → 先转毫秒再分桶，最后转回秒（与后端一致的对齐口径）
+    const bucketSec = Math.floor((bar.time * 1000) / sizeMs) * (sizeMs / 1000)
+
+    const existing = buckets.get(bucketSec)
+    if (!existing) {
+      // 新桶：四个价格从这一根起算
+      buckets.set(bucketSec, {
+        time: bucketSec,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      })
+      order.push(bucketSec)
+      continue
+    }
+
+    // 已有桶：high 取大、low 取小、close 取末根，open 保持不变
+    existing.high = Math.max(existing.high, bar.high)
+    existing.low = Math.min(existing.low, bar.low)
+    existing.close = bar.close
+  }
+
+  return order.map((bucket) => buckets.get(bucket) as KlineBar)
+}
+
+export const useMarketStore = defineStore('market', () => {
+  // =========================================================================
+  // state
+  // =========================================================================
+  /** 最新价（symbol → 价格）。由 tick 更新，供图表头部与涨跌幅计算使用。 */
+  const livePrices = reactive<Record<string, number>>({})
+
+  /** 最新 tick 的时间戳（毫秒）。用来判断实时桶是否已翻页。 */
+  const liveTs = reactive<Record<string, number>>({})
+
+  /**
+   * 各周期的「当前未收线桶」。
+   * 键 `${symbol}|${periodKey}`；只在被 activate 过（有图表请求过）的周期上维护。
+   */
+  const activeBuckets = reactive<Record<string, KlineBar>>({})
+
+  /** 已被激活的桶键（非响应式：它只影响 tick 时要不要维护桶） */
+  const activeKeys = new Set<string>()
+
+  /**
+   * 本地兜底用的**基础周期（1m）已收线 K 线**。
+   * 仅用于接口不可用时临时成图；一旦接口恢复，真数据会覆盖它。
+   */
+  const localBaseHistory = reactive<Record<string, KlineBar[]>>({})
+
+  /**
+   * 当前正在累积的 1m 基础桶（与 activeBuckets 分开维护）。
+   * 因为基础周期是兜底聚合的输入，无论图表当前显示哪个周期都需要它。
+   */
+  const localBaseBucket = reactive<Record<string, KlineBar>>({})
+
+  /** 历史缓存：`${symbol}|${apiPeriod}` → 升序 K 线数组（不含实时补丁） */
+  const klines = reactive<Record<string, KlineBar[]>>({})
+
+  /** 各缓存键的加载状态 */
+  const status = reactive<Record<string, KLineStatus>>({})
+
+  /** 各缓存键的错误信息（用于图上提示） */
+  const errors = reactive<Record<string, string | null>>({})
+
+  /** 进行中的请求（去重，避免切周期连点时打出多个相同请求） */
+  const inflight = new Map<string, Promise<void>>()
+
+  /** 最近一次成功拉取的时间（排查用） */
+  const lastFetchedAt = ref(0)
+
+  // =========================================================================
+  // getters
+  // =========================================================================
+  /** 某品种的最新价（没有 tick 时返回 null，让调用方决定显示什么） */
+  function priceOf(symbol: string): number | null {
+    return livePrices[symbol] ?? null
+  }
+
+  /** 某缓存键是否已有可用历史 */
+  function hasHistory(symbol: string, apiPeriod: BackendKLinePeriod): boolean {
+    return (klines[cacheKey(symbol, apiPeriod)]?.length ?? 0) > 0
+  }
+
+  /** 某品种 + 周期档位的加载状态（供 UI 显示 loading / 错误） */
+  function statusOf(symbol: string, periodKey: KLinePeriodKey): KLineStatus {
+    return status[cacheKey(symbol, periodSpec(periodKey).apiPeriod)] ?? 'idle'
+  }
+
+  /**
+   * 取**历史** K 线（不含实时补丁）—— 供图表 `setData()` 使用。
+   *
+   * 优先返回接口数据；接口不可用时退回「本地 1m 桶聚合出的数据」，
+   * 保证图上有东西可看。返回的数组是新引用时才会触发图表重绘，
+   * 因此这里不做任何拷贝（拷贝会让每次访问都产生新引用 → 图表每帧重绘）。
+   */
+  function getHistoryBars(symbol: string, periodKey: KLinePeriodKey = DEFAULT_KLINE_PERIOD): KlineBar[] {
+    const apiPeriod = periodSpec(periodKey).apiPeriod
+    const cached = klines[cacheKey(symbol, apiPeriod)]
+    if (cached && cached.length > 0) {
+      return cached
+    }
+
+    // ---- 兜底：用本地基础周期数据聚合（接口挂掉 / 刚启动还没拉到）----
+    return buildLocalFallback(symbol, periodKey)
+  }
+
+  /** 用本地累积的 1m 数据聚合出目标周期（兜底路径） */
+  function buildLocalFallback(symbol: string, periodKey: KLinePeriodKey): KlineBar[] {
+    const base = localBaseHistory[symbol]
+    const current = localBaseBucket[symbol]
+    if (!base || base.length === 0) {
+      // 连基础数据都没有：至少把当前正在走的那根返回，让图上不是全空
+      if (!current) {
+        return []
+      }
+      return aggregateBars([current], periodKey)
+    }
+
+    // 已收线的历史 + 当前未收线的一根，一起参与聚合
+    const merged = current ? [...base, current] : base
+    if (periodSpec(periodKey).apiPeriod === '1m') {
+      return merged
+    }
+    return aggregateBars(merged, periodKey)
+  }
+
+  /**
+   * 取**实时补丁**（当前未收线的那根）—— 供图表 `series.update()` 使用。
+   *
+   * 返回 null 表示「还没有 tick」或「这一根已经在历史里且没有新变化」，
+   * 此时图表保持原样即可（不要 update，避免把正确的数据换成不完整的）。
+   *
+   * ★ 合并规则（坑 1 的解法）：
+   *   历史里存在同一时间桶时，以历史为基准（保住权威的 open/high/low），
+   *   只把 close 换成最新价、high/low 取并集。
+   *   历史上没有同一桶时（新桶刚开），用本地累积的桶。
+   */
+  function getLiveBar(symbol: string, periodKey: KLinePeriodKey = DEFAULT_KLINE_PERIOD): KlineBar | null {
+    const price = livePrices[symbol]
+    const ts = liveTs[symbol]
+    if (price === undefined || ts === undefined) {
+      return null
+    }
+
+    const bucketSec = Math.floor(bucketStartMs(ts, periodKey) / 1000)
+    const local = activeBuckets[`${symbol}|${periodKey}`]
+
+    // ---- 情形 A：历史里已有同一桶 → 以历史为基准做合并 ----
+    const apiPeriod = periodSpec(periodKey).apiPeriod
+    const history = klines[cacheKey(symbol, apiPeriod)]
+    const lastHist = history && history.length > 0 ? history[history.length - 1] : undefined
+
+    if (lastHist && lastHist.time === bucketSec) {
+      return {
+        time: bucketSec,
+        // ★ 用历史的 open，而不是本地桶的 open（见文件头「坑 1」）
+        open: lastHist.open,
+        // high/low 取并集：历史可能包含我们连接之前的极值
+        high: Math.max(lastHist.high, local?.high ?? price, price),
+        low: Math.min(lastHist.low, local?.low ?? price, price),
+        close: price,
+      }
+    }
+
+    // ---- 情形 B：历史里没有这一桶（新桶刚开）→ 用本地累积的桶 ----
+    if (local && local.time === bucketSec) {
+      return { ...local, close: price }
+    }
+
+    // ---- 情形 C：本地桶也还没有 → 用最新价开一根新桶 ----
+    return {
+      time: bucketSec,
+      open: price,
+      high: price,
+      low: price,
+      close: price,
+    }
+  }
+
+  // =========================================================================
+  // actions
+  // =========================================================================
+  /**
+   * 标记某周期「正在被展示」，使 tick 时维护它的实时桶。
+   *
+   * 为什么需要：11 个品种 × 多个周期全量维护桶是浪费（而且大部分没人看）。
+   * 只维护被请求过的组合，既省内存又省 CPU。
+   */
+  function activate(symbol: string, periodKey: KLinePeriodKey): void {
+    if (!symbol) return
+    activeKeys.add(`${symbol}|${periodKey}`)
+  }
+
+  /**
+   * 接收 tick（由 stores/game.ts 转交）。
+   *
+   * ⚠️ 这是**每 500ms 都会执行**的热路径，必须保持廉价：
+   *    只做「写价格 + 更新少量桶」，绝不做网络请求或遍历全部品种。
+   *
+   * :param prices 品种代码 → 最新价（一帧可能含多个品种）
+   * :param tsMs   这一帧的时间戳（毫秒）
+   */
+  function ingestTick(prices: Record<string, number>, tsMs: number): void {
+    for (const symbol of Object.keys(prices)) {
+      const price = prices[symbol]
+      if (typeof price !== 'number' || !Number.isFinite(price)) {
+        continue
+      }
+
+      livePrices[symbol] = price
+      liveTs[symbol] = tsMs
+
+      // ---- 维护基础 1m 桶（兜底聚合的输入，与显示周期无关）----
+      updateBaseBucket(symbol, price, tsMs)
+
+      // ---- 维护被展示周期的实时桶 ----
+      for (const key of activeKeys) {
+        const sep = key.indexOf('|')
+        if (key.slice(0, sep) !== symbol) {
+          continue
+        }
+        updateActiveBucket(key, key.slice(sep + 1) as KLinePeriodKey, price, tsMs)
+      }
+    }
+  }
+
+  /** 更新基础周期（1m）的当前桶；跨分钟时把上一根收进本地历史 */
+  function updateBaseBucket(symbol: string, price: number, tsMs: number): void {
+    const bucketSec = Math.floor(bucketStartMs(tsMs, '1m') / 1000)
+    const current = localBaseBucket[symbol]
+
+    if (!current || current.time !== bucketSec) {
+      // 上一根已收线 → 收进本地历史（这就是「1m K 线」的本地积累）
+      if (current) {
+        const history = localBaseHistory[symbol] ?? []
+        history.push(current)
+        // 有界：只保留最近 LOCAL_HISTORY_LIMIT 根，避免长时间挂机后内存无限增长
+        if (history.length > LOCAL_HISTORY_LIMIT) {
+          history.splice(0, history.length - LOCAL_HISTORY_LIMIT)
+        }
+        localBaseHistory[symbol] = history
+      }
+      // 开新桶
+      localBaseBucket[symbol] = {
+        time: bucketSec,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+      }
+      return
+    }
+
+    // 同一桶：更新 high / low / close，open 保持不变
+    current.high = Math.max(current.high, price)
+    current.low = Math.min(current.low, price)
+    current.close = price
+  }
+
+  /** 更新某个「被展示周期」的当前桶 */
+  function updateActiveBucket(key: string, periodKey: KLinePeriodKey, price: number, tsMs: number): void {
+    const bucketSec = Math.floor(bucketStartMs(tsMs, periodKey) / 1000)
+    const current = activeBuckets[key]
+
+    if (!current || current.time !== bucketSec) {
+      activeBuckets[key] = {
+        time: bucketSec,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+      }
+      return
+    }
+
+    current.high = Math.max(current.high, price)
+    current.low = Math.min(current.low, price)
+    current.close = price
+  }
+
+  /**
+   * 确保历史已加载（幂等 + 并发去重）。
+   *
+   * 并发去重很重要：切周期时按钮可能被连点，图表也可能在 mounted 与 watch 里
+   * 各调一次；没有去重就会对同一个键打出多个相同请求。
+   */
+  async function ensureKLine(
+    symbol: string,
+    periodKey: KLinePeriodKey = DEFAULT_KLINE_PERIOD,
+    limit: number = KLINE_FETCH_LIMIT,
+  ): Promise<void> {
+    if (!symbol) return
+
+    activate(symbol, periodKey)
+
+    const apiPeriod = periodSpec(periodKey).apiPeriod
+    const key = cacheKey(symbol, apiPeriod)
+
+    // 已经有数据 → 直接用（切回来时不再请求）
+    if ((klines[key]?.length ?? 0) > 0) {
+      return
+    }
+    // 正在请求 → 复用同一个 Promise
+    const pending = inflight.get(key)
+    if (pending) {
+      return pending
+    }
+
+    status[key] = 'loading'
+    errors[key] = null
+
+    const task = (async () => {
+      try {
+        const data = await fetchKline(symbol, apiPeriod, limit)
+        // 后端保证升序；这里再排一次是廉价保险（乱序会让图表静默画错）
+        const bars = (data.bars ?? []).slice().sort((a, b) => a.time - b.time)
+        klines[key] = bars
+        status[key] = 'ready'
+        lastFetchedAt.value = Date.now()
+      } catch (error) {
+        // 失败不抛：图表自己会退回本地兜底数据并显示提示
+        status[key] = 'error'
+        errors[key] = error instanceof Error ? error.message : String(error)
+        // eslint-disable-next-line no-console
+        console.warn(`[market] K 线加载失败 ${symbol}/${apiPeriod}：`, errors[key])
+      } finally {
+        inflight.delete(key)
+      }
+    })()
+
+    inflight.set(key, task)
+    return task
+  }
+
+  /** 强制重新拉取（如手动刷新、或刚收到事件后想拿到最新聚合） */
+  async function reloadKLine(
+    symbol: string,
+    periodKey: KLinePeriodKey = DEFAULT_KLINE_PERIOD,
+  ): Promise<void> {
+    const apiPeriod = periodSpec(periodKey).apiPeriod
+    delete klines[cacheKey(symbol, apiPeriod)]
+    await ensureKLine(symbol, periodKey)
+  }
+
+  /** 清掉某品种的全部缓存与本地桶（切换品种时调用） */
+  function clearSymbol(symbol: string): void {
+    for (const apiPeriod of ['1m', '5m', '15m', '30m', '1h', '4h', '1d'] as const) {
+      const key = cacheKey(symbol, apiPeriod)
+      delete klines[key]
+      delete status[key]
+      delete errors[key]
+      inflight.delete(key)
+    }
+    delete localBaseHistory[symbol]
+    delete localBaseBucket[symbol]
+    for (const periodKey of PERIODS.map((p) => p.key)) {
+      delete activeBuckets[`${symbol}|${periodKey}`]
+      activeKeys.delete(`${symbol}|${periodKey}`)
+    }
+    // livePrices / liveTs 保留：它们是「当前价」，清掉会让图表头部闪空
+  }
+
+  /** 全部清空（登出、切换账号时调用） */
+  function reset(): void {
+    for (const key of Object.keys(klines)) delete klines[key]
+    for (const key of Object.keys(status)) delete status[key]
+    for (const key of Object.keys(errors)) delete errors[key]
+    for (const key of Object.keys(localBaseHistory)) delete localBaseHistory[key]
+    for (const key of Object.keys(localBaseBucket)) delete localBaseBucket[key]
+    for (const key of Object.keys(activeBuckets)) delete activeBuckets[key]
+    for (const key of Object.keys(livePrices)) delete livePrices[key]
+    for (const key of Object.keys(liveTs)) delete liveTs[key]
+    activeKeys.clear()
+    inflight.clear()
+  }
+
+  /** 供 UI 显示的概览（调试面板/测试用） */
+  const cachedKeys = computed(() => Object.keys(klines))
+
+  return {
+    // state
+    livePrices,
+    klines,
+    status,
+    errors,
+    lastFetchedAt,
+    // getters
+    priceOf,
+    hasHistory,
+    statusOf,
+    cachedKeys,
+    // actions
+    ingestTick,
+    activate,
+    ensureKLine,
+    reloadKLine,
+    getHistoryBars,
+    getLiveBar,
+    clearSymbol,
+    reset,
+  }
+})

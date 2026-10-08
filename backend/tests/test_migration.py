@@ -49,7 +49,9 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = BACKEND_ROOT / "alembic" / "versions"
 ALEMBIC_INI = BACKEND_ROOT / "alembic.ini"
 
-# 期望的表清单（16 张，与 app/models 一致；不含 alembic 自己的版本表）
+# 期望的表清单（17 张，与 app/models 一致；不含 alembic 自己的版本表）
+# 注：前 16 张在首个迁移（initial_schema）里创建，
+#     director_applications 是后续的增量迁移（P24 导演申请审批）。
 EXPECTED_TABLES: Set[str] = {
     "users",
     "channels",
@@ -67,7 +69,15 @@ EXPECTED_TABLES: Set[str] = {
     "audit_logs",
     "rooftop_records",
     "director_logs",
+    # P24：导演申请与审批历史（含 status 一个枚举列 → 全库 CHECK 数 16 → 17）
+    "director_applications",
 }
+
+# 首个迁移（initial_schema）负责建的表：16 张。
+# director_applications 是后续的**增量迁移**加的，所以两个
+# 「只看首个迁移源码」的用例（建表 / 删表）必须与 EXPECTED_TABLES 区分开 ——
+# 否则每次新增一个增量迁移，这两个用例都会假失败。
+INITIAL_MIGRATION_TABLES: Set[str] = EXPECTED_TABLES - {"director_applications"}
 
 # 期望使用 JSONB 的列（表名, 列名）
 EXPECTED_JSONB_COLUMNS: Set[Tuple[str, str]] = {
@@ -339,17 +349,18 @@ class TestMigrationSource:
     """验证目标：迁移文件本身包含了模型要求的全部结构与类型。"""
 
     def test_creates_all_sixteen_tables(self, initial_migration_source):
-        """必须建 16 张表，且与 EXPECTED_TABLES 完全一致。"""
+        """首个迁移必须建 16 张表（director_applications 属于后续增量迁移）。"""
         blocks = _split_create_table_blocks(initial_migration_source)
-        assert set(blocks) == EXPECTED_TABLES, (
-            f"缺失: {EXPECTED_TABLES - set(blocks)}；多出: {set(blocks) - EXPECTED_TABLES}"
+        assert set(blocks) == INITIAL_MIGRATION_TABLES, (
+            f"缺失: {INITIAL_MIGRATION_TABLES - set(blocks)}；"
+            f"多出: {set(blocks) - INITIAL_MIGRATION_TABLES}"
         )
         assert len(blocks) == 16
 
     def test_downgrade_drops_all_tables(self, initial_migration_source):
-        """downgrade 必须把 16 张表全部删掉（顺序为 upgrade 的逆序）。"""
+        """首个迁移的 downgrade 必须把 16 张表全部删掉（顺序为 upgrade 的逆序）。"""
         drops = re.findall(r"op\.drop_table\('(\w+)'", initial_migration_source)
-        assert set(drops) == EXPECTED_TABLES
+        assert set(drops) == INITIAL_MIGRATION_TABLES
         assert len(drops) == 16
 
     def test_jsonb_columns_use_postgresql_jsonb(self, initial_migration_source):
@@ -781,7 +792,8 @@ class TestSchemaParity:
             actual = migration_fingerprint[table]["checks"]
             assert expected == actual, f"{table} CHECK 约束不一致：\n模型={expected}\n迁移={actual}"
             total += len(actual)
-        assert total == 16
+        # 16 张表共 16 个枚举列；director_applications.status 是第 17 个
+        assert total == 17
 
     def test_same_indexes(self, create_all_fingerprint, migration_fingerprint):
         """索引（名字 / 列 / 唯一性）完全一致。"""
@@ -906,7 +918,8 @@ class TestAlembicEnv:
 
         env_source = (BACKEND_ROOT / "alembic" / "env.py").read_text(encoding="utf-8")
         assert "target_metadata = Base.metadata" in env_source
-        assert len(Base.metadata.tables) == 16
+        # 17 张业务表（16 张初始 + director_applications，见 EXPECTED_TABLES 注释）
+        assert len(Base.metadata.tables) == 17
 
     def test_env_py_registers_sqlite_hooks(self):
         """env.py 必须在连引擎前注册 SQLite 类型降级钩子（否则本地无法迁移）。"""

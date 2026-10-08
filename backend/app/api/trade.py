@@ -36,18 +36,33 @@ from app.schemas.trade import (
     CloseAllResponse,
     CloseRequest,
     CloseResultOut,
+    LeverageTierOut,
     OrderResultOut,
     TradeOut,
+    TradeRulesResponse,
 )
 from app.services.liquidation import sort_by_loss_desc
 from app.services.position import (
+    MIN_QUANTITY,
     CloseResult,
     close_position,
     fetch_open_positions,
+    fee_rate,
+    maintenance_margin,
     money,
     open_only,
+    total_unrealized_pnl,
 )
-from app.services.trade import place_order
+from app.services.trade import (
+    LEVERAGE_TIERS,
+    LIMIT_ORDER_TTL_S,
+    MIN_LEVERAGE,
+    ZERO_LEVERAGE_EFFECTIVE,
+    get_leverage_max,
+    get_pure_capital,
+    get_total_debt,
+    place_order,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +71,62 @@ router = APIRouter(prefix="/trade", tags=["交易"])
 # 列表接口的默认与最大条数
 DEFAULT_LIMIT: int = 50
 MAX_LIMIT: int = 200
+
+
+# ===========================================================================
+# 交易规则 / 杠杆档位
+# ===========================================================================
+@router.get(
+    "/rules",
+    response_model=TradeRulesResponse,
+    summary="交易规则与当前杠杆上限",
+    description=(
+        "返回下单面板所需的规则参数，以及**基于当前账户算出的**杠杆上限。\n\n"
+        "· 纯资金 = 余额 − 贷款本金 − 未还利息 − 浮盈；杠杆上限按它分档\n"
+        "· 档位：纯资金 ≥ 50 万 → 1000 倍；≥ 10 万 → 500 倍；其余 → 100 倍\n"
+        "· 同时返回完整档位表，前端可显示「下一档还差多少」\n\n"
+        "**为什么前端不自己算**：分级是一条有单测覆盖的业务规则，"
+        "前端再实现一遍会导致「滑块让选 800 倍、后端却拒绝」这类无法解释的现象。"
+    ),
+)
+async def get_trade_rules(
+    user: CurrentUser,
+    session: DbSession,
+) -> TradeRulesResponse:
+    """交易规则 + 当前账户的杠杆上限。
+
+    只读接口（不写库）：纯资金需要读贷款与持仓，但均为查询。
+    """
+    # 只查一次持仓：get_pure_capital 与浮盈展示共用，避免重复查库
+    positions = open_only(await fetch_open_positions(session, user.id))
+
+    pure_capital = await get_pure_capital(session, user, positions)
+    debt = await get_total_debt(session, user.id)
+    floating = total_unrealized_pnl(positions)
+
+    return TradeRulesResponse(
+        pure_capital=pure_capital,
+        balance=money(user.balance),
+        total_debt=debt,
+        floating_pnl=floating,
+        leverage_min=MIN_LEVERAGE,
+        # ★ 真源：与 services.trade.validate_leverage 用**同一个函数**算上限，
+        #   因此不可能出现「接口说能用 500 倍、下单却被拒」的不一致。
+        leverage_max=get_leverage_max(pure_capital),
+        leverage_tiers=[
+            # threshold 是 Decimal，经 money()（即 services.position.money）
+            # 量化到 4 位小数，再交给 Money 注解序列化成 JSON 数字。
+            # 这里直接用 position 的 money —— 与 services.trade 内部用的是**同一个函数**
+            # （trade 从 position 导入），不是两套实现。
+            LeverageTierOut(threshold=money(threshold), max_leverage=max_leverage)
+            for threshold, max_leverage in LEVERAGE_TIERS
+        ],
+        fee_rate=float(fee_rate()),
+        maintenance_margin=float(maintenance_margin()),
+        min_quantity=MIN_QUANTITY,
+        limit_order_ttl_s=LIMIT_ORDER_TTL_S,
+        zero_leverage_effective=ZERO_LEVERAGE_EFFECTIVE,
+    )
 
 
 # ===========================================================================

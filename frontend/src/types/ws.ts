@@ -1,0 +1,342 @@
+/**
+ * 文件路径: frontend/src/types/ws.ts
+ * 用途: WebSocket 消息协议类型 —— 与 backend/app/schemas/ws.py 严格对应。
+ *
+ * 协议来源: 设计文档 15.2 / 15.3（后端 schemas/ws.py 里已标注「原文照抄」）。
+ *
+ * 信封格式
+ * ------------------------------------------------------------------
+ *   { "type": "tick", "channel_id": 0, "timestamp": 1780000000000, "data": { ... } }
+ *
+ *   · timestamp 单位是 **epoch 毫秒**（后端决策 D1）。
+ *     ⚠️ 不要与 JS 的 `Date.now()` 混用又当成秒 —— 本系统全链路统一毫秒。
+ *   · channel_id = 0 表示「Mode A 全局频道」（后端 ws/deps.GLOBAL_CHANNEL_ID）。
+ *   · 后端补充了 6 个文档未定义但运行必需的类型（connected/snapshot/pong/
+ *     subscribed/error），它们都是**增量**的：前端不认识某个 type 时忽略即可
+ *     （所有消息都带 type，天然可扩展）。
+ */
+
+import type { Position } from './model'
+
+// ===========================================================================
+// 消息类型
+// ===========================================================================
+/** 全部消息类型（与后端 WsMessageType 的取值一一对应） */
+export type WsMessageType =
+  // ---- 文档 15.3 定义 ----
+  | 'tick' //            行情推送    {prices: {symbol: price}}
+  | 'event' //           事件触发    {event_type, symbols, magnitude, description}
+  | 'news' //            新闻推送    {content, symbol, source}
+  | 'player_update' //   玩家状态    {user_id, balance, positions}
+  | 'liquidation' //     强平通知    {user_id, total_loss, reason}
+  | 'announcement' //    导演公告    {content}
+  | 'channel_status' //  频道状态    {status}
+  | 'trade' //           C→S 交易请求（后端会拒绝并指向 REST，见下方说明）
+  | 'trade_result' //    交易结果    {success, order_id, message}
+  | 'achievement' //     成就解锁    {code, name, description}
+  | 'price_set' //       导演改价    {symbol, price}
+  // ---- 后端补充的系统消息 ----
+  | 'connected' //       连接就绪
+  | 'snapshot' //        首屏行情快照
+  | 'pong' //            心跳回应
+  | 'subscribed' //      订阅确认
+  | 'error' //           非致命错误（不关连接）
+
+/**
+ * 支持的消息类型清单（运行时用）。
+ *
+ * 为什么保留一份运行时数组：TS 的联合类型在编译后就不存在了，
+ * 但 websocket.ts 需要「按 type 分发」并在收到未知类型时给出可读告警。
+ * 用 `satisfies` 保证这份清单与上面的联合类型**不脱节**（漏一个会编译报错）。
+ */
+export const WS_MESSAGE_TYPES = [
+  'tick',
+  'event',
+  'news',
+  'player_update',
+  'liquidation',
+  'announcement',
+  'channel_status',
+  'trade',
+  'trade_result',
+  'achievement',
+  'price_set',
+  'connected',
+  'snapshot',
+  'pong',
+  'subscribed',
+  'error',
+] as const satisfies readonly WsMessageType[]
+
+// ===========================================================================
+// 信封
+// ===========================================================================
+/** 服务端 → 客户端的统一信封 */
+export interface WsEnvelope<T extends WsMessageType = WsMessageType, D = unknown> {
+  type: T
+  /** 0 表示 Mode A 全局频道 */
+  channel_id: number
+  /** epoch 毫秒 */
+  timestamp: number
+  data: D
+}
+
+/** 客户端 → 服务端的消息（后端只认 ping / subscribe / unsubscribe） */
+export interface WsClientMessage {
+  type: 'ping' | 'subscribe' | 'unsubscribe'
+  data?: Record<string, unknown>
+}
+
+// ===========================================================================
+// 各类型的载荷（字段名与后端 broadcast_* 的 payload 逐字对应）
+// ===========================================================================
+/** tick 与 snapshot 共用：{prices, event_tag} */
+export interface WsPricesData {
+  /** 品种代码 → 当前价 */
+  prices: Record<string, number>
+  /** 本帧是否受某事件影响（如 "quiz"），便于前端短暂高亮 */
+  event_tag?: string | null
+}
+
+/** event：事件触发 */
+export interface WsEventData {
+  event_type: string
+  /** 受影响的品种 */
+  symbols: string[]
+  /** 幅度（正数，方向在符号里） */
+  magnitude: number
+  /** 人类可读描述 */
+  description: string
+}
+
+/** news：新闻滚动条的一条 */
+export interface WsNewsData {
+  content: string
+  symbol?: string | null
+  source?: string | null
+  ts?: number | null
+}
+
+/** player_update：本人余额与持仓变化 */
+export interface WsPlayerUpdateData {
+  user_id: number
+  balance: number
+  positions: Position[]
+}
+
+/** liquidation：强平通知（只发给当事玩家） */
+export interface WsLiquidationData {
+  user_id: number
+  /**
+   * 本次强平的**已实现盈亏**（亏损时为负数）。
+   *
+   * ⚠️ 后端曾把「强平后的余额」放在这个字段里（字段名与语义不符），
+   *    已在补强平通知载荷时修正为真正的平仓盈亏。
+   *    因此后端`balance_after` 可能为负数也不奇怪（资不抵债）。
+   */
+  total_loss: number
+  reason: string
+
+  // ---- 后端在 detail 里附加的字段 ----
+  balance_after?: number
+  frozen?: boolean
+  message?: string
+  /** 平仓笔数 */
+  closed_count?: number
+  /**
+   * 被强平的持仓明细（含**强平价格**，弹窗要显示）。
+   *
+   * ⚠️ 这是自动强平路径（tick 巡检）新增的字段：以前只给 user_id，
+   *    前端既不知道去了哪里、也拿不到强平价，弹窗只能写「—」。
+   */
+  closed?: WsLiquidationClosedItem[]
+  /** 强平后是否资不抵债（余额 < 0） */
+  is_insolvent?: boolean
+
+  /**
+   * 爆仓后去向。
+   *   buji    离开鹏城实验，前往布吉中学
+   *   stay    留在深圳实验
+   *   rooftop 上天台
+   *
+   * ⚠️ 如果后端**同时**给了嵌套的 `action` 对象，本字段优先；
+   *    两者都没有时前端按降级处理（只弹强平信息，不判断去向）。
+   */
+  action_code?: 'buji' | 'stay' | 'rooftop' | null
+  /** 去向按钮文案（后端给的中文，直接用） */
+  action_label?: string | null
+  /**
+   * 嵌套的去向对象（导演强平/插针路径会给）。
+   * 包含判定时的资产与欠款快照，供弹窗展示「为什么是上天台」。
+   */
+  action?: WsLiquidationAction | null
+  /** 是否由导演手动强平（插针/手动强平路径带） */
+  by_director?: boolean
+}
+
+/** 强平明细中的单笔持仓（后端 _compact_closed 的产物） */
+export interface WsLiquidationClosedItem {
+  symbol: string
+  /** long / short */
+  side: string
+  quantity: number
+  /** ★ 强平价格（弹窗要显示的就是它） */
+  close_price: number
+  open_price: number
+  /** 该笔已实现盈亏（亏损为负） */
+  pnl: number
+}
+
+/** 嵌套的去向对象（含判定依据） */
+export interface WsLiquidationAction {
+  code: 'buji' | 'stay' | 'rooftop'
+  label: string
+  /** 判定时的总资产（= 余额） */
+  total_assets: number
+  /** 判定时的总欠款 */
+  total_debt: number
+  is_insolvent: boolean
+}
+
+/** announcement：导演公告 */
+export interface WsAnnouncementData {
+  content: string
+}
+
+/** channel_status：频道状态变化 */
+export interface WsChannelStatusData {
+  status: string
+  can_trade?: boolean
+}
+
+/** trade_result：交易结果（可能来自 REST 的补充推送，或 WS 下单的明确拒绝） */
+export interface WsTradeResultData {
+  success: boolean
+  order_id?: number | null
+  message: string
+}
+
+/** achievement：成就解锁 */
+export interface WsAchievementData {
+  code: string
+  name: string
+  description?: string | null
+}
+
+/** price_set：导演改价 */
+export interface WsPriceSetData {
+  symbol: string
+  price: number
+}
+
+/** connected：连接就绪 */
+export interface WsConnectedData {
+  user_id: number
+  username?: string | null
+  role: string
+  channel_id: number
+  /** 是否在 Mode A 全局频道 */
+  is_global: boolean
+  /** 服务器时间（毫秒），客户端据此对齐倒计时/心跳，不依赖本地时钟 */
+  server_time_ms: number
+  /** 建议的心跳间隔（秒） */
+  heartbeat_interval_s: number
+}
+
+/** subscribed：订阅确认 */
+export interface WsSubscribedData {
+  channel_id: number
+  topics: string[]
+}
+
+/** pong：心跳回应 */
+export interface WsPongData {
+  server_time_ms: number
+}
+
+/** error：非致命错误（连接不关闭） */
+export interface WsErrorData {
+  code: string
+  message: string
+}
+
+// ===========================================================================
+// 载荷映射表（把 type 映射到 data 类型，供下面的联合类型使用）
+// ===========================================================================
+export interface WsPayloadMap {
+  tick: WsPricesData
+  snapshot: WsPricesData
+  event: WsEventData
+  news: WsNewsData
+  player_update: WsPlayerUpdateData
+  liquidation: WsLiquidationData
+  announcement: WsAnnouncementData
+  channel_status: WsChannelStatusData
+  trade_result: WsTradeResultData
+  achievement: WsAchievementData
+  price_set: WsPriceSetData
+  connected: WsConnectedData
+  subscribed: WsSubscribedData
+  pong: WsPongData
+  error: WsErrorData
+  /** trade 是 C→S 方向，服务端不会主动发；此处留宽松定义以免收信时类型报错 */
+  trade: Record<string, unknown>
+}
+
+/**
+ * 服务端消息的**可辨识联合**（discriminated union）。
+ * 用法：`switch (msg.type) { case 'tick': msg.data.prices ... }` —— TS 会自动收窄 data 类型。
+ */
+export type WsServerMessage = {
+  [K in keyof WsPayloadMap]: WsEnvelope<K, WsPayloadMap[K]>
+}[keyof WsPayloadMap]
+
+/** 按类型取载荷：`WsDataOf<'tick'>` = WsPricesData */
+export type WsDataOf<T extends keyof WsPayloadMap> = WsPayloadMap[T]
+
+// ===========================================================================
+// 关闭码（与后端 schemas/ws.py 逐字一致）
+// ===========================================================================
+export const WS_CLOSE_NORMAL = 1000
+/** 服务暂时不可用（DB / Redis 不可用）——适合「稍后自动重连」 */
+export const WS_CLOSE_UNAVAILABLE = 1013
+/** 认证失败：**不要重连**，应跳登录 */
+export const WS_CLOSE_AUTH_FAILED = 4001
+/** 已认证但无权限（非频道成员 / 非导演）：**不要重连** */
+export const WS_CLOSE_FORBIDDEN = 4003
+/** 频道不存在：**不要重连** */
+export const WS_CLOSE_NOT_FOUND = 4004
+/**
+ * 被导演移出频道：**不要重连**。
+ * 若自动重连会「重连→被踢→再重连」形成风暴（后端 schemas/ws.py 特意用 4005
+ * 与连接层的 4008/4009 区分开，就是为了让前端能做出正确判断）。
+ */
+export const WS_CLOSE_KICKED = 4005
+/** 客户端消费过慢（发送队列已满）：可重连 */
+export const WS_CLOSE_SLOW_CONSUMER = 4008
+/**
+ * 同一账号在同一频道重复连接（新连接顶掉旧连接）：**不要自动重连**。
+ * 否则两个标签页会无限互踢。
+ */
+export const WS_CLOSE_REPLACED = 4009
+
+/** 终止性关闭码：命中其一就停止自动重连（需用户手动操作后才能再连） */
+export const WS_TERMINAL_CLOSE_CODES: readonly number[] = [
+  WS_CLOSE_AUTH_FAILED,
+  WS_CLOSE_FORBIDDEN,
+  WS_CLOSE_NOT_FOUND,
+  WS_CLOSE_KICKED,
+  WS_CLOSE_REPLACED,
+]
+
+/** 关闭码 → 面向玩家的文案（前端展示，不依赖后端 message） */
+export const WS_CLOSE_MESSAGES: Record<number, string> = {
+  [WS_CLOSE_NORMAL]: '连接已关闭',
+  [WS_CLOSE_UNAVAILABLE]: '服务暂不可用，正在重连…',
+  [WS_CLOSE_AUTH_FAILED]: '登录已失效，请重新登录',
+  [WS_CLOSE_FORBIDDEN]: '没有访问该频道的权限',
+  [WS_CLOSE_NOT_FOUND]: '频道不存在或已结束',
+  [WS_CLOSE_KICKED]: '你已被导演移出频道',
+  [WS_CLOSE_SLOW_CONSUMER]: '网络较慢，连接已重置，正在重连…',
+  [WS_CLOSE_REPLACED]: '该账号已在其它位置登录',
+}

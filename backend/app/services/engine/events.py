@@ -101,11 +101,19 @@ MAGNITUDE_BANDS: Final[Dict[str, Tuple[Tuple[float, float, float], ...]]] = {
 # ===========================================================================
 # 触发间隔（秒）
 # ---------------------------------------------------------------------------
-# ⚠️ 这些值目前与根 .env.example 的「预留参数」一致，但**尚未接入 core/config.py**
-#    （config.py 里只有 TICK_INTERVAL_MS / FEE_RATE / MAINTENANCE_MARGIN /
-#      INITIAL_BALANCE / LOAN_* 这些）。所以这里先写成模块常量。
-#    等把 QUIZ_INTERVAL_S 等 22 个预留参数正式加进 Settings 后，
-#    改为 settings.XXX 即可，本文件的调用方无需改动。
+# 【本文件的定位：结构 + 默认值的真源，**不是**配置的读取方】
+#   本包（app/services/engine/）有一条硬约束：**只依赖 Python 标准库**
+#   （见 engine/__init__.py）。因此这里**不能** import app.core.config ——
+#   那会把 pydantic 拖进来，并让「纯计算单元」的行为依赖进程环境。
+#
+#   于是采用**依赖注入**（docs/08 的 A25）：
+#     · 本文件保留常量 = **默认值**（与设计文档一致，也让引擎能脱离应用单独使用）
+#     · 键集（哪些事件类型）由 EVENT_INTERVALS_S 定义，这是**结构真源**
+#     · 真正的运行值由 app 层从 settings 组装后传进来
+#         - 事件间隔：tasks/event_task._configured_intervals()
+#         - 黑天鹅概率/冷却：tasks/event_task 作为入参传给 roll_black_swan()
+#   测试会逐键比对「配置组装结果的键集」与 EVENT_INTERVALS_S，
+#   防止以后新增事件类型却忘记加配置项。
 # ===========================================================================
 EVENT_INTERVALS_S: Final[Dict[str, int]] = {
     "quiz": 150,      # 小测：每 2 分半钟
@@ -116,6 +124,7 @@ EVENT_INTERVALS_S: Final[Dict[str, int]] = {
 
 # 黑天鹅：每 600s（10 分钟）掷一次骰子，1% 概率触发；
 # 且「每小时最多触发一次」（文字版 5.3）→ 冷却 3600s
+# 这三个值同样是**默认值**，运行值由 app 层注入（见上）。
 BLACK_SWAN_CHECK_INTERVAL_S: Final[int] = 600
 BLACK_SWAN_PROB: Final[float] = 0.01
 BLACK_SWAN_COOLDOWN_S: Final[int] = 3600
@@ -283,24 +292,40 @@ def resolve_conflicts(pending: Sequence[str]) -> Tuple[Optional[str], List[str]]
     return winner, superseded
 
 
-def roll_black_swan(last_trigger_ms: Optional[int], now: int) -> bool:
+def roll_black_swan(
+    last_trigger_ms: Optional[int],
+    now: int,
+    *,
+    prob: Optional[float] = None,
+    cooldown_s: Optional[int] = None,
+) -> bool:
     """判定本次检查是否触发黑天鹅。
 
     :param last_trigger_ms: 上次黑天鹅触发时间（epoch 毫秒）；None 表示从未触发
     :param now:             当前时间（epoch 毫秒）
+    :param prob:            触发概率；**None 表示用模块默认值**（BLACK_SWAN_PROB）。
+                            由 app 层传入配置值（见文件头「依赖注入」说明）。
+    :param cooldown_s:      冷却秒数；None 表示用模块默认值（BLACK_SWAN_COOLDOWN_S）
 
     两条约束叠加：
-      1) 每 10 分钟（BLACK_SWAN_CHECK_INTERVAL_S）掷一次骰子，1%（BLACK_SWAN_PROB）概率
+      1) 每 10 分钟（BLACK_SWAN_CHECK_INTERVAL_S）掷一次骰子，1% 概率
       2) 每小时最多触发一次（文字版 5.3）→ 距上次不足 3600s 直接否决
 
     第 1 条的「每 10 分钟」由调度器控制调用频率（见 tasks/event_task.py），
     本函数只负责概率与冷却判定，保持纯函数、便于单测。
+
+    ⚠️ 为什么用「可选入参」而不是直接读 settings：
+       本包只依赖标准库（见 engine/__init__.py）。用入参既能让配置生效，
+       又不破坏这个不变量，也不影响既有调用方（不传就用默认值）。
     """
+    effective_prob = BLACK_SWAN_PROB if prob is None else prob
+    effective_cooldown = BLACK_SWAN_COOLDOWN_S if cooldown_s is None else cooldown_s
+
     if last_trigger_ms is not None:
         elapsed_s = (now - last_trigger_ms) / 1000
-        if elapsed_s < BLACK_SWAN_COOLDOWN_S:
+        if elapsed_s < effective_cooldown:
             return False
-    return random.random() < BLACK_SWAN_PROB
+    return random.random() < effective_prob
 
 
 # ===========================================================================

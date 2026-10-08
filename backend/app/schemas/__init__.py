@@ -3,11 +3,16 @@
 #
 # 说明
 # ------------------------------------------------------------------
-# 只 re-export **已实现**的子模块。脚手架里还有若干空文件
-# （channel.py / director.py / event.py / news.py / tick.py / ws.py），
-# 它们对应的功能尚未实现，因此这里**不**导入它们 ——
-# 否则会得到一个「能导入但里面什么都没有」的假象，
-# 更糟的是若从中 import 具体符号会直接 ImportError 把整个包拖垮。
+# 只 re-export **部分已实现**的子模块。当前的事实（已逐行核对，别凭印象写）：
+#   · 仍为空文件、尚未实现：event.py / news.py / tick.py —— 不导入（导入了也只能得到一个空包）
+#   · 已实现但**未**在这里导出：channel.py / director.py / ws.py
+#     （它们的消费方直接按模块路径导入，如 ws/*.py 里的
+#      `from app.schemas.ws import WsMessageType`；是否收归本出口是可选的，
+#      没必要为了「整齐」而改动已稳定的导入关系）
+#
+# ⚠️ 本注释曾经写着 channel.py / director.py / ws.py「尚未实现」——
+#    那是过时信息。描述与实际不符的注释比没有注释更坑（会让人不敢用已能用的模块），
+#    已按现状改正。
 
 from __future__ import annotations
 
@@ -15,6 +20,7 @@ from __future__ import annotations
 from app.schemas.common import (
     MessageResponse,
     Money,
+    Number,
     OptionalMoney,
     OrmModel,
     Page,
@@ -46,16 +52,21 @@ from app.schemas.loan import (
     LoanRepayResponse,
     LoanStatusResponse,
 )
+from app.schemas.market import KlineBarOut, KlineListResponse
 from app.schemas.order import OrderCancelResponse, OrderCreate, OrderOut
 from app.schemas.position import PositionListResponse, PositionOut, PositionSummary
 from app.schemas.settlement import SettlementListResponse, SettlementOut
+from app.schemas.account import AccountResetResponse, ResetUnlockedAchievement
+from app.schemas.symbol import SymbolListResponse, SymbolOut
 from app.schemas.trade import (
     CloseAllResponse,
     CloseRequest,
     CloseResultOut,
+    LeverageTierOut,
     LiquidationOut,
     OrderResultOut,
     TradeOut,
+    TradeRulesResponse,
 )
 from app.schemas.user import UserProfile, UserPublic, UserSummary
 
@@ -63,6 +74,7 @@ __all__ = [
     # 公共
     "OrmModel",
     "Money",
+    "Number",
     "OptionalMoney",
     "Ratio",
     "MessageResponse",
@@ -90,6 +102,9 @@ __all__ = [
     "CloseResultOut",
     "CloseAllResponse",
     "LiquidationOut",
+    # 交易规则（下单面板用）
+    "LeverageTierOut",
+    "TradeRulesResponse",
     # 持仓与结算
     "PositionOut",
     "PositionListResponse",
@@ -109,4 +124,13 @@ __all__ = [
     # 排行榜
     "LeaderboardEntry",
     "LeaderboardResponse",
+    # 品种
+    "SymbolOut",
+    "SymbolListResponse",
+    # 行情（K 线）
+    "KlineBarOut",
+    "KlineListResponse",
+    # 账号重置
+    "AccountResetResponse",
+    "ResetUnlockedAchievement",
 ]

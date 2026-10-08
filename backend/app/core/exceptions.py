@@ -69,6 +69,11 @@ class ErrorCode:
     POSITION_LIQUIDATED: Final[str] = "POSITION_LIQUIDATED"
     ORDER_NOT_FOUND: Final[str] = "ORDER_NOT_FOUND"
 
+    # ---------- 账号重置 ----------
+    # 不满足重置条件（未资不抵债）时返回。与「权限不足」区分：
+    # 这不是「你没资格」，而是「现在还不能」——前端提示文案完全不同。
+    RESET_NOT_ALLOWED: Final[str] = "RESET_NOT_ALLOWED"
+
     # ---------- 贷款 ----------
     LOAN_NOT_FOUND: Final[str] = "LOAN_NOT_FOUND"
     LOAN_LIMIT_EXCEEDED: Final[str] = "LOAN_LIMIT_EXCEEDED"
@@ -81,6 +86,13 @@ class ErrorCode:
     CHANNEL_NOT_FOUND: Final[str] = "CHANNEL_NOT_FOUND"
     CHANNEL_JOIN_FAILED: Final[str] = "CHANNEL_JOIN_FAILED"
     CHANNEL_KICKED: Final[str] = "CHANNEL_KICKED"
+
+    # ---------- 超级导演后台 ----------
+    DIRECTOR_APPLICATION_NOT_FOUND: Final[str] = "DIRECTOR_APPLICATION_NOT_FOUND"
+    DIRECTOR_APPLICATION_NOT_PENDING: Final[str] = "DIRECTOR_APPLICATION_NOT_PENDING"
+    # 运营封禁（与断线冻结区分：前端需要分别提示）
+    USER_BANNED: Final[str] = "USER_BANNED"
+    SELF_OPERATION_FORBIDDEN: Final[str] = "SELF_OPERATION_FORBIDDEN"
 
 
 # ===========================================================================
@@ -420,6 +432,90 @@ class ChannelKickedError(AppException):
     code: str = ErrorCode.CHANNEL_KICKED
     message: str = "你已被移出该频道"
     status_code: int = status.HTTP_403_FORBIDDEN
+
+
+# ===========================================================================
+# 超级导演后台异常（P24：导演注册与审批 / 用户封禁）
+# ===========================================================================
+class DirectorApplicationNotFoundError(ResourceNotFoundError):
+    """导演申请不存在。"""
+
+    code: str = ErrorCode.DIRECTOR_APPLICATION_NOT_FOUND
+    message: str = "导演申请不存在"
+
+
+class DirectorApplicationNotPendingError(ConflictError):
+    """该申请已被审批过（避免重复批准 / 先拒后批）。
+
+    用 409 而不是 400：不是参数格式错，而是**当前资源状态**不允许
+    （这条申请已经不在 pending 了）。前端可按 code 分支，
+    直接刷新列表而不是弹「参数错误」。
+
+    这一层不能省：批准会把申请里的用户名与密码**真正建成一个导演账号**。
+    若允许对同一条申请反复批准，就会重复建号（或因用户名冲突半途报错）。
+    """
+
+    code: str = ErrorCode.DIRECTOR_APPLICATION_NOT_PENDING
+    message: str = "该申请已被审批，无法重复处理"
+
+
+class UserBannedError(AppException):
+    """账号已被超级导演封禁（运营封禁，非断线冻结）。
+
+    与断线冻结分开用一个错误码，原因：
+      · 断线冻结是「你断线太久了」，重连即恢复，属于**临时**状态；
+      · 运营封禁是「你被管理员封了」，需要人工解封，属于**持续**状态。
+    两者给玩家的提示文案与后续动作完全不同，用同一个 FORBIDDEN
+    会让前端只能写「账户异常，请联系管理员」这种含糊提示。
+    """
+
+    code: str = ErrorCode.USER_BANNED
+    message: str = "账号已被封禁，暂时无法交易"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class SelfOperationForbiddenError(AppException):
+    """不能对自己执行该管理操作（如超级导演封禁自己）。
+
+    为什么需要：超级导演全系统唯一。若允许其封禁自己，
+    就没有任何人能解封 —— 整套后台管理永久锁死，只能改数据库。
+    """
+
+    code: str = ErrorCode.SELF_OPERATION_FORBIDDEN
+    message: str = "不能对自己执行该操作"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+# ===========================================================================
+# 账号重置异常
+# ===========================================================================
+class AccountResetNotAllowedError(AppException):
+    """当前状态不允许重置账号（未资不抵债）。
+
+    为什么需要这个限制（设计文档未明确规定，本实现采取保守策略）：
+      重置会把余额恢复到初始资金 100000 并清空持仓与欠款。
+      如果**任何时候**都能重置，那么玩家一旦亏损就可以点「重新开始」
+      把亏损抹掉 —— 这等于一个无成本的「撤销键」，
+      会把整个模拟盘的风险教育意义归零。
+
+      因此要求「已资不抵债（余额 < 0）」才能重置，即**只有真的走投无路**
+      （爆仓到欠钱，也就是上天台的情形）才允许重开。
+      这也与上天台画面出现的条件是**同一个判定**，两条路径天然一致。
+
+    ⚠️ 若你希望「随时可以重开」，把这个门槛去掉即可（api/account.py 里一处）。
+    """
+
+    code: str = ErrorCode.RESET_NOT_ALLOWED
+    message: str = "当前账号未资不抵债，无法重置"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        balance: Optional[float] = None,
+    ) -> None:
+        super().__init__(message, detail={"balance": balance})
 
 
 # ===========================================================================

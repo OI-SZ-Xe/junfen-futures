@@ -1,0 +1,168 @@
+/**
+ * 文件路径: frontend/src/assets/styles/global.css
+ * 用途: 主题 CSS 变量 + 元素级基础样式（**纯 CSS**，不使用 @layer / @apply）。
+ *
+ * 设计来源: 《UI/UX 设计文档》3.2 CSS 变量（数值逐条对照，未自行发明）。
+ *
+ * 主题机制（重要）
+ * ------------------------------------------------------------------
+ *   · 变量定义在 `:root[data-theme="dark|light"]` 上，切换时只改 <html> 属性；
+ *   · 组件颜色一律通过变量（或 tailwind 的语义令牌，如 text-up）取，
+ *     **不要在组件里写死 hex** —— 否则浅色主题下会失效；
+ *   · 唯一例外是图表（ECharts / Lightweight Charts）：它们把颜色画进 canvas，
+ *     解析不了 CSS 变量，必须取真实 hex → 见 @/utils/constants 的 CHART_COLORS；
+ *   · Element Plus 的暗色主题由 `.dark` 类驱动 → ThemeStore 会同时打上
+ *     `data-theme` 与 `.dark`，两者始终保持一致。
+ *
+ * ⚠️ 本文件保持纯 CSS（不用 @layer / @apply）的理由见 tailwind.css 的说明：
+ *    跨文件 @apply 有解析顺序的坑，而这里根本不需要它。
+ */
+
+/* ==========================================================================
+   Element Plus 主题适配
+   --------------------------------------------------------------------------
+   把 Element Plus 的主色对齐本项目的强调色（--color-accent），
+   避免「自定义组件是蓝色、组件库是默认蓝紫」两种蓝并存。
+   注意：这些变量要在 :root 上声明，Element Plus 的 css-vars 才能被覆盖。
+   ========================================================================== */
+:root {
+  --el-color-primary: var(--color-accent);
+  --el-border-radius-base: 6px;
+  --el-border-radius-small: 4px;
+  --el-font-family: inherit;
+}
+
+/* ==========================================================================
+   主题变量（UI 文档 3.2 原文照抄）
+   ========================================================================== */
+:root[data-theme='dark'] {
+  --bg-primary: #0d1117;
+  --bg-secondary: #161b22;
+  --bg-tertiary: #21262d;
+  --border: #30363d;
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-disabled: #484f58;
+  --color-up: #f85149;
+  --color-down: #3fb950;
+  --color-accent: #58a6ff;
+  --color-warning: #d29922;
+  --color-danger: #da3633;
+  /* 涨跌背景高亮（UI 文档 2.1 表格里的「涨-背景 / 跌-背景」） */
+  --color-up-bg: #3d1a1a;
+  --color-down-bg: #1a3d1a;
+}
+
+:root[data-theme='light'] {
+  --bg-primary: #ffffff;
+  --bg-secondary: #f6f8fa;
+  --bg-tertiary: #eaeef2;
+  --border: #d0d7de;
+  --text-primary: #1f2328;
+  --text-secondary: #656d76;
+  --text-disabled: #8c959f;
+  --color-up: #cf222e;
+  --color-down: #1a7f37;
+  --color-accent: #0969da;
+  --color-warning: #9a6700;
+  --color-danger: #cf222e;
+  /* 浅色下背景高亮用低饱和淡色，否则红/绿块在浅底上过于刺眼 */
+  --color-up-bg: #ffebe9;
+  --color-down-bg: #dafbe1;
+}
+
+/* ==========================================================================
+   元素级基础样式
+   ========================================================================== */
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  /* 主题切换 200ms 过渡（UI 文档 3.1）。
+     只过渡颜色，不过渡 transform / 尺寸 —— 否则页面切换与图表更新也会被拖慢。 */
+  transition: background-color 200ms ease, color 200ms ease;
+  /* 深色页面上默认的亮色滚动条非常突兀 */
+  scrollbar-color: var(--border) transparent;
+}
+
+/* 键盘可达性：自定义元素需要兜底 focus 样式 */
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* 减少动效偏好（无障碍）：关掉滚动、闪烁类动画 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ==========================================================================
+   自定义工具类（纯 CSS，与 Tailwind 工具类并用）
+   ========================================================================== */
+
+/* 数字用等宽 + 表格数字对齐，避免跳动时左右晃（UI 文档 2.2 的「关键」） */
+.num-mono {
+  font-family: 'JetBrains Mono', 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+/* 细滚动条（行情列表这类窄栏用） */
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: var(--border);
+  border-radius: 3px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 单行省略 */
+.truncate-1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   ★ 已知集成陷阱：Tailwind preflight × Element Plus
+   --------------------------------------------------------------------------
+   Tailwind 的 preflight 会把 `button` 的 background 置为 transparent，
+   并把 h1..h6 的 font-size/weight 重置为 inherit。
+   Element Plus 的组件样式是**类选择器**（.el-button 等），特异性高于 preflight
+   的元素选择器，所以默认情况下不会被冲掉 —— 本项目实测按钮/输入框均正常。
+
+   但如果你后续引入了「把样式写在元素选择器上」的全局 CSS，或在
+   tailwind.config.js 里开启了会改 button 背景的插件，就可能出现「按钮变透明」。
+   遇到时的最小修法（按需取消注释，不要提前加模棱两可的全局覆盖）：
+
+     .el-button { background-color: var(--el-button-bg-color); }
+     .el-button--primary { background-color: var(--el-color-primary); }
+
+   另一个常见坑：Tailwind 的 `max-width: 100%` 会影响 Element Plus 的
+   el-image / el-avatar，如遇图片被压扁，给对应元素加 `max-w-none`。
+   ========================================================================== */

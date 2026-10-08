@@ -1,0 +1,50 @@
+# 文件路径: frontend/.gitignore
+# 用途: 前端目录的忽略规则（node_modules / 构建产物 / 本地环境变量 / 自动生成声明）。
+#
+# 为什么单独放一份（仓库根已有一份）
+# ------------------------------------------------------------------
+#   前端目录可能被单独打包/复制到别处（例如只部署 frontend/），
+#   依赖根 .gitignore 会导致在那种场景下 node_modules 与 dist 被一起带走。
+
+# ---- 依赖 ----
+node_modules/
+.pnpm-store/
+
+# ---- 构建产物 ----
+dist/
+dist-ssr/
+*.local
+
+# ---- 本地环境变量 ----
+# ⚠️ 只忽略「本地真实值」，**不忽略** .env.example / .env.development / .env.production：
+#    后三者是模板（不含任何密钥），必须进版本库，否则新人 clone 后不知道怎么配。
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ---- 自动生成的类型声明（unplugin 首次 dev/build 时生成）----
+# 说明：这两个文件是构建工具产出的，内容随组件使用情况变化，属于生成物。
+# 若团队希望「IDE 打开即有提示」，也可以选择提交它们 —— 本项目选择忽略，
+# 因为 CI 里 `npm run build` 会先生成再校验，不会出现「缺文件」问题。
+auto-imports.d.ts
+components.d.ts
+
+# ---- 编辑器与系统 ----
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.DS_Store
+Thumbs.db
+
+# ---- 日志 ----
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

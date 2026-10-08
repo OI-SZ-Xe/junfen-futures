@@ -4,7 +4,8 @@
 #
 # 设计说明（文字版 5.3 事件 / 5.4 冲突规则 / 设计文档 7.3~7.7）
 # ------------------------------------------------------------------
-# 【各事件间隔】（全部取自 engine.events.EVENT_INTERVALS_S，不在本文件重写数字）
+# 【各事件间隔】（P10：由 core/config.py 提供，键集对齐 engine.EVENT_INTERVALS_S）
+#   —— 本文件不重写数字，只做「配置 → 事件类型」的映射（见 _configured_intervals）
 #   小测 quiz      150s（2.5 分钟）
 #   月考 monthly   450s（7.5 分钟）
 #   期末 final     900s（15 分钟）
@@ -35,6 +36,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.core.config import get_settings
 from app.core.database import session_scope
 from app.core.db_guard import run_db_task
 from app.models.base import EventType
@@ -42,7 +44,6 @@ from app.models.event import ChannelEvent
 from app.models.news import News
 from app.services import broadcast, market
 from app.services.engine import (
-    BLACK_SWAN_CHECK_INTERVAL_S,
     EVENT_INTERVALS_S,
     EVENT_LABELS,
     event_symbol_count,
@@ -67,6 +68,77 @@ __all__ = [
 # 黑天鹅在 intervals 表之外单独处理（它是「按概率」而非「按间隔」触发）
 _BLACK_SWAN = "black_swan"
 
+# “间隔小于唤醒周期”的告警只打一次（进程级标记）。
+# 为什么必须限一次：这是配置问题，不是运行时故障 ——
+# 每 60 秒刷一行的日志会把真正的问题洗掉（本项目在其他模块也用了同样的「一次性告警」做法）。
+_small_interval_warned: bool = False
+
+
+# ===========================================================================
+# 配置 → 事件间隔（P10）
+# ===========================================================================
+def _scheduler_wake_interval_s() -> int:
+    """调度器的唤醒周期（秒）。
+
+    ⚠️ 必须**延迟导入**，不能在模块顶层 import：
+       tasks/scheduler.py 在顶层 `from app.tasks.event_task import run_event_check`，
+       若这里在顶层反向 import scheduler，就形成循环导入
+       （本项目在 ws/__init__.py 上已经踩过一次同类问题）。
+       放到函数内导入即可 —— 调用时两个模块都已加载完毕。
+    """
+    from app.tasks.scheduler import EVENT_CHECK_INTERVAL_S
+
+    return EVENT_CHECK_INTERVAL_S
+
+
+def _configured_intervals() -> Dict[str, int]:
+    """从 settings 组装「事件类型 → 间隔秒数」表。
+
+    设计要点（docs/08 的 A25/A26）：
+      · **键集**以 engine.EVENT_INTERVALS_S 为真源（那是引擎的结构定义，也是默认值）
+      · **数值**从 core/config.py 读，因此可用环境变量调
+      · 两边键集做逐键比对：以后在引擎里加了新事件类型却忘加配置，
+        会立刻在这里报错，而不是默默永不触发（那种 bug 极难发现）
+      · 每次调用都重读 get_settings()（进程级缓存，开销可忽略），
+        这样测试里 reset_settings_cache() 后能立即生效
+    """
+    global _small_interval_warned
+
+    settings = get_settings()
+
+    intervals: Dict[str, int] = {
+        "quiz": int(settings.QUIZ_INTERVAL_S),
+        "monthly": int(settings.MONTHLY_INTERVAL_S),
+        "final": int(settings.FINAL_INTERVAL_S),
+        "adaptive": int(settings.ADAPTIVE_INTERVAL_S),
+    }
+
+    # ---- 结构自检：键集必须与引擎声明完全一致 ----
+    if set(intervals) != set(EVENT_INTERVALS_S):
+        missing = set(EVENT_INTERVALS_S) - set(intervals)
+        extra = set(intervals) - set(EVENT_INTERVALS_S)
+        raise RuntimeError(
+            f"事件间隔配置与引擎声明不同步：缺配置 {sorted(missing)}，多配置 {sorted(extra)}"
+        )
+
+    # ---- 时效告警：间隔 < 唤醒周期 → 事件会晩触发（但不会漏）----
+    # 不报错是因为「晩几分钟」在玩法上可接受，且报错会让整个进程起不来、
+    # 代价远大于收益。但它一定是配置写错了，所以必须醒目地提示一次。
+    smallest = min(intervals.values())
+    wake_interval = _scheduler_wake_interval_s()
+    if smallest < wake_interval and not _small_interval_warned:
+        _small_interval_warned = True
+        logger.warning(
+            "事件间隔配置偏小：最小间隔 %ss 小于调度器唤醒周期 %ss，"
+            "事件不会漏触发，但最坏会晩 %ss 才生效。"
+            "若需准时，请把 QUIZ_INTERVAL_S 等调大，或同步调小 scheduler 的唤醒周期",
+            smallest,
+            wake_interval,
+            wake_interval,
+        )
+
+    return intervals
+
 
 # ===========================================================================
 # 调度状态
@@ -86,8 +158,12 @@ _state = _EventState()
 
 def reset_event_state() -> None:
     """重置调度状态（测试用、或频道/服务器重启后重新开始计时）。"""
-    global _state
+    global _state, _small_interval_warned
     _state = _EventState()
+    # 一次性告警标记也要重置：否则「第一个用例触发了告警」会导致
+    # 「后续断言 caplog 的用例收不到告警」—— 这类失败完全不指向真因
+    # （conftest 里已有针对其它一次性告警的同类夹具）。
+    _small_interval_warned = False
 
 
 # ===========================================================================
@@ -133,21 +209,31 @@ def _collect_due_events(now: int) -> Tuple[List[str], int, Optional[int]]:
     """
     due: List[str] = []
 
+    # P10：间隔从配置读（每次重新组装，因此改配置后下一轮即生效）
+    intervals = _configured_intervals()
+
     # ---- 1) 按固定间隔的事件 ----
-    for event_type, interval_s in EVENT_INTERVALS_S.items():
+    for event_type, interval_s in intervals.items():
         last = _state.last_fire.get(event_type)
         if last is None:
             continue  # 首次运行由调用方统一初始化，避免启动瞬间齐发
         if now - last >= interval_s * 1000:
             due.append(event_type)
 
-    # ---- 2) 黑天鹅：每 600s 掷一次 1% 的骰子，且 3600s 内最多一次 ----
+    # ---- 2) 黑天鹅：每 600s（可配）掷一次 1%（可配）的骰子，冷却期内最多一次 ----
+    settings = get_settings()
     check_at = _state.last_black_swan_check
     new_trigger = _state.last_black_swan_trigger
 
-    if now - check_at >= BLACK_SWAN_CHECK_INTERVAL_S * 1000:
+    if now - check_at >= int(settings.BLACKSWAN_CHECK_INTERVAL_S) * 1000:
         check_at = now
-        if roll_black_swan(_state.last_black_swan_trigger, now):
+        # 概率与冷却通过入参注入（引擎包不读配置，见 engine/events.py 说明）
+        if roll_black_swan(
+            _state.last_black_swan_trigger,
+            now,
+            prob=float(settings.BLACKSWAN_PROB),
+            cooldown_s=int(settings.BLACKSWAN_COOLDOWN_S),
+        ):
             due.append(_BLACK_SWAN)
             new_trigger = now
 
@@ -177,11 +263,17 @@ async def _run_event_check() -> Optional[EventOutcome]:
     # ---- 0) 首次运行：把各事件的「上次触发时间」对齐到现在 ----
     # 否则启动瞬间 now - 0 会远超所有间隔，导致小测/月考/期末/适应性同时齐发。
     if not _state.ready:
-        _state.last_fire = {event_type: now for event_type in EVENT_INTERVALS_S}
+        # 先把「本次生效的间隔表」取一份，用它初始化「上次触发时间」。
+        # 若直接用引擎默认值初始化，配置里的事件类型一旦与默认值不同，
+        # 就会出现「某些事件没有初始时间→永远不到点」。
+        intervals = _configured_intervals()
+        _state.last_fire = {event_type: now for event_type in intervals}
         _state.last_black_swan_check = now
         _state.last_black_swan_trigger = None
         _state.ready = True
-        logger.info("事件调度已初始化，各事件将于各自间隔后首次触发")
+        logger.info(
+            "事件调度已初始化，各事件将于各自间隔后首次触发（间隔配置：%s）", intervals
+        )
         return None
 
     # ---- 1) 收集到点事件 ----

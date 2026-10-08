@@ -45,6 +45,13 @@ class UserProfile(UserPublic):
     last_ip: Optional[str] = Field(default=None, description="最后登录 IP")
     reset_count: int = Field(description="账号重置次数（供成就系统统计）")
 
+    # 运营封禁标志（超级导演手动设置）。
+    # ★ 只放在 UserProfile（本人视角）而不放在 UserPublic：
+    #   「谁被封了」属于管理信息，不应在排行榜等公开接口上暴露给其他玩家。
+    #   与 frozen 的区别：frozen 是断线自动冻结（重连即解），
+    #   banned 需人工解封，前端提示文案也应不同。
+    banned: bool = Field(default=False, description="是否被封禁（超级导演手动设置）")
+
     # 便捷标记，供前端决定是否显示「导演控制台」入口
     is_director: bool = Field(default=False, description="是否为导演或超级导演")
     is_super_director: bool = Field(default=False, description="是否为超级导演")

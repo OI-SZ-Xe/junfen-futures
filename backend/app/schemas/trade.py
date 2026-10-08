@@ -28,6 +28,8 @@ __all__ = [
     "CloseResultOut",
     "CloseAllResponse",
     "LiquidationOut",
+    "LeverageTierOut",
+    "TradeRulesResponse",
 ]
 
 
@@ -201,3 +203,65 @@ def _ratio(value: Optional[Decimal]) -> Optional[float]:
     if value.is_infinite() or value.is_nan():
         return None
     return float(value)
+
+
+# ===========================================================================
+# 交易规则与杠杆档位（GET /api/trade/rules）
+# =========================================================================
+class LeverageTierOut(OrmModel):
+    """一个杠杆档位：纯资金达到 threshold 以上时，最高可用 max_leverage 倍。"""
+
+    threshold: Money = Field(description="该档位的纯资金下限（含）")
+    max_leverage: int = Field(description="该档位允许的最高杠杆倍数")
+
+
+class TradeRulesResponse(OrmModel):
+    """下单面板所需的全部规则参数与账户状态（**前端不自己算分级**）。
+
+    【为什么需要这个接口】
+      下单面板要做三件事，都需要「后端才知道」的数字：
+        1) 杠杆滑块的上限 —— 由**纯资金**按档位决定
+        2) 预估保证金与手续费 —— 需要费率
+        3) 展示规则说明（爆仓线、限价有效期、最小手数）
+      纯资金 = 余额 − 贷款本金 − 未还利息 − 浮盈，需要跨账户/贷款/持仓三个模块计算。
+
+    【为什么不让前端自己算】
+      「按纯资金分级」是一条**有单测覆盖的业务规则**（services/trade.LEVERAGE_TIERS）。
+      若前端再实现一遍，两边一旦不一致，就会出现「滑块让选 800 倍，但后端拒绝」
+      这种最难解释的现象。因此后端把结果直接算好送过来，前端只负责展示。
+
+    【为什么带 breakdown（balance/debt/floating_pnl）】
+      玩家的直觉是「我有 10 万，为什么只能用 100 倍」——因为他没看到贷款和浮盈。
+      把算式里的三个量都返回，UI 就能把「纯资金」的来历写清楚，
+      而不是让玩家面对一个无法解释的数字。
+    """
+
+    # ---- 账户状态（纯资金及其算式）----
+    pure_capital: Money = Field(
+        description="纯资金 = 余额 − 贷款本金 − 未还利息 − 浮盈；杠杆上限按它分档"
+    )
+    balance: Money = Field(description="账户余额（纯资金算式的第一项）")
+    total_debt: Money = Field(description="总欠款 = 剩余贷款本金 + 未付利息")
+    floating_pnl: Money = Field(
+        description="未平仓持仓的浮动盈亏合计（正为盈、负为亏）。"
+        "注意算式里是**减**浮盈：盈利视作不可再放大敞口的收益"
+    )
+
+    # ---- 杠杆 ----
+    leverage_min: int = Field(description="杠杆下限（恒为 0；0 表示不加杠杆=全额保证金）")
+    leverage_max: int = Field(description="当前纯资金允许的最高杠杆（按档位算出）")
+    leverage_tiers: List[LeverageTierOut] = Field(
+        default_factory=list,
+        description="完整档位表（按纯资金从高到低），前端可据此显示「下一档还差多少」",
+    )
+
+    # ---- 其它下单参数（前端预估与说明文案用）----
+    fee_rate: float = Field(description="手续费率（成交金额的比例），如 0.0001 = 0.01%")
+    maintenance_margin: float = Field(description="维持保证金率（爆仓线），如 0.005 = 0.5%")
+    min_quantity: Money = Field(description="最小下单手数（1 手 = 1 币）")
+    limit_order_ttl_s: int = Field(description="限价单有效期（秒），当前为 180（3 分钟）")
+    zero_leverage_effective: int = Field(
+        default=1,
+        description="杠杆填 0 时实际参与保证金计算的有效杠杆（= 1，即全额保证金）。"
+        "前端展示「0x（全额）」时可用它说明",
+    )

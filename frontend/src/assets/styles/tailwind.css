@@ -1,0 +1,24 @@
+/**
+ * 文件路径: frontend/src/assets/styles/tailwind.css
+ * 用途: Tailwind 指令的**唯一**入口（style engine 的入口文件）。
+ *
+ * 引入顺序（在 main.ts 里）：tailwind.css → global.css
+ * ------------------------------------------------------------------
+ *   · tailwind.css 先落地：preflight（base 层）+ 全部工具类
+ *   · global.css 后落地：主题变量 + 元素级基础样式
+ *   两者不冲突，因为 global.css 里只有「元素选择器」和自定义类名；
+ *   在 CSS 特异性上，Tailwind 的类工具（.text-up 等）永远高于元素选择器，
+ *   所以后加载的 global.css 不会把工具类盖掉。
+ *
+ * ⚠️ 三条 @tailwind 指令**只能出现在这一个文件里**。
+ *    若在 global.css 里再写一遍，同一份工具类会被生成两次
+ *    （产物体积接近翻倍，且 @layer 顺序容易错乱）。
+ *
+ * ⚠️ 本文件的 @layer 只在「确实需要 @apply / @screen」时才用。
+ *    跨文件使用 @apply 存在解析顺序上的坑（Tailwind 官方也提示过），
+ *    因此 global.css 刻意写成**纯 CSS**，不依赖 @layer / @apply。
+ */
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;

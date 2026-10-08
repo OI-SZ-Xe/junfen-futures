@@ -1,0 +1,40 @@
+/**
+ * 文件路径: frontend/src/stores/index.ts
+ * 用途: Pinia store 的统一出口。
+ *
+ * 说明
+ * ------------------------------------------------------------------
+ *   只导出**已实现**的 store（theme / user / game / symbol / market / position）。
+ *   脚手架里还有 market / position / channel / director / loan / achievement
+ *   等空文件，它们对应尚未实现的页面模块 —— 这里**刻意不导出**。
+ *
+ *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
+ *   但会给人「这个 store 已经可用」的假象，用到时才发现没有任何导出，
+ *   而报错位置指向 import 处、不指向定义处。等对应模块落地时在这里补一行即可。
+ *
+ *   附带好处：本文件相当于一份「哪些业务状态已就绪」的实时清单。
+ */
+
+export { useThemeStore } from './theme'
+export type { ResolvedTheme, ThemeMode } from './theme'
+
+export { useUserStore } from './user'
+
+export { useGameStore } from './game'
+export type {
+  AchievementNotice,
+  ActiveEvent,
+  LiquidationNotice,
+  NewsItem,
+} from './game'
+
+// 品种表（/api/symbols 的响应式封装，含缓存与兜底）
+export { useSymbolStore } from './symbol'
+
+// 行情（K 线历史缓存 + 实时分桶 + 客户端聚合兜底）
+export { useMarketStore } from './market'
+export { aggregateBars, type KLineStatus } from './market'
+
+// 持仓与订单（含交易规则 / 杠杆上限）
+export { usePositionStore } from './position'
+export type { LiquidationEvent } from './position'

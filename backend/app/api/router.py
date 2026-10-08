@@ -11,6 +11,8 @@
 #
 # 【已实现 / 未实现的模块】
 #   已实现（本文件包含）：
+#     symbols       品种表（公开，无认证）
+#     market        行情 K 线（公开，无认证）
 #     auth          认证
 #     trade         交易
 #     position      持仓与结算
@@ -19,30 +21,52 @@
 #     achievement   成就（查询 + 解锁判定已由 services/achievement 挂钩）
 #     channel       频道（创建 / 加入 / 详情 / 玩家列表 / 离开）
 #     director      导演控制台（改价 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态 / 踢人）
-#   未实现（脚手架文件仍为空，**故意不注册**）：
-#     admin.py      超级导演后台
-#   不注册空模块的原因：注册一个空模块会让 /docs 上出现一堆永远 404 的路径，
-#   反而比「暂时看不到」更让人困惑。等模块落地时在这里补一行即可。
+#     admin         超级导演后台（导演申请审批 / 用户封禁 / 审计日志 / 频道总览）
+#
+# 【注册顺序为什么把 admin 放最后】
+#   admin 的前缀是 /admin，与其它子路由（/auth、/trade ...）不冲突，
+#   顺序本身不影响匹配。这里按「玩家侧 → 导演侧 → 超管侧」
+#   的权限递进顺序排列，便于阅读与审查。
 
 from __future__ import annotations
 
 from fastapi import APIRouter
 
 from app.api import (
+    account,
     achievement,
+    admin,
     auth,
     channel,
     director,
     leaderboard,
     loan,
+    market,
     position,
+    symbols,
     trade,
 )
 
 api_router = APIRouter()
 
+# ---- 基础数据 ----
+# 品种表：**公开、无认证、无数据库访问**（纯静态配置）。
+# 放在最前注册：它是前端启动时最先需要的接口（比登录还早 —— 登录页就要显示品种名），
+# 挂在 auth 之前也符合「公开数据 → 需登录 → 需权限」的阅读顺序。
+api_router.include_router(symbols.router)
+
+# ---- 行情（K 线）----
+# 同样公开、不查数据库（Redis 只读）。
+# 挂在 symbols 之后、auth 之前：两者都是「无需登录的行情基础数据」。
+api_router.include_router(market.router)
+
 # ---- 认证 ----
 api_router.include_router(auth.router)
+
+# ---- 账号（重置 / 重新开始）----
+# 需要登录，走 CurrentUser 鉴权。
+# 放在 auth 之后：它是「需要知道你是谁」的接口，语义上属于玩家自己的资料域。
+api_router.include_router(account.router)
 
 # ---- 交易与持仓 ----
 api_router.include_router(trade.router)
@@ -61,5 +85,10 @@ api_router.include_router(achievement.router)
 # 这里保持「先玩家侧、后导演侧」的阅读顺序。
 api_router.include_router(channel.router)
 api_router.include_router(director.router)
+
+# ---- 超级导演后台（最末一级权限，放在最后注册）----
+# 注意：/admin/director/apply 是本模块里**唯一**的公开接口（申请人还没有账号），
+# 其余接口全部要求 super_director（见 api/admin.py 文件头说明）。
+api_router.include_router(admin.router)
 
 __all__ = ["api_router"]
