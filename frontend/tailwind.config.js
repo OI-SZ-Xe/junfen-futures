@@ -36,6 +36,28 @@ export default {
 
   theme: {
     extend: {
+      /**
+       * 断点（响应式布局用）。
+       *
+       * ★★ 为什么显式声明而不是用 Tailwind 默认值
+       *   本项目只有一个断点需求：**< 1024px 视为手机**（三栏 → 底部 Tab + 抽屉）。
+       *   而 Tailwind 默认的 `lg` 是 1024px（min-width），即 `lg:` 表示 ≥1024px。
+       *   为了与 `useMobileLayout.ts` 的 `max-width: 1023px` 严格对齐，
+       *   这里显式写出 `mobile` 作为 **max-width** 变体 ——
+       *   Tailwind v3 默认**没有** max-* 变体，因此必须自己声明。
+       *
+       * ⚠️ 两边必须一致（改这里就改 useMobileLayout.ts 的 MOBILE_BREAKPOINT_PX）：
+       *     `mobile:` = max-width 1023px   （手机）
+       *     `lg:`     = min-width 1024px   （桌面，Tailwind 默认）
+       *   两者互补且无缝隙、无重叠。
+       */
+      screens: {
+        // 手机（max-width 变体）：`mobile:hidden` = 手机上隐藏
+        mobile: { max: '1023px' },
+        // 保留并明确 desktop（与 lg 等价，语义更清晰）
+        desktop: '1024px',
+      },
+
       colors: {
         // =================================================================
         // 1) 语义令牌 → CSS 变量（随主题切换）
@@ -151,6 +173,36 @@ export default {
         card: '8px',
         modal: '12px',
         tag: '4px',
+      },
+
+      /**
+       * 触摸友好的最小尺寸（手机端）。
+       *
+       * ★ 44px 是 Apple HIG 与 Material Design 共同推荐的最小可点区域：
+       *   低于它，手指很容易点偏（尤其在下单/平仓这种不能点错的场景）。
+       *   本项目大部分按钮是 24~32px 高（桌面紧凑布局），
+       *   因此在手机端**必须**用 `min-h-touch` / `min-w-touch` 抬高。
+       */
+      spacing: {
+        touch: '44px',
+      },
+
+      /**
+       * 手机端的导航高度（底部 Tab 栏）。
+       * 单独命名是为了与「安全区域」配合：
+       *   内容区底部 padding 需要等于这个高度 + safe-area-inset-bottom，
+       *   否则最后一个列表项会被 Tab 栏盖住。
+       */
+      height: {
+        'mobile-nav': '56px',
+      },
+
+      /**
+       * 安全区域（刘海屏 / 虚拟 Home 指示条）。
+       * 用法：`pb-safe` 给底部留出系统手势区。
+       */
+      padding: {
+        safe: 'env(safe-area-inset-bottom, 0px)',
       },
 
       // UI 文档 2.5 阴影

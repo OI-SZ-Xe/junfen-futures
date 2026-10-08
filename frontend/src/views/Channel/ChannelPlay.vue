@@ -44,24 +44,27 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
 import KLineChart from '@/components/KLine/KLineChart.vue'
+import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
 import {
   CHANNEL_MODE_LABELS,
   CHANNEL_STATUS_LABELS,
-  directionTextClass,
   formatCompact,
-  formatPrice,
 } from '@/utils/format'
-import { useChannelStore, useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+import { useMobileLayout } from '@/composables/useMobileLayout'
+// ⚠️ 不再导入 useGameStore：行情列表已抽到 MarketList.vue，
+//    本页不再直接读行情 store（K 线图/下单面板各自内部读）。
+import { useChannelStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
 import type { OrderResult } from '@/types/model'
 
 const route = useRoute()
 const router = useRouter()
 
 const channelStore = useChannelStore()
-const gameStore = useGameStore()
 const positionStore = usePositionStore()
 const symbolStore = useSymbolStore()
 const userStore = useUserStore()
@@ -79,26 +82,40 @@ const initializing = ref(true)
 const loadFailed = ref(false)
 
 // ===========================================================================
+// 手机端布局（< 1024px）
+// ===========================================================================
+/**
+ * 断点与 tailwind.config.js 的 `mobile`、useMobileLayout.ts 共用同一个值。
+ *
+ * ★ `isDesktop` 用 v-if 而不是 CSS 隐藏：
+ *   K 线图与下单面板内部都有状态（图表实例、表单内容），
+ *   两套都挂载会产生两份实例与两份表单。理由与 Home.vue 一致。
+ */
+const { isMobile, isDesktop } = useMobileLayout((nowMobile) => {
+  if (!nowMobile) mobilePane.value = null
+})
+
+/** 手机端当前打开的抽屉（null = 正在看图） */
+const mobilePane = ref<MobilePane | null>(null)
+
+/** 底部导航点击（与 Home.vue 同一逻辑，保持两页交互一致） */
+function onMobileNav(pane: MobilePane): void {
+  if (pane === 'chart') {
+    mobilePane.value = null
+    return
+  }
+  mobilePane.value = mobilePane.value === pane ? null : pane
+}
+
+/** 手机端选中品种后关掉行情抽屉 */
+function onMobileSelect(code: string): void {
+  selectSymbol(code)
+  mobilePane.value = null
+}
+
+// ===========================================================================
 // 派生
 // ===========================================================================
-/** 行情列表行（频道价来自 game store —— 频道 tick 已被喂进同一条管道） */
-const rows = computed(() =>
-  symbolStore.items.map((item) => {
-    const price = gameStore.priceOf(item.code)
-    const direction = gameStore.directionOf(item.code)
-    // ⚠️ changePctOf 需要 initial（两个参数）—— 少传会编译报错
-    const changePct = gameStore.changePctOf(item.code, item.initial)
-    return {
-      code: item.code,
-      name: item.name,
-      price,
-      direction,
-      changePct,
-      hasPrice: price > 0,
-    }
-  }),
-)
-
 /** 频道信息 */
 const channel = computed(() => channelStore.current)
 
@@ -139,6 +156,16 @@ const tradeBlockedReason = computed(() => {
   }
   return null
 })
+
+/**
+ * 当前是否可以下单（给底部导航的「下单」项用）。
+ *
+ * ★ 为什么单独一个变量而不用 `!tradeBlockedReason`：
+ *   `tradeBlockedReason` 是 `string | null`，在模板里写 `!tradeBlockedReason`
+ *   虽然能用，但语义是「无原因」，而这里表达的是「允许」。
+ *   两者在「未来加了新的阻断条件但忘了写原因」时会分叉，因此显式声明更安全。
+ */
+const canTradeNow = computed(() => channelStore.canTrade && !channelStore.isSpectator)
 
 /** 频道排行榜（按权益，取前 10） */
 const ranking = computed(() => channelStore.rankingByEquity.slice(0, 10))
@@ -202,6 +229,17 @@ function onOrdered(result: OrderResult): void {
   }
   // 下单会改余额与持仓 → 刷新频道排行榜（别人也可能刚下过单）
   void channelStore.fetchPlayers()
+}
+
+/**
+ * 手机端下单完成：比 onOrdered 多做一件事 —— **关掉下单抽屉**。
+ *
+ * 与 Home.vue 的 onMobileOrdered 同一考虑：
+ * 下单后玩家要看持仓/看图，抽屉盖着什么都看不见。
+ */
+function onMobileOrdered(result: OrderResult): void {
+  onOrdered(result)
+  mobilePane.value = null
 }
 
 /** 离开频道（**会平掉本频道全部持仓**，因此确认框必须写清） */
@@ -341,50 +379,21 @@ function reconnect(): void {
         <span class="font-medium text-accent">📣 {{ channelStore.activeEvent.description }}</span>
       </div>
 
-      <!-- ================= 主体三栏 ================= -->
-      <div class="flex min-h-0 flex-1">
+      <!-- ================= 主体（桌面三栏 / 手机单栏） ================= -->
+      <!--
+        ★ 手机端不用「三栏压缩」而是换成单栏 + 底部抽屉：
+          375px 宽下三栏每栏只有 125px，K 线图会变成一条竖线。
+          详情见 views/Home.vue 里的同一处说明（两页保持一致的交互）。
+      -->
+      <div v-if="isDesktop" class="flex min-h-0 flex-1">
         <!-- ---------- 左：行情列表 ---------- -->
-        <aside class="flex w-market-list shrink-0 flex-col border-r border-border bg-bg-secondary">
-          <header class="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
-            <h2 class="text-title-sm text-text-primary">频道行情</h2>
-            <span
-              class="rounded-tag border px-1.5 py-0.5 text-[10px]"
-              :class="
-                channelStore.connectionState === 'open'
-                  ? 'border-up/40 text-up'
-                  : 'border-warning/40 text-warning'
-              "
-            >
-              {{ channelStore.connectionState === 'open' ? '实时' : '异常' }}
-            </span>
-          </header>
-
-          <ul class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-            <li
-              v-for="row in rows"
-              :key="row.code"
-              class="flex cursor-pointer items-center justify-between border-b border-border/50 px-3 py-2 transition-colors"
-              :class="row.code === selectedSymbol ? 'bg-accent/10' : ''"
-              @click="selectSymbol(row.code)"
-            >
-              <div class="min-w-0">
-                <div class="truncate-1 text-caption text-text-primary">{{ row.name }}</div>
-                <div class="text-[10px] text-text-disabled">{{ row.code }}</div>
-              </div>
-              <div class="text-right">
-                <div class="num-mono text-num-sm" :class="directionTextClass(row.direction)">
-                  {{ row.hasPrice ? formatPrice(row.price) : '—' }}
-                </div>
-                <div class="num-mono text-[11px]" :class="directionTextClass(row.direction)">
-                  <template v-if="row.changePct !== null">
-                    {{ row.direction > 0 ? '▲' : row.direction < 0 ? '▼' : '' }}
-                    {{ (row.changePct * 100).toFixed(2) }}%
-                  </template>
-                  <template v-else>—</template>
-                </div>
-              </div>
-            </li>
-          </ul>
+        <!--
+          行情列表复用 MarketList（手机端抽屉里是同一个组件）——
+          避免两份必须同步维护的行情列表。
+          is-channel：显示「频道 K 线没有进场前历史」的提示（本页必须告知）。
+        -->
+        <aside class="flex w-market-list shrink-0 flex-col border-r border-border">
+          <MarketList :selected="selectedSymbol" is-channel @select="selectSymbol" />
         </aside>
 
         <!-- ---------- 中：K 线 + 持仓 ---------- -->
@@ -417,7 +426,7 @@ function reconnect(): void {
           不能交易时用一层提示盖住面板，而不是让玩家填完单才被拒。
           注意：用相对定位容器包住，遮罩只覆盖面板区域，不影响其它布局。
         -->
-        <div class="relative hidden w-order-panel shrink-0 lg:flex">
+        <div class="relative flex w-order-panel shrink-0">
           <OrderPanel
             :default-symbol="selectedSymbol"
             class="flex w-full"
@@ -434,6 +443,45 @@ function reconnect(): void {
             <p class="text-caption leading-relaxed text-text-secondary">
               {{ tradeBlockedReason }}
             </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= 手机端主体（< 1024px） ================= -->
+      <!--
+        ★ 顺序：K 线 → （下方共用）频道排行 → 底部导航。
+          频道排行在手机上也保留：它是「谁在赢」的唯一常驻入口，
+          且只占 104px（可滚动），性价比比藏进抽屉高。
+      -->
+      <div v-if="isMobile" class="flex min-h-0 flex-1 flex-col">
+        <div class="min-h-0 flex-1">
+          <KLineChart :key="selectedSymbol" :symbol="selectedSymbol" />
+        </div>
+
+        <!-- 常驻精简摘要（手机上横向空间紧张，只放最关键的两个数） -->
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bg-secondary px-3 py-1.5"
+        >
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">余额</span>
+            <span
+              class="num-mono truncate-1 text-num-sm"
+              :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
+            >
+              {{ formatCompact(userStore.balance) }}
+            </span>
+          </div>
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">持仓</span>
+            <span class="num-mono truncate-1 text-num-sm text-text-primary">
+              {{ positionStore.positionCount }}
+            </span>
+          </div>
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">在线</span>
+            <span class="num-mono truncate-1 text-num-sm text-up">
+              {{ channelStore.onlineCount }}
+            </span>
           </div>
         </div>
       </div>
@@ -487,6 +535,59 @@ function reconnect(): void {
       </footer>
     </template>
 
+    <!-- ================= 手机端抽屉 + 底部导航 ================= -->
+    <!--
+      ⚠️ 这几个**必须放在 `v-if="initializing"` 的分支链外面**（用独立的 v-if="isMobile"），
+         否则在「加载中」或「加载失败」期间底部导航会消失 ——
+         而加载失败时玩家最需要的就是能离开或重试。
+    -->
+    <template v-if="isMobile && !initializing && !loadFailed">
+      <!-- 抽屉：行情 -->
+      <AppDrawer
+        :model-value="mobilePane === 'market'"
+        title="频道行情"
+        height="70vh"
+        @update:model-value="(open) => { if (!open && mobilePane === 'market') mobilePane = null }"
+      >
+        <MarketList :selected="selectedSymbol" is-channel @select="onMobileSelect" />
+      </AppDrawer>
+
+      <!-- 抽屉：下单 -->
+      <AppDrawer
+        :model-value="mobilePane === 'order'"
+        title="下单"
+        height="auto"
+        @update:model-value="(open) => { if (!open && mobilePane === 'order') mobilePane = null }"
+      >
+        <OrderPanel
+          :default-symbol="selectedSymbol"
+          class="block"
+          @update:symbol="selectedSymbol = $event"
+          @ordered="onMobileOrdered"
+        />
+      </AppDrawer>
+
+      <!-- 抽屉：持仓 -->
+      <AppDrawer
+        :model-value="mobilePane === 'positions'"
+        title="持仓"
+        height="70vh"
+        @update:model-value="(open) => { if (!open && mobilePane === 'positions') mobilePane = null }"
+      >
+        <div class="h-[60vh]">
+          <PositionList />
+        </div>
+      </AppDrawer>
+
+      <!-- 底部导航 -->
+      <MobileBottomNav
+        :open-pane="mobilePane"
+        :order-disabled="!canTradeNow"
+        :order-disabled-reason="tradeBlockedReason ?? '当前不可下单'"
+        @select="onMobileNav"
+      />
+    </template>
+
     <!-- ================= 行情中断遮罩 ================= -->
     <!--
       需求明确要求「断线时显示行情中断遮罩」。
@@ -496,7 +597,7 @@ function reconnect(): void {
     -->
     <div
       v-if="channelStore.showInterruptionMask && !initializing && !loadFailed"
-      class="absolute inset-0 z-[500] flex flex-col items-center justify-center gap-3 bg-bg-primary/85 backdrop-blur-sm"
+      class="absolute inset-0 z-[1000] flex flex-col items-center justify-center gap-3 bg-bg-primary/85 backdrop-blur-sm"
       role="alert"
     >
       <span class="text-3xl">📵</span>

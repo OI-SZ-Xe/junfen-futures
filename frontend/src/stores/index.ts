@@ -5,7 +5,7 @@
  * 说明
  * ------------------------------------------------------------------
  *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan /
- *   achievement / channel / director）。
+ *   achievement / channel / director / admin）。
  *   ⚠️ 未落地的 store **不导出** —— 见文件尾说明。
  *
  *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
@@ -54,3 +54,8 @@ export type { ChannelNewsItem } from './channel'
 // 导演控制台（价格 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态 / 踢人 / 日志）
 // ★ 它持有「敏感操作密码窗口」（10 分钟、内存态），见 stores/director.ts 文件头。
 export { useDirectorStore, PASSWORD_WINDOW_MS } from './director'
+
+// 超级导演后台（导演申请审批 / 用户管理 / 审计日志 / 频道总览）
+// ⚠️ 它的用户列表**状态筛选是前端筛选**，局限见 stores/admin.ts 文件头。
+export { useAdminStore } from './admin'
+export type { UserStatusFilter } from './admin'

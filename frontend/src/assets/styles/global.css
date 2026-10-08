@@ -184,3 +184,122 @@ body {
    另一个常见坑：Tailwind 的 `max-width: 100%` 会影响 Element Plus 的
    el-image / el-avatar，如遇图片被压扁，给对应元素加 `max-w-none`。
    ========================================================================== */
+
+/* ==========================================================================
+   手机端适配（< 1024px）
+   --------------------------------------------------------------------------
+   断点与 `composables/useMobileLayout.ts` 的 MOBILE_BREAKPOINT_PX 严格一致（
+   改一处就要改另一处）。这里只做**语义令牌无法表达**的几件事：
+     1) 基础字号略调（手机上手眼距离近，同尺寸字会显得更小）
+     2) 触摸友好的最小可点区域（44px，见 tailwind.config.js 的说明）
+     3) 安全区域（刘海屏 / 虚拟 Home 条）
+     4) 阻止 iOS 上「双击缩放」与「点击高亮」带来的廉价感
+   布局层面的三栏 → 底部 Tab + 抽屉由各页面自己用 class 控制（
+   因为「哪一栏在手机上怎么摆」是页面级决定，不该写成全局样式）。
+   ========================================================================== */
+
+/* ---- 1) 手机端基础字号 ---- */
+@media (max-width: 1023px) {
+  /*
+    为什么要把 html 根字号调小：
+    本项目字号令牌（text-body 14px 等）是**固定 px**，不随根字号变化。
+    真正需要调整的是「默认字号」——浏览器对 16px 以下输入框会**自动放大**
+    （iOS Safari 的经典行为：输入框字号 < 16px 时聚焦会缩放整页）。
+    因此这里把输入类元素在手机端抬到 16px，从根上避免缩放跳屏。
+  */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  /*
+    数字令牌在手机上适当缩小：
+    32px 的 num-lg 在 375px 宽的屏幕上会让「当前价」溢出。
+    用 CSS 变量覆盖而不是改 tailwind.config：
+    桌面端保持设计稿尺寸，只影响窄屏。
+  */
+  body {
+    --mobile-scale: 0.9;
+  }
+}
+
+/* ---- 2) 触摸友好的最小可点区域（44px） ---- */
+/*
+  ★ Apple HIG 与 Material Design 都推荐 44px 作为最小可点区域。
+    低于它，手指很容易点偏 —— 而本项目里「点偏」的代价很高
+    （平仓、强平、插针都是不可逆操作）。
+
+  ⚠️ 为什么用 `min-height` 而不是 `height`：
+     很多按钮的内容高度本来就不小（带图标/双向文字），
+     强制 height 会把它们压扁；min-height 只在过小时生效。
+  ⚠️ 为什么限定在 media query 里：桌面端鼠标的精确度高，
+     44px 的按钮会让行情列表只能显示几行，浪费屏幕。
+*/
+@media (max-width: 1023px) {
+  /* 只针对「真正的操作按钮」，不包括纯展示的 tag/badge */
+  button:not(.no-touch-target),
+  [role='button']:not(.no-touch-target),
+  a.btn-link {
+    min-height: 44px;
+  }
+
+  /* 行内的小按钮（表格操作列）用 min-width 保证横向也能点中 */
+  .touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* ---- 3) 安全区域 ---- */
+/*
+  刘海屏与虚拟 Home 指示条会遮住贴边的元素。
+  env() 在不支持的环境下会回退到第二个参数（0px），因此不需要 @supports 包裹。
+*/
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* 底部固定导航：内容区要预留出它的高度 + 安全区，否则最后一项被盖住 */
+.mobile-nav-offset {
+  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+}
+
+/* ---- 4) 移动端手感细节 ---- */
+@media (max-width: 1023px) {
+  /*
+    去掉 iOS 点击时的灰色高亮框。
+    默认的 -webkit-tap-highlight-color 是一个半透明黑块，
+    在本项目的深色主题上看起来像「渲染故障」。
+    但**不能完全去掉反馈** —— 用细边框色的高亮代替（:active 态）。
+  */
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /*
+    阻止双击缩放。
+    ⚠️ 仅对**可点元素**生效，不能全局 touch-action: manipulation ——
+       那会让抽屉的 pointer 拖动与列表滚动都失效。
+  */
+  button,
+  [role='button'],
+  a {
+    touch-action: manipulation;
+  }
+
+  /* 抽屉内的滚动要「不传染」给背景（overscroll-contain 的兜底） */
+  .overscroll-contain {
+    overscroll-behavior: contain;
+  }
+}
+
+/*
+  大触屏（平板）也当作窄屏处理时，需要让抽屉更宽一点：
+  375px 手机的抽屉宽度无所谓（已经 100%），但平板会显得过宽。
+  当前抽屉是全宽设计，无需处理 —— 保留此注释说明「已考虑过」。
+*/

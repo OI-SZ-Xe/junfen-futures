@@ -32,13 +32,15 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import LoanPanel from '@/components/Loan/LoanPanel.vue'
-import { useChannelStore, usePositionStore, useUserStore } from '@/stores'
+import { useAdminStore, useChannelStore, usePositionStore, useUserStore } from '@/stores'
+import { useMobileLayout } from '@/composables/useMobileLayout'
 import { formatCompact } from '@/utils/format'
 
 const route = useRoute()
 const userStore = useUserStore()
 const positionStore = usePositionStore()
 const channelStore = useChannelStore()
+const adminStore = useAdminStore()
 
 /** 本地存储键（记住收起状态） */
 const COLLAPSE_KEY = 'sidebar:collapsed'
@@ -74,6 +76,19 @@ const directorNavItems: NavItem[] = [
   { name: 'director-home', label: '导演控制台', icon: '🎬', match: '/director' },
 ]
 
+/**
+ * 超级导演专属导航（仅超管可见）。
+ *
+ * ⚠️ 与导演导航分开两组，因为它们的**权限要求不同**：
+ *    `/director`  → roles: ['director', 'super_director']
+ *    `/admin`     → roles: ['super_director']
+ * 导演**不能**进后台（后台能封禁任意账号、审批导演申请）。
+ * 若合成一组，普通导演会看到一个点进去就被守卫退回首页的入口。
+ */
+const superDirectorNavItems: NavItem[] = [
+  { name: 'admin', label: '超级后台', icon: '🛡️', match: '/admin' },
+]
+
 /** 当前是否在某导航项下（高亮用） */
 function isActive(item: NavItem): boolean {
   if (item.match === '/') {
@@ -86,11 +101,43 @@ function isActive(item: NavItem): boolean {
 /** 是否显示导演导航 */
 const showDirectorNav = computed(() => userStore.isDirector)
 
-/** 是否显示侧边栏（已登录 + 非 blank 布局） */
+/** 是否显示超级导演导航（仅超管，见上方说明） */
+const showSuperDirectorNav = computed(() => userStore.isSuperDirector)
+
+/**
+ * 待审批的导演申请数量（角标）。
+ *
+ * ★ 这里是 AppSidebar 唯一会发请求的地方 —— 值不值得？
+ *   值得：导演申请是后台里**唯一需要主动处理**的任务。
+ *   没有角标的话，超级导演必须点进后台才知道有人申请了。
+ *   ⚠️ 只在超管登录时才拉（普通玩家不会触发这个请求，因此不影响其他人）。
+ */
+const pendingApplications = computed(() => adminStore.pendingCount)
+
+/** 侧边栏挂载后拉一次待审批数量 */
+onMounted(() => {
+  if (showSuperDirectorNav.value) {
+    void adminStore.fetchPendingCount()
+  }
+})
+
+/** 是否显示侧边栏（已登录 + 非 blank 布局 + **桌面宽度**） */
 const visible = computed(
-  () => userStore.isLoggedIn && route.meta.layout !== 'blank',
+  () => userStore.isLoggedIn && route.meta.layout !== 'blank' && isDesktop.value,
 )
 
+/**
+ * 手机端（< 1024px）隐藏侧边栏。
+ *
+ * ★ 为什么必须隐藏：
+ *   375px 宽的屏幕上侧边栏（展开时约 200px）会占掉一半以上，
+ *   剩下的内容区根本没法看行情/下单。
+ *   导航改由底部导航栏（MobileBottomNav）与顶栏承担。
+ *
+ * ⚠️ 这是**纯布局切换**，不是权限：手机端用户仍然能通过底部导航
+ *    与顶栏进入各个页面（路由与守卫完全不变）。
+ */
+const { isDesktop } = useMobileLayout()
 /** 徽标：持仓笔数（给「持仓」项一个数字提示，比纯文字更有信息量） */
 const positionBadge = computed(() =>
   positionStore.positionCount > 0 ? positionStore.positionCount : null,
@@ -184,6 +231,36 @@ watch(
       >
         <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
         <span v-if="!collapsed" class="truncate-1">{{ item.label }}</span>
+      </router-link>
+    </nav>
+
+    <!-- ================= 超级导演导航（仅超管可见） ================= -->
+    <nav v-if="showSuperDirectorNav" class="flex flex-col gap-0.5 px-1.5 pb-1.5">
+      <div v-if="!collapsed" class="px-2 pb-0.5 pt-1.5 text-[10px] text-text-disabled">
+        管理
+      </div>
+      <router-link
+        v-for="item in superDirectorNavItems"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
+        :class="
+          isActive(item)
+            ? 'bg-danger/15 font-medium text-danger'
+            : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+        "
+        :title="collapsed ? item.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
+        <span v-if="!collapsed" class="truncate-1">{{ item.label }}</span>
+        <!-- 待审批角标：后台里唯一需要主动处理的任务 -->
+        <span
+          v-if="pendingApplications > 0"
+          class="num-mono ml-auto rounded-tag border border-warning/50 px-1 text-[9px] text-warning"
+          :title="`${pendingApplications} 个导演申请待审批`"
+        >
+          {{ pendingApplications }}
+        </span>
       </router-link>
     </nav>
 

@@ -23,8 +23,9 @@ export * from './achievement'
 export * from './leaderboard'
 export * from './channel'
 export * from './director'
+export * from './admin'
 
-// ⚠️ 现在 api/ 下已无空文件（channel / director 本轮都落地了）。
+// ⚠️ 现在 api/ 下已无空文件（本轮 admin.ts 也落地了）（channel / director 本轮都落地了）。
 //    今后新增模块时仍应遵循同一条纪律：**没实现就不要导出** ——
 //    对空文件 `export *` 编译能过，但会给人「已可用」的假象，
 //    而报错位置会指向 import 处而不是定义处。

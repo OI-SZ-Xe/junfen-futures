@@ -100,6 +100,14 @@ export const ERROR_CODES = {
   CHANNEL_NOT_FOUND: 'CHANNEL_NOT_FOUND',
   CHANNEL_JOIN_FAILED: 'CHANNEL_JOIN_FAILED',
   CHANNEL_KICKED: 'CHANNEL_KICKED',
+  /** 导演申请不存在（超管后台审批时可能已被其他管理员处理） */
+  DIRECTOR_APPLICATION_NOT_FOUND: 'DIRECTOR_APPLICATION_NOT_FOUND',
+  /**
+   * 禁止对自己操作（后台封禁自己）。
+   * ⚠️ 超级导演全系统唯一 —— 封了自己就再没人能解封。
+   *    因此这个码的提示文案必须讲清后果，不能笼统说「无权限」。
+   */
+  SELF_OPERATION_FORBIDDEN: 'SELF_OPERATION_FORBIDDEN',
   /** 运营封禁（与断线冻结 FORBIDDEN 区分，提示文案不同） */
   USER_BANNED: 'USER_BANNED',
   INTERNAL_ERROR: 'INTERNAL_ERROR',

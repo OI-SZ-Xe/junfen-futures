@@ -9,6 +9,7 @@ declare module 'vue' {
   export interface GlobalComponents {
     AchievementList: typeof import('./src/components/Achievement/AchievementList.vue')['default']
     AchievementToast: typeof import('./src/components/Achievement/AchievementToast.vue')['default']
+    AppDrawer: typeof import('./src/components/common/AppDrawer.vue')['default']
     AppFooter: typeof import('./src/components/common/AppFooter.vue')['default']
     AppHeader: typeof import('./src/components/common/AppHeader.vue')['default']
     AppSidebar: typeof import('./src/components/common/AppSidebar.vue')['default']
@@ -31,6 +32,8 @@ declare module 'vue' {
     LiquidationModal: typeof import('./src/components/Liquidation/LiquidationModal.vue')['default']
     Loading: typeof import('./src/components/common/Loading.vue')['default']
     LoanPanel: typeof import('./src/components/Loan/LoanPanel.vue')['default']
+    MarketList: typeof import('./src/components/Market/MarketList.vue')['default']
+    MobileBottomNav: typeof import('./src/components/common/MobileBottomNav.vue')['default']
     NewsTicker: typeof import('./src/components/News/NewsTicker.vue')['default']
     OperationPanel: typeof import('./src/components/Director/OperationPanel.vue')['default']
     OrderPanel: typeof import('./src/components/OrderPanel/OrderPanel.vue')['default']

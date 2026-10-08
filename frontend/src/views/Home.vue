@@ -26,18 +26,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
 import KLineChart from '@/components/KLine/KLineChart.vue'
+import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
-import {
-  directionArrow,
-  directionTextClass,
-  formatMoney,
-  formatPercent,
-  formatPrice,
-  formatSignedPercent,
-} from '@/utils/format'
+import { formatMoney, formatPercent } from '@/utils/format'
 import { assessMarginRatio, riskTextClass } from '@/utils/risk'
+import { useMobileLayout } from '@/composables/useMobileLayout'
 import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
 import type { OrderResult } from '@/types/model'
 
@@ -55,10 +52,12 @@ const symbolStore = useSymbolStore()
  */
 const selectedSymbol = ref('MAT')
 
-/** 选中品种的展示名（取不到就原样显示代码，不显示 undefined） */
-const selectedName = computed(() => symbolStore.nameOf(selectedSymbol.value))
-
-/** 点击行情列表切换 K 线品种 */
+/**
+ * 点击行情列表切换 K 线品种。
+ *
+ * ⚠️ `selectedName`（选中品种的展示名）已随行情列表一起抽到
+ *    `components/Market/MarketList.vue` —— 本页不再需要它。
+ */
 function selectSymbol(code: string): void {
   selectedSymbol.value = code
 }
@@ -80,9 +79,68 @@ function onOrdered(result: OrderResult): void {
   }
 }
 
+/**
+ * 手机端下单完成：比 onOrdered 多做一件事 —— **关掉下单抽屉**。
+ *
+ * ★ 为什么要关：
+ *   下单成功后玩家的下一个动作是「看持仓」或「看图」，而不是继续填单。
+ *   抽屉盖着什么都看不见；不自动关的话玩家得自己发现需要手动关。
+ */
+function onMobileOrdered(result: OrderResult): void {
+  onOrdered(result)
+  mobilePane.value = null
+}
+
 // ===========================================================================
 // 账户摘要（全部来自 position store 的权威值，不在前端重算）
 // =========================================================================
+/**
+ * 手机端布局（< 1024px）。
+ *
+ * ★ 断点与 tailwind.config.js 的 `mobile`（max-width 1023px）严格对齐，
+ *   与 useMobileLayout.ts 共用同一个值 —— 一处定义，三处消费。
+ *
+ * ★ `isDesktop` 用 v-if 而不是 CSS 隐藏：
+ *   K 线图与下单面板内部都有状态（lightweight-charts 实例、表单内容）。
+ *   若两套布局都挂载、只靠 CSS 隐掉一套，就会出现
+ *   **两份图表实例**（内存 + 重复的价格更新）与**两份下单表单**（内容不同步）。
+ *   v-if 保证任何时刻只有一套存在。
+ *   代价：跨越断点时会重建组件（毫秒级，可接受）。
+ */
+const { isMobile, isDesktop } = useMobileLayout((nowMobile) => {
+  // 切到桌面布局时把抽屉关掉 ——
+  // 否则会留一个 width: 100%（含桌面宽度）的抽屉盖在上面，而底部导航已消失。
+  if (!nowMobile) mobilePane.value = null
+})
+
+/**
+ * 手机端当前打开的抽屉（null = 正在看图，见 MobileBottomNav 说明 2）。
+ *
+ * ★ 只用一个 ref 而不是四个布尔：
+ *   四个布尔允许同时为 true（两个抽屉叠在一起），
+ *   而“当前在哪个面板”本来就是一个互斥的状态。
+ */
+const mobilePane = ref<MobilePane | null>(null)
+
+/** 底部导航点击 */
+function onMobileNav(pane: MobilePane): void {
+  if (pane === 'chart') {
+    // 「图表」= 关闭抽屉，回到背景的 K 线图
+    mobilePane.value = null
+    return
+  }
+  // 再点一次已打开的面板 → 关闭（切来切去时很自然）
+  mobilePane.value = mobilePane.value === pane ? null : pane
+}
+
+/** 手机端选中品种后关掉行情抽屉（否则看不到图已经切了） */
+function onMobileSelect(code: string): void {
+  selectSymbol(code)
+  mobilePane.value = null
+}
+// ===========================================================================
+// 账户摘要（全部来自 position store 的权威值，不在前端重算）
+// ===========================================================================
 /** 账户余额（可能为负 = 资不抵债，即「上天台」的状态） */
 const balance = computed(() => positionStore.balance)
 
@@ -98,50 +156,6 @@ const marginRatio = computed(() => positionStore.marginRatio)
 /** 账户级风险等级（进度条/着色用） */
 const accountRisk = computed(() =>
   assessMarginRatio(positionStore.marginRatio, positionStore.maintenanceMargin),
-)
-
-/**
- * 连接状态徽标的展示信息。
- *
- * 「行情中断」是需求指定的文案：连接还在但 tick 断了 —— 这比彻底断开更危险，
- * 因为界面上价格是静止的，玩家会以为「行情就是这个价」。
- */
-const statusBadge = computed(() => {
-  const state = gameStore.connectionState
-  if (state === 'stalled') {
-    return { text: '行情中断', cls: 'bg-danger/10 text-danger border-danger/40' }
-  }
-  if (state === 'open') {
-    return { text: '实时行情', cls: 'bg-down/10 text-down border-down/40' }
-  }
-  if (state === 'connecting') {
-    return { text: '连接中…', cls: 'bg-bg-tertiary text-text-secondary border-border' }
-  }
-  if (state === 'reconnecting') {
-    return { text: '重连中…', cls: 'bg-warning/10 text-warning border-warning/40' }
-  }
-  if (state === 'failed') {
-    return { text: '连接失败', cls: 'bg-danger/10 text-danger border-danger/40' }
-  }
-  return { text: '未连接', cls: 'bg-bg-tertiary text-text-secondary border-border' }
-})
-
-/** 已拿到行情的品种才显示价格；未拿到时显示「—」而不是 0 */
-const rows = computed(() =>
-  symbolStore.items.map((symbol) => {
-    const price = gameStore.priceOf(symbol.code)
-    const direction = gameStore.directionOf(symbol.code)
-    const changePct = gameStore.changePctOf(symbol.code, symbol.initial)
-    return {
-      ...symbol,
-      price,
-      direction,
-      changePct,
-      hasPrice: price > 0,
-      // 吃分红的品种（3 个班级 + 体育）打个「息」标记
-      paysDividend: symbolStore.isDividend(symbol.code),
-    }
-  }),
 )
 
 onMounted(() => {
@@ -192,88 +206,19 @@ onMounted(() => {
       </span>
     </div>
 
-    <!-- ================= 主体三栏（UI 文档 6.1） ================= -->
-    <div class="flex min-h-0 flex-1">
+    <!-- ================= 主体（桌面三栏 / 手机单栏） ================= -->
+    <!--
+      ★ 用 v-if 而不是 CSS 隐藏（见 script 里 isMobile 的说明）：
+        否则会同时产生两份 K 线图实例与两份下单表单。
+    -->
+    <div v-if="isDesktop" class="flex min-h-0 flex-1">
       <!-- ---------- 左：行情列表（240px） ---------- -->
-      <aside
-        class="flex w-market-list shrink-0 flex-col border-r border-border bg-bg-secondary"
-      >
-        <header
-          class="flex h-9 shrink-0 items-center justify-between border-b border-border px-3"
-        >
-          <h2 class="text-title-sm text-text-primary">行情</h2>
-          <span
-            class="rounded-tag border px-1.5 py-0.5 text-[11px]"
-            :class="statusBadge.cls"
-          >
-            {{ statusBadge.text }}
-          </span>
-        </header>
-
-        <!-- 选中提示：避免「点了行情列表却不知道 K 线在看哪个品种」 -->
-        <div
-          class="flex h-6 shrink-0 items-center gap-1 border-b border-border px-3 text-[11px] text-text-secondary"
-        >
-          <span>图表</span>
-          <span class="text-accent">{{ selectedName }}</span>
-          <span class="text-text-disabled">（点击左列切换）</span>
-        </div>
-
-        <ul class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-          <li
-            v-for="row in rows"
-            :key="row.code"
-            class="flex cursor-pointer items-center justify-between border-b border-border/50 px-3 py-2 transition-colors duration-500"
-            :class="[
-              row.direction > 0 ? 'bg-up-bg' : row.direction < 0 ? 'bg-down-bg' : 'bg-transparent',
-              // 选中态：内描一圈强调色，一眼看出 K 线图在看哪个品种
-              selectedSymbol === row.code ? 'ring-1 ring-inset ring-accent/60' : '',
-            ]"
-            :title="`查看 ${row.name} 的 K 线`"
-            @click="selectSymbol(row.code)"
-          >
-            <div class="min-w-0">
-              <div class="truncate-1 text-body text-text-primary">
-                {{ row.name }}
-                <!-- 吃分红的品种打个标记：科目不吃分红，班级与体育吃（文字版 5.7/9.2） -->
-                <span
-                  v-if="row.paysDividend"
-                  class="ml-1 text-[10px] text-accent"
-                  title="该品种派发分红"
-                >
-                  息
-                </span>
-              </div>
-              <div class="num-mono text-[11px] text-text-disabled">
-                {{ row.code }}
-                <!-- 隐含均分：科目 = 价格 × 10；班级显示为登记的平均总分（仅展示） -->
-                <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
-                  · 均 {{ row.impliedAverage }}
-                </span>
-              </div>
-            </div>
-
-            <div class="text-right">
-              <!-- 价格：等宽字体，保证跳动时不左右晃 -->
-              <div
-                class="num-mono text-num-sm"
-                :class="directionTextClass(row.direction)"
-              >
-                {{ row.hasPrice ? formatPrice(row.price) : '—' }}
-              </div>
-              <div
-                class="num-mono text-[11px]"
-                :class="directionTextClass(row.direction)"
-              >
-                <template v-if="row.changePct !== null">
-                  {{ directionArrow(row.direction) }}
-                  {{ formatSignedPercent(row.changePct) }}
-                </template>
-                <template v-else>—</template>
-              </div>
-            </div>
-          </li>
-        </ul>
+      <!--
+        行情列表已抽成 MarketList 组件（手机端抽屉里渲染的是**同一个组件**）——
+        避免出现两份必须同步维护的行情列表。抽出的理由见该组件文件头。
+      -->
+      <aside class="flex w-market-list shrink-0 flex-col border-r border-border">
+        <MarketList :selected="selectedSymbol" @select="selectSymbol" />
       </aside>
 
       <!-- ---------- 中：K 线图 + 持仓列表 + 账户摘要 ---------- -->
@@ -353,10 +298,102 @@ onMounted(() => {
       -->
       <OrderPanel
         :default-symbol="selectedSymbol"
-        class="hidden w-order-panel shrink-0 lg:flex"
+        class="w-order-panel shrink-0"
         @update:symbol="selectedSymbol = $event"
         @ordered="onOrdered"
       />
+    </div>
+
+    <!-- ================= 手机端（< 1024px）：单栏 + 底部抽屉 ================= -->
+    <!--
+      ★ 设计：主体**永远是 K 线图**，行情/下单/持仓是盖在它上面的抽屉。
+        见 MobileBottomNav 说明 2（点「图表」= 关闭抽屉）。
+      ★ 为什么不在手机上也放一个持仓列表：
+        375px 宽下「K线 + 持仓」上下分栏会把 K 线压到只剩 200px 高，
+        而 K 线是这一页的主信息。持仓改从底部导航进入（带笔数徽标）。
+    -->
+    <div v-if="isMobile" class="mobile-nav-offset flex min-h-0 flex-1 flex-col">
+        <!-- K 线：:key 换品种重建（与桌面端同一理由，见上方注释） -->
+        <div class="min-h-0 flex-1">
+          <KLineChart :key="selectedSymbol" :symbol="selectedSymbol" />
+        </div>
+
+        <!--
+          手机端常驻的**精简**摘要条（只有两个最关键的数）。
+          ⚠️ 它不是桌面那张 4 格摘要的复制品 —— 而是针对窄屏重排的
+             独立呈现（一行为两个数，不换行）：
+             · 手机上横向空间紧张，4 格会挤成每个 90px，数字看不清；
+             · 但完全不放也不行 —— 「我有多少钱」是交易时最需要随时可见的。
+        -->
+        <div class="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bg-secondary px-3 py-1.5">
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">余额</span>
+            <span
+              class="num-mono truncate-1 text-num-sm"
+              :class="(balance ?? 0) < 0 ? 'text-danger' : 'text-text-primary'"
+            >
+              {{ balance === null ? '—' : formatMoney(balance) }}
+            </span>
+          </div>
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">权益</span>
+            <span class="num-mono truncate-1 text-num-sm text-text-primary">
+              {{ accountEquity === null ? '—' : formatMoney(accountEquity) }}
+            </span>
+          </div>
+          <div class="flex min-w-0 items-baseline gap-1.5">
+            <span class="shrink-0 text-[10px] text-text-secondary">保证金率</span>
+            <span class="num-mono truncate-1 text-num-sm" :class="riskTextClass(accountRisk.level)">
+              {{ marginRatio === null ? '无持仓' : formatPercent(marginRatio * 100) }}
+            </span>
+          </div>
+        </div>
+
+      <!-- ---------- 抽屉：行情 ---------- -->
+      <!--
+        ⚠️ 抽屉与底部导航都**在** `v-if="isMobile"` 这个 div 内部：
+           MobileBottomNav 用的是 `position: fixed`，若放在外面，
+           桌面端也会看到一条底部导航栏（而移动端布局根本不存在）。
+        ⚠️ 它们用 Teleport 渲染到 body，所以放在这个 div 里不影响定位。
+      -->
+      <AppDrawer
+        :model-value="mobilePane === 'market'"
+        title="行情"
+        height="70vh"
+        @update:model-value="(open) => { if (!open && mobilePane === 'market') mobilePane = null }"
+      >
+        <MarketList :selected="selectedSymbol" @select="onMobileSelect" />
+      </AppDrawer>
+
+      <!-- ---------- 抽屉：下单 ---------- -->
+      <AppDrawer
+        :model-value="mobilePane === 'order'"
+        title="下单"
+        height="auto"
+        @update:model-value="(open) => { if (!open && mobilePane === 'order') mobilePane = null }"
+      >
+        <OrderPanel
+          :default-symbol="selectedSymbol"
+          class="block"
+          @update:symbol="selectedSymbol = $event"
+          @ordered="onMobileOrdered"
+        />
+      </AppDrawer>
+
+      <!-- ---------- 抽屉：持仓 ---------- -->
+      <AppDrawer
+        :model-value="mobilePane === 'positions'"
+        title="持仓与账目"
+        height="70vh"
+        @update:model-value="(open) => { if (!open && mobilePane === 'positions') mobilePane = null }"
+      >
+        <div class="h-[60vh]">
+          <PositionList />
+        </div>
+      </AppDrawer>
+
+      <!-- ---------- 底部导航 ---------- -->
+      <MobileBottomNav :open-pane="mobilePane" @select="onMobileNav" />
     </div>
   </div>
 </template>
