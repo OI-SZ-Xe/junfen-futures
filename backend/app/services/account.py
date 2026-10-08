@@ -25,7 +25,16 @@
 #   ✅ 结清：未还贷款（否则一重开就欠钱，玩家无法开始）
 #   ✅ 解冻：frozen → False（断线冻结是会话状态，不是处罚）
 #   ❌ **不动 banned**（运营封禁）—— 理由见下
+#   ❌ 不清成就（user_achievements 与结算单一样保留）
 #   ❌ 不删结算单 / 成交记录（玩家的历史战绩要留着，成就也要用）
+#
+# 【前挑条件：随时可重置，仅 banned 例外】（本步由用户确认后变更）
+#   旧规则是「必须资不抵债才能重置」。虽然它能防止「重置当成撤销键」，
+#   但用户指出了一个更根本的问题：**它会诱导玩家为了重开而故意爆仓** ——
+#   而本项目的教育目的正是「看清杠杆的后果」，
+#   一条规则反过来鼓励玩家去爆仓，属于方向性错误。
+#   而且用户最初的需求写的就是「随时可重置，会清空排行榜/资金/负债，但不清成就」。
+#   因此现在的门槛是：只要没被封禁就能重置（详见 can_reset）。
 #
 # 【为什么绝对不能在重置时清掉 banned（安全）】
 #   与 users 模型把 frozen / banned 拆开是**同一个原因**（见 models/user.py 文件头）：
@@ -33,6 +42,16 @@
 #   如果重置顺手把 banned 也清掉，那么被超级导演封禁的玩家
 #   只要去点一下「重新开始」就解封了 —— 封禁形同虚设。
 #   因此这里显式**只**重置 frozen，并把这条约束写进测试。
+#
+# 【已知数据缺口：重置无法清空「盈利榜」】（本步发现，未修，如实记录）
+#   用户需求写的是「重置会清空排行榜」，但实际只能清空**资金榜**：
+#     · 资金榜 = users.balance → 重置后回到 100000，名次确实归零
+#     · 盈利榜 = Σ(settlements.pnl − settlements.fee)（见 services/leaderboard.py）
+#       而本函数**刻意保留结算单**（成就与战绩统计需要它们）
+#       → 重置后盈利榜纹丝不动，玩家会预期「我重开了怎么榜上还有我」
+#   要彻底修复需要引入「统计基准时刻」（如 users.stats_reset_at，
+#   盈利榜只统计它之后的结算单），属 schema 变更 + 排行榜查询改造，
+#   已登记为 docs/08 的待确认项，不在此处静默改变行为。
 
 from __future__ import annotations
 
@@ -108,40 +127,50 @@ class ResetResult:
 def can_reset(user: User) -> bool:
     """当前是否允许重置。
 
-    条件是「已资不抵债」：余额为负（爆仓到欠钱）。
+    **规则（用户已确认）：随时可重置，唯一例外是已被运营封禁。**
+
+    为什么不再要求「资不抵债」（旧规则已废弃）：
+      「只有资不抵债才能重置」会**诱导玩家为了重开而故意爆仓** ——
+      而本项目的教育目的正是「看清杠杆的后果」，
+      一条规则反过来鼓励玩家去爆仓，与设计初衷直接相背。
+      而且用户最初的需求写的就是「随时可重置」。
+
+    为什么封禁仍是例外：
+      封禁（banned）是**运营处罚**，不是游戏状态。
+      若被封禁的玩家点一下「重新开始」就能继续玩，封禁就形同虚设。
+      （注意与 frozen 区分：断线冻结是会话状态，重置会解除它。）
 
     :return: True 表示可以重置
     """
-    return money(user.balance) < 0
+    return not user.banned
 
 
 async def reset_account(
     session: AsyncSession,
     user: User,
     *,
-    enforce_insolvent: bool = True,
     now: Optional[datetime] = None,
 ) -> ResetResult:
     """重置账号到初始状态（设计文档 9.3）。
 
-    :param enforce_insolvent: 是否强制「必须资不抵债才能重置」（默认 True，见下方理由）
     :param now: 当前时间（测试注入用；默认取 UTC now）
-    :raises AccountResetNotAllowedError: enforce_insolvent 为真且余额非负
+    :raises AccountResetNotAllowedError: 账号已被运营封禁（banned）
 
-    为什么默认强制「资不抵债」（设计文档未明确规定，本实现取保守策略）：
-      重置会把余额恢复成 100000 并免掉所有欠款。
-      若任何时候都能重置，玩家一亏损就能点「重新开始」把亏损抹掉 ——
-      相当于一个无成本的撤销键，整套模拟盘的风险教育意义就没了。
-      而「上天台」本身就是「余额为负」的产物，因此这条门槛
-      恰好与上天台画面的出现条件完全一致，两条路径天然对齐。
+    ⚠️ **前挑条件已于本步变更**：旧规则是「必须资不抵债」，
+       现改为「随时可重置，仅 banned 例外」。变更理由（用户的理由，已采纳）：
+         「只有资不抵债才能重置」会让玩家为了重开**故意去爆仓**，
+         而本项目的教育目的正是「看清杠杆的后果」—— 规则反而鼓励了爆仓，
+         属于方向性错误。且用户最初的需求写的就是「随时可重置」。
+       详情见 core/exceptions.AccountResetNotAllowedError 的"裁定变更"段。
 
     ⚠️ 调用方（api/account.py）**不要**在本函数之外重复校验，
        否则门槛就分成了两处，将来改规则必然漏改一处。
     """
-    if enforce_insolvent and not can_reset(user):
+    if not can_reset(user):
         raise AccountResetNotAllowedError(
-            f"当前余额为 {money(user.balance)}，未资不抵债，无法重置",
-            balance=float(money(user.balance)),
+            "账号已被封禁，无法重置（请联系超级导演）",
+            reason="banned",
+            banned=True,
         )
 
     stamp = now or datetime.now(timezone.utc).replace(tzinfo=None)

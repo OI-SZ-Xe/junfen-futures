@@ -49,6 +49,41 @@ export const routes: RouteRecordRaw[] = [
   },
 
   // -------------------------------------------------------------------------
+  // Mode A 游戏内（均需登录）
+  //
+  // 为什么现在可以注册了：这四个页面以前是 0 字节的空文件，
+  // 挂上去会渲染空白并告警「Component is missing template or render function」。
+  // 本轮已实现，因此从下面的「施工图」移到真实路由表。
+  // -------------------------------------------------------------------------
+  {
+    path: '/game/trade',
+    name: 'game-trade',
+    component: () => import('@/views/Game/GameTrade.vue'),
+    meta: { title: '交易', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/game/positions',
+    name: 'game-positions',
+    component: () => import('@/views/Game/GamePositions.vue'),
+    meta: { title: '持仓与账目', requiresAuth: true, layout: 'default' },
+  },
+  {
+    // ⚠️ 排行榜**不需要登录**（后端用 OptionalUser）。
+    //    校园大屏/旁观场景要能直接看榜，因此刻意**不加** requiresAuth。
+    //    未登录时后端不返回 me（自己的名次），页面上会有提示。
+    path: '/game/leaderboard',
+    name: 'game-leaderboard',
+    component: () => import('@/views/Game/GameLeaderboard.vue'),
+    meta: { title: '排行榜', layout: 'default' },
+  },
+  {
+    path: '/game/achievements',
+    name: 'game-achievements',
+    component: () => import('@/views/Game/GameAchievements.vue'),
+    meta: { title: '成就', requiresAuth: true, layout: 'default' },
+  },
+
+  // -------------------------------------------------------------------------
   // 404：必须放在最后（pathMatch 是通配）
   // -------------------------------------------------------------------------
   {
@@ -65,13 +100,7 @@ export const routes: RouteRecordRaw[] = [
  * ⚠️ 提前列出是为了让「还缺什么」一目了然，**不要**直接取消注释 ——
  *    那些 .vue 目前是空文件，挂上去会渲染空白页。
  *
- * Mode A 游戏内（均需登录）：
- *   { path: '/game/trade',        name: 'game-trade',        component: () => import('@/views/Game/GameTrade.vue'),        meta: { title: '交易', requiresAuth: true } },
- *   { path: '/game/positions',    name: 'game-positions',    component: () => import('@/views/Game/GamePositions.vue'),    meta: { title: '持仓', requiresAuth: true } },
- *   { path: '/game/leaderboard',  name: 'game-leaderboard',  component: () => import('@/views/Game/GameLeaderboard.vue'),  meta: { title: '排行榜', requiresAuth: true } },
- *   { path: '/game/achievements', name: 'game-achievements', component: () => import('@/views/Game/GameAchievements.vue'), meta: { title: '成就', requiresAuth: true } },
- *
- * 个人中心（components/Auth/Profile 还是空文件，等有内容再加）：
+ * 个人中心：
  *   { path: '/profile', name: 'profile', component: () => import('@/views/Auth/Profile.vue'), meta: { title: '个人中心', requiresAuth: true } },
  *
  * 广播频道（Mode B / C）：
@@ -86,6 +115,8 @@ export const routes: RouteRecordRaw[] = [
  *
  * 超级导演后台（roles: ['super_director']）：
  *   /admin
+ *
+ * ⚠️ 仍未注册的已实现页面：views/Game/GameView.vue（仍是空文件，未实现）。
  */
 
 // ===========================================================================

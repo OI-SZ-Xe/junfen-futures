@@ -23,7 +23,9 @@ import { useRoute } from 'vue-router'
 
 import AppFooter from '@/components/common/AppFooter.vue'
 import AppHeader from '@/components/common/AppHeader.vue'
+import AppSidebar from '@/components/common/AppSidebar.vue'
 import NewsTicker from '@/components/News/NewsTicker.vue'
+import AchievementToast from '@/components/Achievement/AchievementToast.vue'
 import LiquidationModal from '@/components/Liquidation/LiquidationModal.vue'
 import RooftopScreen from '@/components/Rooftop/RooftopScreen.vue'
 import { setSessionExpiredHandler } from '@/utils/request'
@@ -117,62 +119,76 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex h-full flex-col bg-bg-primary">
-    <!-- ================= blank 布局：全屏（登录页 / 上天台） ================= -->
-    <template v-if="isBlankLayout">
-      <router-view v-slot="{ Component }">
-        <component :is="Component" />
-      </router-view>
-    </template>
+  <div class="flex h-full bg-bg-primary">
+    <!--
+      ================== 左侧导航（仅已登录 + default 布局） ==================
+      它在**横向**上与右侧内容并列，因此不能放进下面那个纵向 flex 里，
+      否则会变成一行（页面布局会完全错位）。
+      侧栏内部自己判断是否需要显示（v-if="visible"），不在这里写条件 ——
+      避免两处条件将来不一致。
+    -->
+    <AppSidebar />
 
-    <!-- ================= default 布局：顶栏 + 内容 + 滚动条 + 页脚 ================= -->
-    <template v-else>
-      <!-- 顶栏（56px，UI 文档 6.1） -->
-      <AppHeader />
-
-      <!-- 全局连接状态条：只在异常时出现，正常不占空间 -->
-      <div
-        v-if="connectionAlert"
-        class="flex shrink-0 items-center justify-center px-3 py-1.5 text-caption"
-        :class="
-          connectionAlert.level === 'danger'
-            ? 'bg-danger/10 text-danger'
-            : 'bg-warning/10 text-warning'
-        "
-        role="alert"
-      >
-        {{ connectionAlert.text }}
-      </div>
-
-      <!-- 主体：router-view。用 div 包裹以控制 flex 高度（否则页面无法内部滚动） -->
-      <main class="min-h-0 flex-1 overflow-hidden">
+    <div class="flex min-w-0 flex-1 flex-col">
+      <!-- ================= blank 布局：全屏（登录页 / 上天台） ================= -->
+      <template v-if="isBlankLayout">
         <router-view v-slot="{ Component }">
-          <!--
-            页面切换过渡（UI 文档 8.5）：只做 120ms 的淡入，不做位移 ——
-            交易页面频繁切换，位移过渡会让人觉得「卡」。
-          -->
-          <transition name="fade" mode="out-in">
-            <component :is="Component" />
-          </transition>
+          <component :is="Component" />
         </router-view>
-      </main>
+      </template>
 
-      <!-- 新闻滚动条 -->
-      <NewsTicker />
+      <!-- ================= default 布局：顶栏 + 内容 + 滚动条 + 页脚 ================= -->
+      <template v-else>
+        <!-- 顶栏（56px，UI 文档 6.1） -->
+        <AppHeader />
 
-      <!-- 页脚（含免责声明） -->
-      <AppFooter />
-    </template>
+        <!-- 全局连接状态条：只在异常时出现，正常不占空间 -->
+        <div
+          v-if="connectionAlert"
+          class="flex shrink-0 items-center justify-center px-3 py-1.5 text-caption"
+          :class="
+            connectionAlert.level === 'danger'
+              ? 'bg-danger/10 text-danger'
+              : 'bg-warning/10 text-warning'
+          "
+          role="alert"
+        >
+          {{ connectionAlert.text }}
+        </div>
+
+        <!-- 主体：router-view。用 div 包裹以控制 flex 高度（否则页面无法内部滚动） -->
+        <main class="min-h-0 flex-1 overflow-hidden">
+          <router-view v-slot="{ Component }">
+            <!--
+              页面切换过渡（UI 文档 8.5）：只做 120ms 的淡入，不做位移 ——
+              交易页面频繁切换，位移过渡会让人觉得「卡」。
+            -->
+            <transition name="fade" mode="out-in">
+              <component :is="Component" />
+            </transition>
+          </router-view>
+        </main>
+
+        <!-- 新闻滚动条 -->
+        <NewsTicker />
+
+        <!-- 页脚（含免责声明） -->
+        <AppFooter />
+      </template>
+    </div>
 
     <!--
-      ================== 全局全屏画面 ==================
-      这两个**必须挂在布局条件之外**（也就在 root 里），原因：
+      ================== 全局浮层（与布局无关） ==================
+      这些必须挂在 root 下、布局条件**之外**，原因：
         · 它们用 <Teleport to="body"> 渲染，位置不受影响；
         · 但组件本身必须被**挂载**，watcher 才会工作。
           若放进 default 布局里，blank 布局（登录页）下就永远收不到强平通知。
         · 上天台画面尤其如此：它出现时往往伴随一次重定向，
           放在布局里很容易恰好落在切换的空隙里。
+      层级（由下到上）：成就 toast 2000 < 强平弹窗 3000 < 上天台 3100。
+      顺序刻意如此：爆仓时最该看到的是损失，不是成就。
     -->
+    <AchievementToast />
     <LiquidationModal />
     <RooftopScreen />
   </div>

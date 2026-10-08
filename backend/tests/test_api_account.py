@@ -53,62 +53,68 @@ async def make_insolvent(session, username: str, *, to: str = "-5000"):
 
 
 # ===========================================================================
-# 组 1：前置条件（必须资不抵债）
+# ===========================================================================
+# 组 1：前置条件（随时可重置，仅 banned 例外）
 # ===========================================================================
 class TestPrecondition:
-    """验证目标：余额非负时**拒绝**重置。"""
+    """验证目标：**正常账号随时可重置**，只有被封禁才是例外。
+
+    ⚠️ 本组规则已于本步**变更**（用户确认）：
+       旧规则「必须资不抵债才能重置」已废弃 —— 它会**诱导玩家为了重开而故意爆仓**，
+       而本项目的教育目的正是「看清杠杆的后果」，规则反过来鼓励爆仓是方向性错误。
+       且用户最初的需求写的就是「随时可重置」。
+       变更详情见 core/exceptions.AccountResetNotAllowedError 的「裁定变更」段。
+    """
 
     async def test_requires_auth(self, client):
         """未登录 → 401。"""
         resp = await client.post(ENDPOINT)
         assert resp.status_code == 401
 
-    async def test_rejected_when_solvent(self, client, make_user):
-        """★ 新账号余额 100000（为正）→ 拒绝，返回 RESET_NOT_ALLOWED。
+    async def test_solvent_can_reset(self, client, make_user):
+        """★ 新账号余额 100000（远未资不抵债）也可重置 —— 新规则的核心。
 
-        理由：重置会把余额恢复成 10 万并免掉欠款。若任何时候都能重置，
-        玩家一亏损就点「重新开始」把亏损抹掉 —— 等于一个无成本的撤销键，
-        模拟盘的风险教育意义会归零。
+        与旧规则相反：旧规则下这里会返回 400 RESET_NOT_ALLOWED。
         """
         _, headers = await make_user("reset_solvent")
 
         resp = await client.post(ENDPOINT, headers=headers)
-        assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "RESET_NOT_ALLOWED"
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["balance_after"] == pytest.approx(float(INITIAL_BALANCE))
 
-    async def test_rejection_carries_balance(self, client, make_user):
-        """拒绝时把当前余额带回来（前端可据此显示「你还有 X，不能重开」）。"""
-        _, headers = await make_user("reset_solvent2")
-        body = (await client.post(ENDPOINT, headers=headers)).json()
-        assert body["detail"]["balance"] == pytest.approx(float(INITIAL_BALANCE))
-
-    async def test_zero_balance_rejected(self, client, session, make_user):
-        """余额恰好为 0 也算「未资不抵债」（要求严格小于 0）。"""
-        await make_user("reset_zero")
-        await make_insolvent(session, "reset_zero", to="0")
-
-        # 此处直接用 session 改，headers 无所谓
-        from sqlalchemy import select
-
-        from app.models.user import User
-
-        user = (
-            await session.execute(select(User).where(User.username == "reset_zero"))
-        ).scalars().first()
-        assert user.balance == Decimal("0")
-
-        # 余额为 0 → 仍不允许（判据是 < 0）
-        from app.services.account import can_reset
-
-        assert can_reset(user) is False
-
-    async def test_success_when_insolvent(self, client, session, make_user):
-        """余额为负 → 允许重置，返回 200。"""
-        _, headers = await make_user("reset_ok")
-        await make_insolvent(session, "reset_ok")
+    async def test_insolvent_can_reset(self, client, session, make_user):
+        """资不抵债（余额为负）账号同样可重置。"""
+        _, headers = await make_user("reset_insolvent")
+        await make_insolvent(session, "reset_insolvent", to="-5000")
 
         resp = await client.post(ENDPOINT, headers=headers)
         assert resp.status_code == 200, resp.text
+        assert resp.json()["balance_before"] == pytest.approx(-5000.0)
+
+    async def test_zero_balance_can_reset(self, client, session, make_user):
+        """余额恰好为 0 也可重置（已无任何余额门槛）。"""
+        _, headers = await make_user("reset_zero")
+        await make_insolvent(session, "reset_zero", to="0")
+
+        assert (await client.post(ENDPOINT, headers=headers)).status_code == 200
+
+    async def test_can_reset_predicate(self, session, make_user):
+        """can_reset() 直接断言：未封禁 → True；已封禁 → False。"""
+        from sqlalchemy import select
+
+        from app.models.user import User
+        from app.services.account import can_reset
+
+        await make_user("reset_pred")
+        user = (
+            await session.execute(select(User).where(User.username == "reset_pred"))
+        ).scalars().first()
+
+        assert can_reset(user) is True
+        user.banned = True
+        await session.commit()
+        assert can_reset(user) is False
+
 
 
 # ===========================================================================
@@ -273,11 +279,11 @@ class TestResetEffects:
 class TestMustNotTouch:
     """验证目标：重置的范围是**有限的**。"""
 
-    async def test_does_not_unban(self, client, session, make_user):
-        """★★ 重置**不解封** banned。
+    async def test_banned_cannot_reset(self, client, session, make_user):
+        """★★ 被封禁账号**不能重置**（400 RESET_NOT_ALLOWED，reason=banned）。
 
-        如果这条挂了，被超级导演封禁的玩家只要点一下「重新开始」就能自己解封，
-        封禁形同虚设。与 models/user.py 把 frozen / banned 拆开是同一个道理。
+        这是「随时可重置」的唯一例外。理由：banned 是**运营处罚**，不是游戏状态。
+        若被封禁的玩家点一下「重新开始」就能继续玩，封禁就形同虚设。
         """
         from sqlalchemy import select
 
@@ -285,21 +291,56 @@ class TestMustNotTouch:
 
         _, headers = await make_user("reset_banned")
 
-        # 模拟超级导演封禁
         user = (
             await session.execute(select(User).where(User.username == "reset_banned"))
+        ).scalars().first()
+        user.banned = True
+        await session.commit()
+
+        resp = await client.post(ENDPOINT, headers=headers)
+        assert resp.status_code == 400, resp.text
+        body = resp.json()
+        assert body["code"] == "RESET_NOT_ALLOWED"
+        assert body["detail"]["reason"] == "banned"
+        assert body["detail"]["banned"] is True
+
+        # 被拒后状态完全不变（余额、重置次数都没动）
+        await session.refresh(user)
+        assert user.banned is True
+        assert user.balance == INITIAL_BALANCE
+        assert user.reset_count == 0
+
+    async def test_reset_never_clears_banned(self, session, make_user):
+        """★★ 即使绕过接口直调 service（banned 状态），banned 也**绝不被清掉**。
+
+        这条是**双保险**：接口层已经拦住了封禁账号（上一条用例），
+        但万一将来有人在别处直接调用 services.account.reset_account
+        （比如管理后台的「强制重置」功能），这里保证它仍然不会静默解封。
+
+        与 models/user.py 把 frozen / banned 拆开是同一个道理。
+        """
+        from sqlalchemy import select
+
+        from app.models.user import User
+        from app.services.account import reset_account
+
+        await make_user("reset_banned2")
+        user = (
+            await session.execute(select(User).where(User.username == "reset_banned2"))
         ).scalars().first()
         user.banned = True
         user.balance = Decimal("-1000")
         await session.commit()
 
-        resp = await client.post(ENDPOINT, headers=headers)
-        assert resp.status_code == 200, resp.text
+        # 直调 service：同样必须被挡下（不能只靠 API 层把关）
+        with pytest.raises(Exception) as excinfo:
+            await reset_account(session, user)
+        assert "RESET_NOT_ALLOWED" in str(getattr(excinfo.value, "code", ""))
 
         await session.refresh(user)
-        assert user.banned is True, "重置绝不能解除运营封禁"
-        # 但余额恢复了（重置本身是生效的）
-        assert user.balance == INITIAL_BALANCE
+        assert user.banned is True, "服务层也绝不能解除运营封禁"
+        assert user.balance == Decimal("-1000"), "被拒时余额不得变动"
+
 
     async def test_unfreezes_session_freeze(self, client, session, make_user):
         """断线冻结（frozen）应被解除 —— 它是会话状态，不是处罚。"""

@@ -292,14 +292,3 @@ async function handleCloseAll(): Promise<void> {
   </section>
 </template>
 
-<style>
-/*
-  ElMessageBox 默认把 \n 渲染成空格，导致我们的多行确认文案挤成一行。
-  这类「跨组件生效」的样式不能写在 <style scoped> 里（el-message-box 挂在 body 上），
-  因此放在这里并加自定义类名限定范围，避免影响其它弹窗。
-*/
-.pre-line-message .el-message-box__message {
-  white-space: pre-line;
-  line-height: 1.7;
-}
-</style>

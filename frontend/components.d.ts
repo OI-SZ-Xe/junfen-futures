@@ -11,6 +11,7 @@ declare module 'vue' {
     AchievementToast: typeof import('./src/components/Achievement/AchievementToast.vue')['default']
     AppFooter: typeof import('./src/components/common/AppFooter.vue')['default']
     AppHeader: typeof import('./src/components/common/AppHeader.vue')['default']
+    AppSidebar: typeof import('./src/components/common/AppSidebar.vue')['default']
     AssetCurve: typeof import('./src/components/AssetChart/AssetCurve.vue')['default']
     ConfirmDialog: typeof import('./src/components/common/ConfirmDialog.vue')['default']
     DisclaimerBar: typeof import('./src/components/common/DisclaimerBar.vue')['default']

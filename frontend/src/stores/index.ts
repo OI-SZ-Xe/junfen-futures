@@ -4,9 +4,8 @@
  *
  * 说明
  * ------------------------------------------------------------------
- *   只导出**已实现**的 store（theme / user / game / symbol / market / position）。
- *   脚手架里还有 market / position / channel / director / loan / achievement
- *   等空文件，它们对应尚未实现的页面模块 —— 这里**刻意不导出**。
+ *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan / achievement）。
+ *   ⚠️ 未落地的 store（channel / director 等空文件）**不导出** —— 见文件尾说明。
  *
  *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
  *   但会给人「这个 store 已经可用」的假象，用到时才发现没有任何导出，
@@ -38,3 +37,10 @@ export { aggregateBars, type KLineStatus } from './market'
 // 持仓与订单（含交易规则 / 杠杆上限）
 export { usePositionStore } from './position'
 export type { LiquidationEvent } from './position'
+
+// 贷款（含大额到期倒计时）
+export { useLoanStore } from './loan'
+
+// 成就（含**唯一的** toast 队列，见 stores/achievement.ts 文件头）
+export { useAchievementStore } from './achievement'
+export type { AchievementToastItem } from './achievement'

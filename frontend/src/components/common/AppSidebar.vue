@@ -1,0 +1,178 @@
+<!--
+  文件路径: frontend/src/components/common/AppSidebar.vue
+  用途: 全局左侧导航栏 —— 页面导航 + 贷款面板。
+
+  为什么需要它（这是本轮新增的**必要**配套）
+  ------------------------------------------------------------------
+   本轮新增了四个页面（/game/positions、/game/achievements、
+   /game/leaderboard），但原本**没有任何入口能到达它们** ——
+   路由注册了、组件写好了，玩家却点不进去，等于没做。
+   需求里写的「侧边栏挂载 LoanPanel」也要求存在一个侧边栏。
+   因此新增本组件，同时解决这两件事：
+     · 提供导航（nav）到全部 Mode A 页面
+     · 在导航下方挂 LoanPanel（贷款是高频操作，放侧边栏常驻最方便）
+
+  ★ 只在「已登录 + default 布局」下显示
+     登录页/注册页用的是 blank 布局（全屏无导航），
+     未登录时也没有余额与贷款可言 —— 都不该出现侧边栏。
+
+  ★ 为什么宽度做成可收起的
+     本页已有三栏（行情 240 + K线 + 下单 320），再加 200px 侧边栏，
+     在 1366 宽的笔记本上 K 线只剩 600px 出头，勉强够用。
+     窄屏（< 1280）默认收起为图标条，避免把行情区挤没。
+     收起状态用 localStorage 记住 —— 玩家调过一次就一直是那个样子。
+
+  ★ 导航用 router-link + 高亮当前项
+     active 判定用 route.path，而不是精确匹配 name：
+     将来 /game/positions/:id 这类子路由也会正确高亮父项。
+-->
+
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+
+import LoanPanel from '@/components/Loan/LoanPanel.vue'
+import { usePositionStore, useUserStore } from '@/stores'
+import { formatCompact } from '@/utils/format'
+
+const route = useRoute()
+const userStore = useUserStore()
+const positionStore = usePositionStore()
+
+/** 本地存储键（记住收起状态） */
+const COLLAPSE_KEY = 'sidebar:collapsed'
+
+/** 是否收起（只显示图标） */
+const collapsed = ref(false)
+
+/** 导航项 */
+interface NavItem {
+  name: string
+  label: string
+  icon: string
+  /** 用于判定高亮的路径前缀 */
+  match: string
+}
+
+const navItems: NavItem[] = [
+  { name: 'home', label: '交易大厅', icon: '📈', match: '/' },
+  { name: 'game-positions', label: '持仓与账目', icon: '💼', match: '/game/positions' },
+  { name: 'game-leaderboard', label: '排行榜', icon: '🏅', match: '/game/leaderboard' },
+  { name: 'game-achievements', label: '成就', icon: '🏆', match: '/game/achievements' },
+]
+
+/** 当前是否在某导航项下（高亮用） */
+function isActive(item: NavItem): boolean {
+  if (item.match === '/') {
+    // 交易大厅：精确匹配，否则所有路径都会命中 '/'
+    return route.path === '/'
+  }
+  return route.path.startsWith(item.match)
+}
+
+/** 是否显示侧边栏（已登录 + 非 blank 布局） */
+const visible = computed(
+  () => userStore.isLoggedIn && route.meta.layout !== 'blank',
+)
+
+/** 徽标：持仓笔数（给「持仓」项一个数字提示，比纯文字更有信息量） */
+const positionBadge = computed(() =>
+  positionStore.positionCount > 0 ? positionStore.positionCount : null,
+)
+
+function toggle(): void {
+  collapsed.value = !collapsed.value
+  try {
+    localStorage.setItem(COLLAPSE_KEY, collapsed.value ? '1' : '0')
+  } catch {
+    // 隐私模式下 localStorage 可能不可用；不影响功能，忽略
+  }
+}
+
+onMounted(() => {
+  try {
+    collapsed.value = localStorage.getItem(COLLAPSE_KEY) === '1'
+  } catch {
+    collapsed.value = false
+  }
+})
+
+/**
+ * 登录后才拉持仓笔数（用于徽标）。
+ *
+ * 注意：Home.vue 也会拉一次 fetchPositions —— 两边都会调用，
+ * 但 store 的方法本身是幂等的查询（不会产生副作用），
+ * 多一次请求换取「任意页面进入都能看到正确的徽标」，可以接受。
+ * 若将来觉得浪费，可在 store 里加个「最近 N 秒内已拉过」的短路。
+ */
+watch(
+  () => userStore.isLoggedIn,
+  (loggedIn) => {
+    if (loggedIn) {
+      void positionStore.fetchPositions()
+    }
+  },
+  { immediate: true },
+)
+</script>
+
+<template>
+  <aside
+    v-if="visible"
+    class="hidden shrink-0 flex-col border-r border-border bg-bg-secondary transition-all duration-200 lg:flex"
+    :class="collapsed ? 'w-12' : 'w-sidebar'"
+  >
+    <!-- ================= 导航 ================= -->
+    <nav class="flex flex-col gap-0.5 p-1.5">
+      <router-link
+        v-for="item in navItems"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="group flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
+        :class="
+          isActive(item)
+            ? 'bg-accent/15 font-medium text-accent'
+            : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+        "
+        :title="collapsed ? item.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
+        <template v-if="!collapsed">
+          <span class="truncate-1">{{ item.label }}</span>
+          <span
+            v-if="item.name === 'game-positions' && positionBadge"
+            class="num-mono ml-auto rounded-tag border border-accent/40 px-1 text-[9px] text-accent"
+          >
+            {{ positionBadge }}
+          </span>
+        </template>
+      </router-link>
+    </nav>
+
+    <!-- ================= 账户速览（收起时不显示，信息量太大） ================= -->
+    <div v-if="!collapsed" class="mx-1.5 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5">
+      <div class="text-[10px] text-text-secondary">账户余额</div>
+      <div
+        class="num-mono text-num-sm"
+        :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
+      >
+        {{ formatCompact(userStore.balance) }}
+      </div>
+    </div>
+
+    <!-- ================= 贷款面板 ================= -->
+    <div v-if="!collapsed" class="scrollbar-thin min-h-0 flex-1 overflow-y-auto p-1.5 pt-2">
+      <LoanPanel />
+    </div>
+
+    <!-- ================= 收起/展开 ================= -->
+    <button
+      type="button"
+      class="mt-auto flex h-8 shrink-0 items-center justify-center border-t border-border text-text-secondary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
+      :title="collapsed ? '展开侧边栏' : '收起侧边栏'"
+      @click="toggle"
+    >
+      <span class="text-[11px] leading-none">{{ collapsed ? '»' : '«' }}</span>
+    </button>
+  </aside>
+</template>

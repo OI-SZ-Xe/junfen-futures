@@ -36,6 +36,7 @@ import { EVENT_HIGHLIGHT_MS } from '@/utils/constants'
 import { nowMs } from '@/utils/format'
 import { useMarketStore } from '@/stores/market'
 import { usePositionStore } from '@/stores/position'
+import { useAchievementStore } from '@/stores/achievement'
 import { useUserStore } from '@/stores/user'
 import type {
   WsAchievementData,
@@ -269,6 +270,20 @@ export const useGameStore = defineStore('game', () => {
 
   function handleAchievement(data: WsAchievementData): void {
     achievements.value = [...achievements.value, { ...data, at: nowMs() }]
+
+    // ★ 移交到成就 store 的**唯一 toast 队列**（单向：game → achievement）。
+    //
+    //   为什么不让 toast 组件直接监听本 store 的 achievements：
+    //   成就解锁有两个来源（WS 推送 + 借款/还款响应体里的 unlocked），
+    //   而 LoanPanel 只会把响应里的成就推给 achievement store。
+    //   若两处各自展示，同一个成就会弹两次；若两处都试图"消费"同一份数据，
+    //   还会出现谁先注册谁先消费的竞争（上一轮强平弹窗踩过这个坑，见 docs/08 F11）。
+    //   因此统一由 achievement store 维护队列，去重也在那里做。
+    useAchievementStore().pushToast({
+      code: data.code,
+      name: data.name,
+      description: data.description ?? null,
+    })
   }
 
   // =========================================================================
@@ -366,6 +381,8 @@ export const useGameStore = defineStore('game', () => {
     // 持仓/订单/规则也清掉：它们是**上一个账号的私有数据**，
     // 切换账号后残留会让玩家看到别人的持仓。
     usePositionStore().reset()
+    // 成就与 toast 队列同样清（否则排队中的上一个人的成就会弹给下一个人）
+    useAchievementStore().reset()
   }
 
   return {

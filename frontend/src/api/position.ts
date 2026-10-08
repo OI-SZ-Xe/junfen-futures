@@ -20,8 +20,8 @@
  */
 
 import { request } from '@/utils/request'
-import type { Page, PageQuery, SymbolFilterQuery } from '@/types/api'
-import type { Position, PositionList, Settlement } from '@/types/model'
+import type { PageQuery, SymbolFilterQuery } from '@/types/api'
+import type { Position, PositionList, SettlementList } from '@/types/model'
 
 /**
  * 持仓列表 + 账户汇总。
@@ -45,9 +45,27 @@ export function getPosition(positionId: number): Promise<Position> {
   return request.get<Position>(`/position/${positionId}`, undefined, { _silent: true })
 }
 
-/** 结算记录（已平仓的历史，含盈亏与手续费） */
-export function getSettlements(query?: SymbolFilterQuery): Promise<Page<Settlement>> {
-  return request.get<Page<Settlement>>('/position/settlements', query, { _silent: true })
+/**
+ * 结算记录（已平仓的历史，含盈亏与手续费）。
+ *
+ * ★ 返回类型是 SettlementList，**不是** Page<Settlement>（上一轮写错了，已修正）
+ *   后端 `/api/position/settlements` 的 response_model 是 `SettlementListResponse`，
+ *   它的形状是：
+ *     { items, count, total_pnl, total_fee, win_count, loss_count, win_rate }
+ *   而 `Page<T>` 是 `{ items, meta: PageMeta }` —— **没有 meta 字段**，
+ *   也没有 win_count / win_rate。
+ *
+ *   ⚠️ 这个错误很阴：TypeScript 只在**访问 .meta 时**报错，
+ *      而如果调用方只用了 `.items`（很常见），编译完全通过、
+ *      运行时也正常 —— 直到某天有人想读 meta.total 才会发现是 undefined。
+ *      因此这里显式修正类型，让所有调用方都能拿到 count / win_rate 等真实字段。
+ *
+ *   附带好处：胜负统计（win_count / loss_count / win_rate）是**全量**的，
+ *   与本页返回的条数无关（后端刻意如此，否则翻页时胜率会跳）——
+ *   资金曲线的调用方可以直接信任这些汇总值。
+ */
+export function getSettlements(query?: SymbolFilterQuery): Promise<SettlementList> {
+  return request.get<SettlementList>('/position/settlements', query, { _silent: true })
 }
 
 /** 持仓接口集合 */

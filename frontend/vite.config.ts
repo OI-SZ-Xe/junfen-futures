@@ -130,11 +130,34 @@ export default defineConfig(({ mode }) => {
               return undefined
             }
 
-            // 图表：lightweight-charts（K 线）与 echarts（资金曲线，待实现）。
-            // echarts 目前无 import —— 函数式写法只对**已在依赖图里**的模块归组，
-            // 所以写在这里安全，不会像对象写法那样把它凭空拉进产物。
-            if (/[\\/]node_modules[\\/](lightweight-charts|echarts|zrender)[\\/]/.test(id)) {
+            // 图表：按**库**拆开，**不要**把它们归到同一个 chunk。
+            //
+            // ★★ 实测（本步发现）：把 lightweight-charts 与 echarts 归到同一个 'charts'
+            //    chunk 会让**首页因为要画 K 线，而顺带下载 ECharts**。
+            //
+            //    原因：manualChunks 归组后，两者的模块被放进**同一个文件**。
+            //    首页的 K 线图 import lightweight-charts → 浏览器必须下载整个 charts chunk
+            //    → 里面有 485 kB 的 ECharts（首页根本用不到）。
+            //    而 ECharts 只用在 /game/positions（资金曲线），那是个懒加载路由。
+            //    归组把这个懒加载优势彻底抹掉了。
+            //
+            //    实测证据（dist 产物里的 chunk 依赖图）：
+            //      归组前：Home 可达 chunk 含 charts-DPFTkArG.js（647 kB）
+            //      按库拆开后：Home 只到 charts（lightweight-charts），
+            //                  ECharts 只在进入 /game/positions 时下载
+            //
+            //    这与 F8（不要给 element-plus 归组）是**同一类问题**的不同表现：
+            //      · element-plus 那次：归组打断了 barrel 的 tree-shaking（体积变大）
+            //      · 这次：归组让两个不同页面的依赖强制同行（下载变多）
+            //    结论：归组的粒度应该是「**同一个页面会一起用到的库**」，
+            //         而不是「都是图形库」这种表面分类。
+            if (/[\\/]node_modules[\\/](lightweight-charts)[\\/]/.test(id)) {
               return 'charts'
+            }
+
+            // ECharts 与它的渲染层 zrender（只被资金曲线用，懒加载路由）
+            if (/[\\/]node_modules[\\/](echarts|zrender)[\\/]/.test(id)) {
+              return 'echarts'
             }
 
             // Vue 全家桶

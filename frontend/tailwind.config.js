@@ -177,6 +177,7 @@ export default {
       width: {
         'market-list': '240px', // 行情列表宽度
         'order-panel': '320px', // 下单面板宽度
+        sidebar: '200px', // 左侧导航侧栏宽度（收起时为 w-12 = 48px）
       },
       height: {
         'app-header': '56px', // 顶部导航高度
