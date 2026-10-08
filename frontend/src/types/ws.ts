@@ -8,7 +8,7 @@
  * ------------------------------------------------------------------
  *   { "type": "tick", "channel_id": 0, "timestamp": 1780000000000, "data": { ... } }
  *
- *   · timestamp 单位是 **epoch 毫秒**（后端决策 D1）。
+ *   · timestamp 单位是 **epoch 毫秒**（后端决策 W1 —— 曾写作 D1，与第十章的 D1 撞号，已统一）。
  *     ⚠️ 不要与 JS 的 `Date.now()` 混用又当成秒 —— 本系统全链路统一毫秒。
  *   · channel_id = 0 表示「Mode A 全局频道」（后端 ws/deps.GLOBAL_CHANNEL_ID）。
  *   · 后端补充了 6 个文档未定义但运行必需的类型（connected/snapshot/pong/

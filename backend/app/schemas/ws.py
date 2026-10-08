@@ -18,7 +18,10 @@
 #       achievement      S→C  成就解锁    {code, name, description}
 #       price_set        S→C  导演改价    {symbol, price}
 #
-# 【timestamp 的单位：epoch 毫秒】（决策 D1）
+# 【timestamp 的单位：epoch 毫秒】（决策 W1）
+#   ⚠️ 此处曾写作「决策 D1」—— 那是**错**的：docs/08 第六章里这条裁定的标签是 **W1**，
+#      而「D1」在第十章指的是「导演控制指令走 REST 不走 WS」，两者是**完全不同的裁定**。
+#      已于 2026-10-08 统一为 W1（见 docs/08 的变更记录）。
 #   文档示例写的是 1234567890，这个量级更像「秒」；但本系统里：
 #     · ticks 表的 ts 列是**毫秒**（引擎 now_ms()）
 #     · K 线桶、限价单过期、事件调度全部按毫秒对齐

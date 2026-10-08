@@ -168,7 +168,7 @@ class TestMessageProtocol:
         assert message["data"] == {"prices": {"MAT": 8.1}}
 
     def test_timestamp_is_milliseconds(self):
-        """timestamp 是 epoch **毫秒**（与引擎/ticks 表同口径，决策 D1）。
+        """timestamp 是 epoch **毫秒**（与引擎/ticks 表同口径，决策 W1）。
 
         判据：当前毫秒时间戳约 1.7e12，秒级约 1.7e9。
         """

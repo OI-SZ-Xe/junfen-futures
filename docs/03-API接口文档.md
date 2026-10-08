@@ -1,0 +1,164 @@
+# 03 · API 接口文档
+
+> **本文档由代码自动生成 —— 请查看数据源，不要在这里手写内容。**
+>
+> 数据源：
+> - **路由定义（权威）**：`backend/app/api/*.py`（FastAPI 路由 + Pydantic 响应模型）
+> - **运行时 OpenAPI**：由 FastAPI 在启动时从路由与 schema **自动生成**，无独立维护的接口清单
+> - **路由注册**：`backend/app/api/router.py`（唯一汇总入口）
+
+---
+
+## ⚠️ 关于「自动生成」的诚实说明（请先读这段）
+
+好消息是：**接口文档确实真的可以自动生成** —— FastAPI 从路由函数签名
+与 Pydantic 模型直接产出 OpenAPI，不需要额外维护一份。
+
+对齐一下两件事，避免误会：
+
+| | 现状 |
+|:--|:--|
+| **对外的接口文档可自动生成** | ✅ 是。FastAPI 自带，见下方第一节（`/docs` 与 `/openapi.json`） |
+| **本文档（`.md`）由脚本生成** | ❌ **不是**。没有生成 Markdown 的脚本；本文档是**占位**，指向真正的数据源 |
+
+> ⚠️ 这与 `docs/09` **S1** 要防的是同一类问题：
+> 「宣称自动生成、实际没有生成机制」。所以这里如实写明：
+> **要看接口文档请打开 `/docs`，不是读这个文件。**
+> 若将来要导出成 Markdown 存档，请补 `scripts/gen_api_docs.py` 并接进 CI。
+
+---
+
+## 一、怎么看接口文档（**推荐 / 唯一权威**）
+
+### 方式 1：Swagger UI（可交互，能直接发请求）
+
+```bash
+cd backend
+uvicorn app.main:app --reload
+```
+
+打开 → **http://localhost:8000/docs**
+
+- 每个接口有：中文 `summary` / `description`、请求体 schema、响应 schema、错误码
+- 点 **Try it out** 可以直接调（需要令牌的接口先点右上角 **Authorize** 填 Bearer）
+
+### 方式 2：ReDoc（长文档排版，适合通读）
+
+**http://localhost:8000/redoc**
+
+### 方式 3：原始 OpenAPI JSON（给工具链/代码生成用）
+
+```bash
+curl -s http://localhost:8000/openapi.json | python -m json.tool | head -50
+
+# 存成文件
+curl -s http://localhost:8000/openapi.json > openapi.json
+```
+
+### 方式 4：不起服务也能导出（离线，用于 CI 或对比）
+
+```bash
+cd backend
+python -c "
+import json
+from app.main import app
+print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))
+" > openapi.json
+```
+
+### 方式 5：只看路径清单（快速概览）
+
+```bash
+cd backend
+python -c "
+from app.main import app
+for path, ops in sorted(app.openapi()['paths'].items()):
+    methods = ','.join(m.upper() for m in ops if m in ('get','post','put','patch','delete'))
+    print(f'{methods:22} {path}')
+"
+```
+
+---
+
+## 二、当前规模（可自校验）
+
+| 项 | 数量 |
+|:--|:--|
+| REST 路径 | **56** |
+| REST 操作（路径 × 方法） | **56**（当前无同路径多方法） |
+| OpenAPI schema | **106** |
+| 全局前缀 | `settings.API_PREFIX`（默认 **`/api`**）|
+| 分页上限 | `MAX_PAGE_LIMIT = 200` |
+| 默认每页 | `DEFAULT_PAGE_LIMIT = 50` |
+
+> ⚠️ 上面三个数字会随代码变化。**以 `/openapi.json` 为准**，不要照抄本节。
+
+**模块一览**（`app/api/`，按 `router.py` 的注册顺序）：
+
+| 模块 | 前缀 | 认证 | 说明 |
+|:--|:--|:--|:--|
+| `symbols.py` | `/symbols` | 公开 | 品种表（11 个） |
+| `market.py` | `/market` | 公开 | K 线历史 |
+| `auth.py` | `/auth` | 混合 | 注册/登录/刷新/登出/me/**改密码** |
+| `account.py` | `/account` | 需登录 | 账号重置（重新开始） |
+| `trade.py` | `/trade` | 需登录 | 下单/平仓/订单/交易规则 |
+| `position.py` | `/position` | 需登录 | 持仓/结算单 |
+| `loan.py` | `/loan` | 需登录 | 借款/还款/状态 |
+| `leaderboard.py` | `/leaderboard` | **可选** | 资金榜/盈利榜（未登录也能看） |
+| `achievement.py` | `/achievement` | 需登录 | 成就列表/已解锁 |
+| `dividend.py` | `/dividend` | 需登录 | 分红规则/我的分红/倒计时 |
+| `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻 |
+| `director.py` | `/director` | **导演** | 频道状态/改价/插针/事件/强平/改资金/公告/踢人/日志 |
+| `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览 |
+
+**WebSocket 端点不在本文档范围**（OpenAPI 不描述 WebSocket）→ 见 `docs/04-WebSocket协议.md`。
+
+---
+
+## 三、几条必须知道的接口约定
+
+以下是从代码里**容易看漏**的横切约定（其余以 `/docs` 为准）：
+
+| # | 约定 | 依据 |
+|:-:|:--|:--|
+| 1 | **错误响应形状统一** | `core/exceptions.py`：`{code, message, detail, request_id}`。**前端按 `code` 分支，不要依赖 `message` 文案** |
+| 2 | **422 与 400 的分工** | pydantic 校验失败 → **422**（含字段定位，前端能标在输入框上）；服务层业务校验 → **400 + VALIDATION_ERROR** |
+| 3 | **401 与 403 的分工** | 401 = 没有/无效令牌；403 = 已登录但权限不足（`FORBIDDEN`）。⚠️ **改密码的旧密码错误也是 403**（`INVALID_PASSWORD`），因为它发生在已登录状态下的一次确认，用 401 会让人误以为令牌过期 |
+| 4 | **503 = 依赖降级，不是 bug** | DB/Redis 不可用时接口快速失败返回 `DATABASE_UNAVAILABLE`（有熔断，不会挂住请求）。前端对 503 显示「服务暂不可用」 |
+| 5 | **写操作的路由负责 `commit`** | 服务层只 `flush`（决策 T5）。读接口无需 commit |
+| 6 | **「登录可选」只有排行榜** | `OptionalUser` —— 校园大屏/旁观场景要能直接看榜。其余需登录的接口一律 `CurrentUser` |
+| 7 | **路径匹配顺序有坑** | `/{position_id}` 必须注册在 `/settlements` **之后**，否则 `"settlements"` 会被当成 id 解析（见 `api/position.py` 文件头） |
+| 8 | **分页返回 `has_more`** | 不返回总页数（避免额外 count 查询）；列表按 `id` 兜底排序保证翻页不重不漏 |
+| 9 | **时间一律 naive UTC** | 前端负责转本地。**审计日志的时间筛选是闭区间**（含首尾），且前端须传 `toISOString()` |
+| 10 | **金额是 JSON 数字**（不是字符串） | `Money` 类型别名，避免前端做算术时变成字符串拼接 |
+| 11 | **`liquidation` 类接口需二次密码** | `director.py` 的强平/改资金要求请求体带 `confirm_password`；**没有独立的「验证密码」接口**（那会变成离线爆破的预言机，见 `docs/08` A65） |
+
+---
+
+## 四、改接口时的检查清单
+
+新增/改动接口后，逐项确认：
+
+- [ ] **路由已注册** `app/api/router.py`（漏了会 404，且**没有报错**）
+- [ ] `summary` + `description` 是**中文**（`/docs` 直接展示给使用者）
+- [ ] 响应模型有完整 `Field(description=...)`
+- [ ] 权限依赖选对：`CurrentUser` / `OptionalUser` / `DirectorUser` / `SuperDirectorUser`
+- [ ] 写操作有 `await session.commit()`
+- [ ] **新增了测试**（`tests/test_api_*.py`）
+- [ ] 若路径可能与其他路由冲突，确认**注册顺序**
+- [ ] 跑 `python -m pyflakes app/api/xxx.py` 与 `pytest -q`
+
+> ⚠️ **验证路由是否真的挂上**：用 `app.openapi()['paths']` 检查，
+> **不要**靠 `app.routes` 递归 —— FastAPI ≥0.130 的 `_IncludedRouter` 是惰性包含，
+> 递归展开会丢掉 `/api` 前缀，让人误以为「路由没挂上」（`docs/08` 记录过这个坑）。
+
+---
+
+## 五、相关文档
+
+| 文档 | 内容 |
+|:--|:--|
+| `/docs`（Swagger UI） | **真正的接口文档**，永远与代码同步 |
+| `docs/04-WebSocket协议.md` | WebSocket 协议（OpenAPI 不含） |
+| `docs/08-规则决策记录.md` | 规则层面的取舍（如为什么没有「验证密码」接口） |
+| `frontend/src/api/*.ts` | 前端封装 —— 每个文件头都写了对应后端的契约要点 |
