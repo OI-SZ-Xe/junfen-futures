@@ -56,6 +56,7 @@ from app.schemas.market import KlineBarOut, KlineListResponse
 from app.schemas.order import OrderCancelResponse, OrderCreate, OrderOut
 from app.schemas.position import PositionListResponse, PositionOut, PositionSummary
 from app.schemas.settlement import SettlementListResponse, SettlementOut
+from app.schemas.news import NewsListResponse, NewsOut
 from app.schemas.account import AccountResetResponse, ResetUnlockedAchievement
 from app.schemas.symbol import SymbolListResponse, SymbolOut
 from app.schemas.trade import (
@@ -130,6 +131,9 @@ __all__ = [
     # 行情（K 线）
     "KlineBarOut",
     "KlineListResponse",
+    # 新闻
+    "NewsOut",
+    "NewsListResponse",
     # 账号重置
     "AccountResetResponse",
     "ResetUnlockedAchievement",

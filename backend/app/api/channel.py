@@ -32,8 +32,9 @@ import logging
 import secrets
 from typing import Dict, List, Optional, Sequence
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Query, status
 from sqlalchemy import delete, func, select
+from typing import Annotated
 
 from app.api.deps import CurrentUser, DbSession
 from app.core.config import get_settings
@@ -46,6 +47,7 @@ from app.core.exceptions import (
 )
 from app.models.base import ChannelMemberRole, ChannelMode, ChannelStatus, PositionStatus, UserRole
 from app.models.channel import Channel, ChannelMember
+from app.models.news import News
 from app.models.position import Position
 from app.models.user import User
 from app.schemas.channel import (
@@ -58,6 +60,7 @@ from app.schemas.channel import (
     ChannelPlayersResponse,
     ChannelPlayOut,
 )
+from app.schemas.news import NewsListResponse, NewsOut
 from app.services import channel_engine
 from app.services.liquidation import sort_by_loss_desc
 from app.services.position import (
@@ -77,6 +80,11 @@ router = APIRouter(prefix="/channel", tags=["频道"])
 #: 邀请码字符表：去掉易混淆的 0 O 1 I L 与易读错的符号
 INVITE_ALPHABET: str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 INVITE_CODE_LENGTH: int = 6
+
+
+#: 新闻接口默认返回条数 / 上限（与其它列表接口保持一致的量级）
+NEWS_DEFAULT_LIMIT: int = 50
+NEWS_MAX_LIMIT: int = 200
 
 
 # ===========================================================================
@@ -542,6 +550,67 @@ async def list_players(
 
 
 # ===========================================================================
+# 频道新闻
+# ===========================================================================
+@router.get(
+    "/{channel_id}/news",
+    response_model=NewsListResponse,
+    summary="频道新闻",
+    description=(
+        "按时间倒序返回该频道的新闻（导演公告 / 插针 / 事件）。\n\n"
+        "⚠️ **只返回本频道的新闻**，不含 Mode A 全局新闻（channel_id 为 null 的那些）：\n"
+        "Mode B/C 每个频道一套行情，把 Mode A 的新闻混进来会出现"
+        "「新闻说数学崩了，但本频道数学还在涨」这种矛盾。"
+    ),
+)
+async def list_news(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+    limit: Annotated[int, Query(ge=1, le=NEWS_MAX_LIMIT, description="返回条数")] = NEWS_DEFAULT_LIMIT,
+    offset: Annotated[int, Query(ge=0, description="跳过条数")] = 0,
+) -> NewsListResponse:
+    """频道新闻列表（本步补齐的读取出口，见 schemas/news.py 文件头说明）。
+
+    ★ 为什么需要登录与成员校验：
+      新闻里含导演公告（可能含「某某今天要搞事」这种只给本班看的消息），
+      不能凭 channel_id 就让人拉走 —— 频道 ID 是自增整数，猜得出来。
+      因此复用与「频道详情」同一套权限矩阵（成员 / 该频道导演 / 超管）。
+    """
+    channel = await _get_channel_or_404(session, channel_id)
+    await _require_channel_access(session, user, channel)
+
+    stmt = (
+        select(News)
+        .where(News.channel_id == channel.id)
+        # 按 ts 倒序（最新在前）。
+        # ⚠️ ts 是**毫秒整数**而不是 DATETIME，同一毫秒内可能写入多条
+        #    （一次事件会生成多条新闻，共用同一个 ts）——
+        #    因此次键用 id 倒序，否则同一毫秒内的条目顺序会随数据库实现而变，
+        #    表现为「刷新一下新闻顺序就换了」。
+        .order_by(News.ts.desc(), News.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+
+    total = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(News).where(News.channel_id == channel.id)
+            )
+        ).scalar_one()
+    )
+
+    return NewsListResponse(
+        items=[NewsOut.model_validate(row) for row in rows],
+        count=len(rows),
+        channel_id=channel.id,
+        total=total,
+    )
+
+
+# ===========================================================================
 # 离开频道
 # ===========================================================================
 @router.post(
@@ -645,5 +714,7 @@ __all__ = [
     "router",
     "INVITE_ALPHABET",
     "INVITE_CODE_LENGTH",
+    "NEWS_DEFAULT_LIMIT",
+    "NEWS_MAX_LIMIT",
     "generate_invite_code",
 ]

@@ -45,6 +45,20 @@ class UserProfile(UserPublic):
     last_ip: Optional[str] = Field(default=None, description="最后登录 IP")
     reset_count: int = Field(description="账号重置次数（供成就系统统计）")
 
+    # 统计起点：最近一次账号重置的时间；None = 从未重置。
+    #
+    # 为什么要下发给前端：
+    #   重置后「盈利榜」会归零（后端按这一列过滤，见 services/leaderboard），
+    #   而**盈利榜之外的同类展示也要一致** —— 最典型的是资金曲线：
+    #   它由结算单推导（初始资金 + 累计净盈亏）。若不过滤，
+    #   玩家会看到「盈利榜是 0、资金曲线却还在往上爬」这种自相矛盾的画面。
+    #   结算单本身不能删（成就与战绩统计需要它），所以把这条**基准线**告诉前端，
+    #   让前端自己筛出本轮结算 —— 与后端排行榜用同一个判据。
+    stats_reset_at: Optional[datetime] = Field(
+        default=None,
+        description="统计起点（最近一次重置时间）；null = 从未重置。前端用它过滤「本轮」结算",
+    )
+
     # 运营封禁标志（超级导演手动设置）。
     # ★ 只放在 UserProfile（本人视角）而不放在 UserPublic：
     #   「谁被封了」属于管理信息，不应在排行榜等公开接口上暴露给其他玩家。

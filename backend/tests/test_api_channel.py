@@ -24,6 +24,7 @@
 #   组 4  玩家列表（余额/权益/持仓数/在线状态）
 #   组 5  离开频道（平仓、成员记录清理、导演不能离开）
 #   组 6  路由顺序（/mine 不被 /{channel_id} 吃掉）
+#   组 7  频道新闻（本步新增的读取出口：权限、排序、分页、频道隔离）
 
 from __future__ import annotations
 
@@ -780,3 +781,220 @@ class TestRouting:
         resp = await client.get("/api/channel/mine", headers=headers)
         assert resp.status_code == 200
         assert resp.json()["total"] == 0
+
+
+# ===========================================================================
+# 组 7：频道新闻
+# ===========================================================================
+class TestChannelNews:
+    """验证目标：GET /api/channel/{id}/news（本步新增的读取出口）。
+
+    为什么这个接口是被「补」出来的：
+      新闻一直只有**写入方**（导演公告 / 插针 / 事件任务写 News 表）
+      与**推送方**（WS 的 news 消息），**没有 HTTP 读取出口** ——
+      前端只能显示连上之后新推的新闻，一进页面（或刷新）就是空白，
+      而库里躺着完整历史。这与之前几处缺口（K 线接口、交易规则接口、
+      reset_account）是同一类型：数据在写、只缺出口。
+    """
+
+    async def _add_news(
+        self,
+        session,  # noqa: ANN001
+        *,
+        channel_id,  # noqa: ANN001
+        content: str,
+        ts: int,
+        symbol=None,  # noqa: ANN001
+        source: str = "director",
+    ):
+        """直接写一条新闻（接口是只读的，测试数据必须自己种）。"""
+        from app.models.news import News
+
+        row = News(
+            channel_id=channel_id,
+            content=content,
+            symbol=symbol,
+            source=source,
+            ts=ts,
+        )
+        session.add(row)
+        await session.flush()
+        await session.commit()
+        return row
+
+    async def test_member_can_read(self, client, session, create_channel, make_player):
+        """频道成员能读到本频道新闻（最新在前）。"""
+        payload, _headers, cid = await create_channel()
+        _uid, headers = await make_player("news_reader")
+        await client.post(
+            "/api/channel/join", json={"invite_code": payload["invite_code"]}, headers=headers
+        )
+
+        base = 1_700_000_000_000
+        await self._add_news(session, channel_id=cid, content="第一条", ts=base)
+        await self._add_news(session, channel_id=cid, content="第二条", ts=base + 1000)
+
+        resp = await client.get("/api/channel/" + str(cid) + "/news", headers=headers)
+        assert resp.status_code == 200, resp.text
+
+        body = resp.json()
+        assert body["channel_id"] == cid
+        assert body["count"] == 2
+        assert body["total"] == 2
+        # ★ 最新在前（倒序）
+        assert [item["content"] for item in body["items"]] == ["第二条", "第一条"]
+
+    async def test_director_can_read(self, client, session, create_channel):
+        """该频道的导演也能读（导演不在 channel_members 里，权限走导演分支）。"""
+        _payload, headers, cid = await create_channel()
+        await self._add_news(session, channel_id=cid, content="导演公告", ts=1_700_000_000_000)
+
+        resp = await client.get("/api/channel/" + str(cid) + "/news", headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["items"][0]["content"] == "导演公告"
+
+    async def test_non_member_forbidden(self, client, session, create_channel, make_player):
+        """★ 非成员**不能**读 —— 频道 ID 是自增整数，猜得出来。
+
+        新闻里可能含只给本班看的导演公告，不能凭猜到的 ID 就拉走。
+        """
+        _payload, _headers, cid = await create_channel()
+        _uid, outsider = await make_player("outsider")
+        await self._add_news(session, channel_id=cid, content="内部公告", ts=1)
+
+        resp = await client.get("/api/channel/" + str(cid) + "/news", headers=outsider)
+        assert resp.status_code == 403, resp.text
+
+    async def test_requires_auth(self, client, create_channel):
+        """未登录 → 401。"""
+        _payload, _headers, cid = await create_channel()
+        resp = await client.get("/api/channel/" + str(cid) + "/news")
+        assert resp.status_code == 401
+
+    async def test_channel_isolated(self, client, session, create_channel, make_player):
+        """★ 只返回本频道的新闻，**不含 Mode A 全局新闻**。
+
+        全局新闻（channel_id 为 NULL）描述的是 Mode A 的行情，
+        而 Mode B/C 每个频道一套价 —— 混进来会出现
+        「新闻说数学崩了，但本频道数学还在涨」这种矛盾。
+        """
+        payload_a, _headers, cid_a = await create_channel(name="一班")
+        _payload_b, _headers_b, cid_b = await create_channel(
+            name="二班", director_name="chan_dir2"
+        )
+
+        _uid, headers = await make_player("iso_reader")
+        await client.post(
+            "/api/channel/join", json={"invite_code": payload_a["invite_code"]}, headers=headers
+        )
+
+        await self._add_news(session, channel_id=cid_a, content="一班的事", ts=1000)
+        await self._add_news(session, channel_id=cid_b, content="二班的事", ts=1000)
+        # Mode A 全局新闻（channel_id = None）
+        await self._add_news(session, channel_id=None, content="全局事件", ts=1000)
+
+        body = (await client.get("/api/channel/" + str(cid_a) + "/news", headers=headers)).json()
+        contents = [item["content"] for item in body["items"]]
+
+        assert contents == ["一班的事"], contents
+
+    async def test_pagination(self, client, session, create_channel, make_player):
+        """limit / offset 生效，且 total 是**总数**（不受 limit 影响）。"""
+        payload, _headers, cid = await create_channel()
+        _uid, headers = await make_player("page_reader")
+        await client.post(
+            "/api/channel/join", json={"invite_code": payload["invite_code"]}, headers=headers
+        )
+
+        for index in range(5):
+            await self._add_news(session, channel_id=cid, content=f"n{index}", ts=1000 + index)
+
+        base = "/api/channel/" + str(cid) + "/news"
+        page = (await client.get(base + "?limit=2&offset=0", headers=headers)).json()
+        assert page["count"] == 2
+        assert page["total"] == 5, "total 必须是全量条数，否则无法显示「仅显示最近 N 条」"
+
+        page2 = (await client.get(base + "?limit=2&offset=2", headers=headers)).json()
+        assert page2["count"] == 2
+        # 两页不重叠
+        first_ids = {item["id"] for item in page["items"]}
+        second_ids = {item["id"] for item in page2["items"]}
+        assert first_ids.isdisjoint(second_ids)
+
+    async def test_same_ts_stable_order(self, client, session, create_channel, make_player):
+        """★ 同一毫秒的多条新闻顺序稳定（次键 id 倒序）。
+
+        一次事件会生成多条共用同一 ts 的新闻；
+        若不设次键，顺序会随数据库实现而变 ——
+        表现为「刷新一下新闻顺序就换了」。
+        """
+        payload, _headers, cid = await create_channel()
+        _uid, headers = await make_player("stable_reader")
+        await client.post(
+            "/api/channel/join", json={"invite_code": payload["invite_code"]}, headers=headers
+        )
+
+        same_ts = 1_700_000_000_000
+        for index in range(3):
+            await self._add_news(session, channel_id=cid, content=f"同刻{index}", ts=same_ts)
+
+        base = "/api/channel/" + str(cid) + "/news"
+        first = (await client.get(base, headers=headers)).json()
+        second = (await client.get(base, headers=headers)).json()
+
+        assert [i["id"] for i in first["items"]] == [i["id"] for i in second["items"]]
+        # 同一 ts 内按 id 倒序（后写的在前）
+        ids = [i["id"] for i in first["items"]]
+        assert ids == sorted(ids, reverse=True)
+
+    async def test_empty_channel_returns_empty(self, client, create_channel):
+        """没有新闻时返回空列表 + total=0（而不是 404）。"""
+        _payload, headers, cid = await create_channel()
+
+        body = (await client.get("/api/channel/" + str(cid) + "/news", headers=headers)).json()
+        assert body["items"] == []
+        assert body["count"] == 0
+        assert body["total"] == 0
+
+    async def test_unknown_channel_404(self, client, create_channel):
+        """不存在的频道 → 404（而不是空列表）。"""
+        _payload, headers, _cid = await create_channel()
+        resp = await client.get("/api/channel/999999/news", headers=headers)
+        assert resp.status_code == 404
+
+    async def test_fields_complete_and_ms(self, client, session, create_channel):
+        """字段齐全，且 ts 是**毫秒**（与全系统 tick / WS 信封一致）。"""
+        _payload, headers, cid = await create_channel()
+        ts = 1_700_000_000_123
+        await self._add_news(
+            session, channel_id=cid, content="字段检查", ts=ts, symbol="MAT", source="event"
+        )
+
+        item = (
+            await client.get("/api/channel/" + str(cid) + "/news", headers=headers)
+        ).json()["items"][0]
+
+        assert set(item.keys()) == {"id", "channel_id", "content", "symbol", "source", "ts"}
+        assert item["symbol"] == "MAT"
+        assert item["source"] == "event"
+        assert item["ts"] == ts, "ts 必须是毫秒原值（本项目唯一的秒边界在 K 线）"
+        assert isinstance(item["ts"], int)
+
+    async def test_limit_over_max_422(self, client, create_channel):
+        """limit 超上限 → 422（与其它列表接口一致的 Query 校验）。"""
+        _payload, headers, cid = await create_channel()
+        resp = await client.get("/api/channel/" + str(cid) + "/news?limit=9999", headers=headers)
+        assert resp.status_code == 422
+
+    async def test_route_not_eaten_by_channel_id(self, client, create_channel):
+        """★ 路由顺序回归：子路径不会被单段路径 /{channel_id} 吃掉。
+
+        本文件其它用例踩过「/mine 被 /{channel_id} 吃掉」的坑，
+        因此给每条子路径都补一条回归。
+        """
+        _payload, headers, cid = await create_channel()
+        resp = await client.get("/api/channel/" + str(cid) + "/news", headers=headers)
+
+        assert resp.status_code == 200, f"路由被吃掉了：{resp.status_code} {resp.text}"
+        # 返回的必须是新闻列表结构，而不是频道详情
+        assert "items" in resp.json()

@@ -32,12 +32,13 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import LoanPanel from '@/components/Loan/LoanPanel.vue'
-import { usePositionStore, useUserStore } from '@/stores'
+import { useChannelStore, usePositionStore, useUserStore } from '@/stores'
 import { formatCompact } from '@/utils/format'
 
 const route = useRoute()
 const userStore = useUserStore()
 const positionStore = usePositionStore()
+const channelStore = useChannelStore()
 
 /** 本地存储键（记住收起状态） */
 const COLLAPSE_KEY = 'sidebar:collapsed'
@@ -59,6 +60,18 @@ const navItems: NavItem[] = [
   { name: 'game-positions', label: '持仓与账目', icon: '💼', match: '/game/positions' },
   { name: 'game-leaderboard', label: '排行榜', icon: '🏅', match: '/game/leaderboard' },
   { name: 'game-achievements', label: '成就', icon: '🏆', match: '/game/achievements' },
+  { name: 'channel-join', label: '加入频道', icon: '🎫', match: '/channel/join' },
+]
+
+/**
+ * 导演专属导航（仅导演/超管可见）。
+ *
+ * ⚠️ 前端藏起来只是「不让玩家看到无用的入口」，**不是权限**：
+ *    真正的权限在后端（/api/channel/create 校验角色）
+ *    与路由守卫（meta.roles）两处共同把守。
+ */
+const directorNavItems: NavItem[] = [
+  { name: 'director-home', label: '导演控制台', icon: '🎬', match: '/director' },
 ]
 
 /** 当前是否在某导航项下（高亮用） */
@@ -69,6 +82,9 @@ function isActive(item: NavItem): boolean {
   }
   return route.path.startsWith(item.match)
 }
+
+/** 是否显示导演导航 */
+const showDirectorNav = computed(() => userStore.isDirector)
 
 /** 是否显示侧边栏（已登录 + 非 blank 布局） */
 const visible = computed(
@@ -148,6 +164,38 @@ watch(
         </template>
       </router-link>
     </nav>
+
+    <!-- ================= 导演导航（仅导演可见） ================= -->
+    <nav v-if="showDirectorNav" class="flex flex-col gap-0.5 px-1.5 pb-1.5">
+      <div v-if="!collapsed" class="px-2 pb-0.5 pt-1.5 text-[10px] text-text-disabled">
+        导演
+      </div>
+      <router-link
+        v-for="item in directorNavItems"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
+        :class="
+          isActive(item)
+            ? 'bg-warning/15 font-medium text-warning'
+            : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+        "
+        :title="collapsed ? item.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
+        <span v-if="!collapsed" class="truncate-1">{{ item.label }}</span>
+      </router-link>
+    </nav>
+
+    <!-- ================= 当前频道（在频道内时显示返回入口） ================= -->
+    <router-link
+      v-if="!collapsed && channelStore.inChannel"
+      :to="{ name: 'channel-play', params: { id: String(channelStore.current?.id) } }"
+      class="mx-1.5 flex items-center gap-2 rounded-btn border border-accent/40 bg-accent/10 px-2 py-1.5 text-caption text-accent transition-colors hover:bg-accent/20"
+    >
+      <span class="shrink-0 text-title-sm leading-none">📡</span>
+      <span class="truncate-1">{{ channelStore.current?.name }}</span>
+    </router-link>
 
     <!-- ================= 账户速览（收起时不显示，信息量太大） ================= -->
     <div v-if="!collapsed" class="mx-1.5 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5">

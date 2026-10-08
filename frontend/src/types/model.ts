@@ -114,6 +114,18 @@ export interface UserProfile extends UserPublic {
   last_ip?: string | null
   /** 账号重置次数（成就系统用） */
   reset_count: number
+  /**
+   * 统计起点（最近一次重置时间）；null = 从未重置。
+   *
+   * ★ 后端用它把**盈利榜**清零（只统计此刻之后的结算单），
+   *   前端用它把**资金曲线**对齐到同一口径 ——
+   *   否则会出现「盈利榜是 0、资金曲线却还在往上爬」这种自相矛盾的画面。
+   *   结算单本身**不会**被删除（成就与战绩统计需要它）。
+   *
+   * ⚠️ 这是**无时区的 UTC 字符串**（后端 DateTime 列不存时区），
+   *    解析时需补 Z（见 utils/assetCurve.parseServerTime 的说明）。
+   */
+  stats_reset_at?: string | null
   /** 运营封禁（超级导演手动设置；与 frozen 不同，需人工解封） */
   banned: boolean
   is_director: boolean
@@ -412,6 +424,57 @@ export interface ChannelPlayer {
   /** 是否被断线冻结 */
   frozen: boolean
   joined_at: string
+}
+
+/** 频道玩家列表（ChannelPlayersResponse） */
+export interface ChannelPlayers {
+  channel_id: number
+  players: ChannelPlayer[]
+  /** 玩家总数（含离线） */
+  total: number
+  online_count: number
+}
+
+/** 离开频道的结果（ChannelLeaveResponse） */
+export interface ChannelLeaveResult {
+  ok: boolean
+  channel_id: number
+  /** 被平掉的持仓笔数（离开会平掉本频道全部持仓） */
+  closed_count: number
+  total_pnl: number
+  total_fee: number
+  balance_after: number
+  message: string
+}
+
+// ===========================================================================
+// 新闻（本轮新增：此前只有写入方与 WS 推送，没有读取接口）
+// ===========================================================================
+/**
+ * 一条新闻（NewsOut）。
+ *
+ * ⚠️ `ts` 是 **epoch 毫秒**（与全系统 tick / WS 信封一致）。
+ *    本项目唯一的「秒」边界是 K 线的 `time`（轻量图表要求），
+ *    新闻不是 —— 两者不要混用。
+ */
+export interface NewsItemModel {
+  id: number
+  /** 所属频道；null 表示 Mode A 全局新闻 */
+  channel_id?: number | null
+  content: string
+  symbol?: string | null
+  /** system / event / director 等（自由文本，后端不做枚举校验） */
+  source?: string | null
+  ts: number
+}
+
+/** 频道新闻列表（NewsListResponse） */
+export interface ChannelNewsList {
+  items: NewsItemModel[]
+  count: number
+  channel_id: number
+  /** 该频道新闻总数（不受 limit 影响） */
+  total?: number | null
 }
 
 // ===========================================================================

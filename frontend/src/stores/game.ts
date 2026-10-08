@@ -138,6 +138,14 @@ export const useGameStore = defineStore('game', () => {
   /** 服务器时间与本地的偏移（毫秒）—— 用于倒计时对齐，避免用玩家的本地时钟 */
   const serverTimeOffsetMs = ref(0)
 
+  /**
+   * 是否已让出行情源（频道模式）。
+   *
+   * 见 suspend() 的长说明：同一时刻只能有一个行情源拥有者，
+   * 否则 Mode A 与频道两路 tick 会在同一个 prices 上互相覆盖。
+   */
+  const suspended = ref(false)
+
   /** 自增序号（news/event 的本地 id） */
   let seq = 0
 
@@ -307,6 +315,16 @@ export const useGameStore = defineStore('game', () => {
 
   /** 连接（幂等）。已登录才需要调用 —— 后端会校验令牌。 */
   function connect(): void {
+    // ★ 让出期间不允许被任何页面“抢回”连接。
+    //
+    //   为什么需要：频道页（Mode B/C）与全局 Mode A 是**两套行情**，
+    //   而本 store 的 prices 是全局单例 —— 两路 tick 会互相覆盖，
+    //   表现为「价格每秒在两个值之间跳」。
+    //   因此进频道时由 channel store 调 suspend() 让出，
+    //   本函数在让出期间直接返回（Home.vue 等页面在 onMounted 里
+    //   无条件调 connect()，不拦的话它们会把连接又建回来）。
+    if (suspended.value) return
+
     if (client.value) {
       client.value.connect()
       return
@@ -365,8 +383,70 @@ export const useGameStore = defineStore('game', () => {
     client.value?.reconnectNow()
   }
 
+  // =========================================================================
+  // actions：市场源让出（频道模式）
+  // =========================================================================
+  /**
+   * 让出行情源（进频道时由 channel store 调用）。
+   *
+   * ★★ 为什么必须让出（而不是两条连接共存）★★
+   *   后端的 `manager.connect()` 是**按 (channel_id, user_id)** 去重的，
+   *   因此同时连 /ws/game（频道 0）与 /ws/channel/5 并不会互相踢 ——
+   *   技术上两条连接可以并存。
+   *   但本 store 的 `prices` 是**全局单例**，两条流都会写它：
+   *     Mode A 的价（如数学 8.10）与频道的价（导演拉到 3.00）
+   *   会在同一张图上每秒互相覆盖 —— 这才是真正的问题。
+   *
+   *   因此：**同一时刻只能有一个行情源拥有者。**
+   *   进频道 → 全局让出；离开频道 → 全局收回去。
+   */
+  function suspend(): void {
+    suspended.value = true
+    // 断开全局连接（不再自动重连），并清掉 Mode A 的行情与 K 线缓存 ——
+    // 残留的 Mode A 历史会被 K 线图当成频道历史画出来（见 market.historyEnabled）。
+    client.value?.close('进入频道，行情源切换')
+    client.value = null
+    connectionState.value = 'idle'
+    connectionMessage.value = '未连接（频道模式）'
+    resetPrices()
+  }
+
+  /** 收回行情源（离开频道时调用） */
+  function resume(): void {
+    if (!suspended.value) return
+    suspended.value = false
+    connect()
+  }
+
+  /** 清空行情与 K 线缓存（不清新闻/持仓 —— 那些由 reset() 负责） */
+  function resetPrices(): void {
+    Object.keys(prices).forEach((key) => delete prices[key])
+    Object.keys(prevPrices).forEach((key) => delete prevPrices[key])
+    lastTickAt.value = 0
+    eventTag.value = null
+    // K 线状态与本地桶一起清 —— 它属于「行情数据」，与上面的 prices 同生命周期
+    useMarketStore().reset()
+  }
+
+  /**
+   * 注入一帧行情（**供 channel store 转交频道 tick**）。
+   *
+   * 为什么频道行情也要写进本 store 而不是自建一份：
+   *   K 线图、下单面板、行情列表都读本 store 的 prices。
+   *   若频道另建一套价格，那些组件全都要改造成「双模式读两个源」——
+   *   改动面大且容易漏。把频道 tick 喂进同一条管道，
+   *   保住「页面只认一个价格源」这个简单结构。
+   *   前提正是 suspend()：同一时刻只有一路 tick 在写。
+   */
+  function ingestPrices(data: WsPricesData, tsMs?: number): void {
+    handlePrices(data, tsMs)
+  }
+
   /** 清空所有行情状态（切换账号/重置时用，避免上一个账号的新闻残留） */
   function reset(): void {
+    // 切换账号/重置时把「让出」状态也复位：
+    // 否则登出后再登录会停留在「频道模式」，全局行情永远不连。
+    suspended.value = false
     Object.keys(prices).forEach((key) => delete prices[key])
     Object.keys(prevPrices).forEach((key) => delete prevPrices[key])
     news.value = []
@@ -400,6 +480,7 @@ export const useGameStore = defineStore('game', () => {
     liquidations,
     achievements,
     serverTimeOffsetMs,
+    suspended,
     // getters
     isConnected,
     isMarketStalled,
@@ -413,6 +494,10 @@ export const useGameStore = defineStore('game', () => {
     connect,
     disconnect,
     reconnect,
+    suspend,
+    resume,
+    resetPrices,
+    ingestPrices,
     reset,
     shiftLiquidation,
     shiftAchievement,

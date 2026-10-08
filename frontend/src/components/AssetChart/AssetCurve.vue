@@ -53,6 +53,7 @@ import { useThemeStore, useUserStore } from '@/stores'
 import {
   ASSET_RANGE_MS,
   buildAssetCurve,
+  parseServerTime,
   profitRate,
   type AssetRange,
 } from '@/utils/assetCurve'
@@ -157,8 +158,40 @@ const lossColor = computed(() =>
 // ===========================================================================
 /** 曲线推导结果 */
 const curve = computed(() =>
-  buildAssetCurve(settlements.value, props.initialBalance, range.value, truncated.value),
+  buildAssetCurve(scopedSettlements.value, props.initialBalance, range.value, truncated.value),
 )
+
+/**
+ * ★ 本轮统计起点（最近一次重置时间，epoch 毫秒；null = 从未重置）。
+ *
+ * 为什么要用它过滤结算单：
+ *   用户规则是「重置会清空排行榜」。后端已按 `users.stats_reset_at`
+ *   把**盈利榜**清零（只统计此刻之后的结算单），而本曲线之前不过滤 ——
+ *   于是玩家会看到「盈利榜是 0、资金曲线却还在往上爬」这种矛盾。
+ *   两者必须用同一个判据，否则数字对不上。
+ *
+ * ⚠️ parseServerTime 会补 Z 按 UTC 解析（后端存的是无时区 UTC），
+ *    不补的话在 UTC+8 的机器上会差 8 小时 ——
+ *    表现为「刚重置完曲线还是旧的」（或反之）。
+ */
+const statsResetAtMs = computed<number | null>(() => {
+  const raw = userStore.profile?.stats_reset_at
+  if (!raw) return null
+  const ms = parseServerTime(raw)
+  return ms > 0 ? ms : null
+})
+
+/**
+ * 过滤后的结算单（只保留统计起点之后的）。
+ *
+ * 未重置过（stats_reset_at 为 null）时原样返回 ——
+ * 与后端排行榜的 `COALESCE(stats_reset_at, 1970-01-01)` 语义一致。
+ */
+const scopedSettlements = computed<Settlement[]>(() => {
+  const from = statsResetAtMs.value
+  if (from === null) return settlements.value
+  return settlements.value.filter((item) => parseServerTime(item.settled_at) > from)
+})
 
 /** 真实余额（权威值，来自 user store） */
 const realBalance = computed<number | null>(() =>
@@ -518,6 +551,19 @@ const rangeHint = computed(() => {
         <span class="text-[11px] text-text-disabled">平掉第一笔持仓后这里会出现曲线</span>
       </div>
     </div>
+
+    <!-- ================= 重置说明（曲线只显示本轮） ================= -->
+    <!--
+      重置后曲线会“重新开始”，不解释的话玩家会以为数据丢了。
+      这与盈利榜的归零是同一个判据（后端 stats_reset_at）。
+    -->
+    <p
+      v-if="statsResetAtMs !== null"
+      class="mx-3 mt-1 rounded-btn border border-border bg-bg-primary/50 px-2 py-1 text-[10px] leading-relaxed text-text-disabled"
+    >
+      你在 <span class="num-mono text-text-secondary">{{ formatDateTime(statsResetAtMs) }}</span>
+      重置过账号，因此曲线与盈利榜<b>只统计此后的交易</b>（结算记录仍完整保留）。
+    </p>
 
     <!-- ================= 偏差提示（诚实说明，见文件头） ================= -->
     <p

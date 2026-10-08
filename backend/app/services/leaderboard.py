@@ -23,6 +23,23 @@
 #   ⚠️ 本条属于设计文档未定义的补充口径，已登记在 docs/08 的待确认清单（P12）。
 #      若你想改成「余额 − 初始资金」或「含浮盈的实时权益」，只需改 _profit_rows()。
 #
+# 【统计起点：重置后盈利榜必须归零（本步新增）】
+#   用户需求：「重置会清空排行榜和资金和负债，但不会清除成就」。
+#   但账号重置**刻意保留结算单**（成就与战绩统计需要它们），
+#   而盈利榜的口径恰恰是 Σ(结算单盈亏) —— 于是重置后资金榜变了、
+#   **盈利榜却纹丝不动**，玩家会问「我重开了怎么榜上还有我」。
+#
+#   修法：`users.stats_reset_at` 记录最近一次重置时刻，
+#   盈利榜只统计该时刻**之后**的结算单（见 _reset_cutoff_filter）。
+#   效果：结算单历史保留（成就可用），盈利榜回到 0 —— 两边都不丢。
+#
+#   ⚠️ 两个容易写错的点（都踩过）：
+#     1) 结算单的时间列是 **`settled_at`**，**不是 `created_at`** ——
+#        `Settlement` 只继承 IdMixin，自己声明了 settled_at（见 models/settlement.py），
+#        根本没有 created_at 列。写成 created_at 会在运行时报 AttributeError。
+#     2) 过滤条件必须**逐用户**生效（拿该用户自己的 stats_reset_at 做基准），
+#        因此要 join users 后在 WHERE 里比较，不能在外层统一用一个时间点。
+#
 # 【排行榜缓存】
 #   core/redis.RedisKeys.leaderboard() 已定义 ZSet 缓存键，但**当前未启用**：
 #   原因是盈亏要按 settlements 实时聚合，缓存写入点分散在平仓/强平/重置多处，
@@ -32,6 +49,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
 
@@ -58,7 +76,6 @@ __all__ = [
     "get_profit_leaderboard",
     "get_leaderboard",
 ]
-
 # 排行维度
 SCOPE_BALANCE: str = "balance"
 SCOPE_PROFIT: str = "profit"
@@ -70,6 +87,45 @@ MAX_LIMIT: int = 200
 
 # 匿名玩家在榜单上的统一展示名（不暴露任何标识，避免击穿匿名性）
 ANONYMOUS_DISPLAY_NAME: str = "匿名玩家"
+
+#: 统计起点的哨兵值：`stats_reset_at` 为 NULL（从未重置）时用它。
+# 选 1970-01-01 而不是 datetime.min：
+#   · datetime.min 是 year 1，某些数据库方言的 DATETIME 范围不覆盖，
+#     且序列化/驱动层处理最小值时偶有边界问题；
+#   · 1970 是 Unix 纪元，任何真实结算单都必然晚于它，语义清晰。
+# 用真正的 datetime（而不是字符串 '1970-01-01'）：与 DateTime 列比较时类型一致，
+# SQLite 与 PostgreSQL 都不需要隐式转换，也不存在时区解释差异。
+_STATS_EPOCH: datetime = datetime(1970, 1, 1)
+
+
+# ===========================================================================
+# 统计起点过滤（本步新增：重置后盈利榜归零）
+# ===========================================================================
+def _reset_cutoff_filter() -> Any:
+    """盈利榜的「统计起点」过滤条件（逐用户生效）。
+
+    等价 SQL：`settlements.settled_at > COALESCE(users.stats_reset_at, '1970-01-01')`
+
+    ★ 两个必须写对的点：
+      1) 时间列是 **`Settlement.settled_at`**，不是 `created_at`
+         —— Settlement 没有 created_at 列（见文件头说明）。
+      2) 基准取**每个用户自己的** `stats_reset_at`，因此调用方必须先 join users。
+         若在外层统一套一个时间点，就会变成「按全局最后一次重置过滤所有人」，
+         把别人的历史盈亏也一并抹掉 —— 那是错的。
+
+    :return: SQLAlchemy 表达式，供 .where() 使用
+    """
+    return Settlement.settled_at > func.coalesce(User.stats_reset_at, _STATS_EPOCH)
+
+
+def _profit_sum_expr() -> Any:
+    """盈利合计表达式：Σ(pnl − fee)，NULL 时取 0。
+
+    抽成函数是为了让「主查询」与「我的名次」两处**必然使用同一个表达式** ——
+    它们若各写一遍，以后改口径（比如扣分红）就会漏改一处，
+    表现为「榜上的数和我的名次对不上」。
+    """
+    return func.coalesce(func.sum(Settlement.pnl - Settlement.fee), 0)
 
 
 # ===========================================================================
@@ -161,13 +217,19 @@ async def _profit_rows(
 ) -> Tuple[List[Tuple[User, Decimal]], int]:
     """取盈利排行的前 N 名 + 总人数。
 
-    盈利 = Σ(settlements.pnl − settlements.fee)（见文件头口径说明）。
+    盈利 = Σ(settlements.pnl − settlements.fee)，且**只统计统计起点之后**的结算单
+    （见文件头「统计起点」说明）。
     使用 LEFT JOIN：没有任何结算记录的上榜用户盈利为 0（而不是被排除），
     否则新注册玩家会从榜单上消失，看起来像「账号没生效」。
+    ⚠️ 重置过的玩家同样留在榜上，只是盈利归 0 —— 这是刻意的：
+       「清空排行榜」指的是**分数归零**，不是「把人踢下去」。
     """
-    profit_expr = func.coalesce(func.sum(Settlement.pnl - Settlement.fee), 0)
+    profit_expr = _profit_sum_expr()
     settled = (
         select(Settlement.user_id.label("user_id"), profit_expr.label("profit"))
+        # join users 才能逐用户地跟自己的 stats_reset_at 比较（见 _reset_cutoff_filter）
+        .join(User, User.id == Settlement.user_id)
+        .where(_reset_cutoff_filter())
         .group_by(Settlement.user_id)
         .subquery()
     )
@@ -273,12 +335,17 @@ async def _find_me(
             or 0
         )
     else:
-        profit_expr = func.coalesce(func.sum(Settlement.pnl - Settlement.fee), 0)
+        profit_expr = _profit_sum_expr()
         value = Decimal(
             str(
                 (
                     await session.execute(
-                        select(profit_expr).where(Settlement.user_id == me_id)
+                        select(profit_expr)
+                        # 同主查询：join users + 统计起点过滤（两处口径必须完全一致，
+                        # 否则会出现「榜上显示 500、我的名次却按 0 算」这种自相矛盾）
+                        .join(User, User.id == Settlement.user_id)
+                        .where(Settlement.user_id == me_id)
+                        .where(_reset_cutoff_filter())
                     )
                 ).scalar()
                 or 0
@@ -290,6 +357,8 @@ async def _find_me(
                     select(func.count())
                     .select_from(
                         select(Settlement.user_id, profit_expr.label("profit"))
+                        .join(User, User.id == Settlement.user_id)
+                        .where(_reset_cutoff_filter())
                         .group_by(Settlement.user_id)
                         .having(profit_expr > value)
                         .subquery()

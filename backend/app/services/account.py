@@ -43,15 +43,16 @@
 #   只要去点一下「重新开始」就解封了 —— 封禁形同虚设。
 #   因此这里显式**只**重置 frozen，并把这条约束写进测试。
 #
-# 【已知数据缺口：重置无法清空「盈利榜」】（本步发现，未修，如实记录）
-#   用户需求写的是「重置会清空排行榜」，但实际只能清空**资金榜**：
-#     · 资金榜 = users.balance → 重置后回到 100000，名次确实归零
-#     · 盈利榜 = Σ(settlements.pnl − settlements.fee)（见 services/leaderboard.py）
-#       而本函数**刻意保留结算单**（成就与战绩统计需要它们）
-#       → 重置后盈利榜纹丝不动，玩家会预期「我重开了怎么榜上还有我」
-#   要彻底修复需要引入「统计基准时刻」（如 users.stats_reset_at，
-#   盈利榜只统计它之后的结算单），属 schema 变更 + 排行榜查询改造，
-#   已登记为 docs/08 的待确认项，不在此处静默改变行为。
+# 【已知数据缺口（本步已修复）：重置无法清空「盈利榜」】
+#   用户需求写的是「重置会清空排行榜」，但本函数**刻意保留结算单**
+#   （成就与战绩统计需要它们），而盈利榜的口径恰恰是
+#   Σ(settlements.pnl − settlements.fee)（见 services/leaderboard.py）——
+#   于是重置后资金榜变了（余额回 100000），**盈利榜却纹丝不动**。
+#
+#   修复：每次重置写入 `users.stats_reset_at = 本次重置时刻`，
+#   盈利榜只统计该时刻**之后**的结算单（见 leaderboard._reset_cutoff_filter）。
+#   效果：结算单历史保留（成就可用），但盈利榜回到 0。
+#   两条路都不断：排行干净 + 历史不丢。
 
 from __future__ import annotations
 
@@ -247,6 +248,9 @@ async def reset_account(
     # ------------------------------------------------------------------
     user.balance = INITIAL_BALANCE
     user.reset_count = (user.reset_count or 0) + 1
+    # ★ 统计起点 = 本次重置时刻。盈利榜只统计它之后的结算单，
+    #   从而实现「重置清空排行榜」的需求（而结算单本身保留，见 models/user.py 说明）。
+    user.stats_reset_at = stamp
     # 只解冻 frozen（会话状态）；**不要**动 banned（运营封禁）
     user.frozen = False
     result.reset_count = user.reset_count
@@ -286,7 +290,7 @@ async def reset_account(
     ]
 
     logger.warning(
-        "账号已重置 user=%s 第 %s 次：余额 %s → %s，清除持仓 %d 笔 / 挂单 %d 笔 / 结清贷款 %d 笔（免债 %s）",
+        "账号已重置 user=%s 第 %s 次：余额 %s → %s，清除持仓 %d 笔 / 挂单 %d 笔 / 结清贷款 %d 笔（免债 %s），统计起点 %s",
         user.id,
         result.reset_count,
         result.balance_before,
@@ -295,6 +299,7 @@ async def reset_account(
         result.cancelled_orders,
         result.cleared_loans,
         result.waived_debt,
+        stamp,
     )
 
     return result

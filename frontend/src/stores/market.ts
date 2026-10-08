@@ -164,6 +164,30 @@ export const useMarketStore = defineStore('market', () => {
   /** 最近一次成功拉取的时间（排查用） */
   const lastFetchedAt = ref(0)
 
+  /**
+   * Mode A K 线历史是否可用（频道模式必须关闭）。
+   *
+   * ★★ 为什么需要这个开关（真实缺口）★★
+   *   `/api/market/klines` **没有 channel_id 参数**，
+   *   而后端的 `append_tick_to_kline` 只在 Mode A 的 tick 热路径上被调用
+   *   （services/market.publish_tick）—— **频道价格从不写入 K 线存储**。
+   *
+   *   后果：在频道页里调 ensureKLine 会拉到 Mode A 的历史
+   *   （例如数学 8.10），而频道的实时价是导演控制的（可能是 3.00）。
+   *   两者拼到同一张图上就是一张**假图** —— 比没有图更糟。
+   *
+   *   因此频道模式下：
+   *     · 跳过历史请求（本开关置 false）
+   *     · 走 getHistoryBars 的**本地兜底**分支 —— 用频道实时 tick 自己累积
+   *     · 切回 Mode A 时由 setHistoryEnabled 整体 reset，
+   *       避免频道价与 Mode A 历史混在同一个桶里
+   *
+   *   ⚠️ 副作用（已在频道页 UI 上如实告知玩家）：
+   *      频道内的 K 线是「进场之后从零开始累积」的，没有进场前的历史。
+   *      要真历史需要后端为每个频道单独存 K 线，属另一轮的事。
+   */
+  const historyEnabled = ref(true)
+
   // =========================================================================
   // getters
   // =========================================================================
@@ -392,6 +416,17 @@ export const useMarketStore = defineStore('market', () => {
     const apiPeriod = periodSpec(periodKey).apiPeriod
     const key = cacheKey(symbol, apiPeriod)
 
+    // ---- 频道模式：跳过 Mode A 历史（见 historyEnabled 说明）----
+    // 把缓存置空 + 状态置 ready：
+    //   · 置空让 getHistoryBars 落到本地兜底分支（用频道 tick 累积）
+    //   · 置 ready 避免图表一直显示「加载中」
+    if (!historyEnabled.value) {
+      klines[key] = []
+      status[key] = 'ready'
+      errors[key] = null
+      return
+    }
+
     // 已经有数据 → 直接用（切回来时不再请求）
     if ((klines[key]?.length ?? 0) > 0) {
       return
@@ -470,6 +505,24 @@ export const useMarketStore = defineStore('market', () => {
     inflight.clear()
   }
 
+  /**
+   * 设置 K 线历史是否可用（频道模式必须关掉，见 historyEnabled 说明）。
+   *
+   * ★ 切换市场源时必须**整体 reset**：
+   *   频道的 tick 已经写进了本地基础历史（localBaseHistory）与实时桶（activeBuckets），
+   *   若不清就切回 Mode A，这些频道价会与 Mode A 的历史拼在一起 ——
+   *   图表上会出现「历史上是 8.10、这一根突然从 3.00 开始」这种断层。
+   *   代价是切回时要重新拉一次历史（几百 KB、一次请求），完全可接受。
+   */
+  function setHistoryEnabled(enabled: boolean): void {
+    if (historyEnabled.value === enabled) return
+    historyEnabled.value = enabled
+    // 两种方向都要清：
+    //   关 → 清掉已缓存的 Mode A 历史（否则它会被当成频道历史画出来）
+    //   开 → 清掉频道 tick 累积的本地数据（否则混进 Mode A 历史）
+    reset()
+  }
+
   /** 供 UI 显示的概览（调试面板/测试用） */
   const cachedKeys = computed(() => Object.keys(klines))
 
@@ -480,6 +533,7 @@ export const useMarketStore = defineStore('market', () => {
     status,
     errors,
     lastFetchedAt,
+    historyEnabled,
     // getters
     priceOf,
     hasHistory,
@@ -492,6 +546,7 @@ export const useMarketStore = defineStore('market', () => {
     reloadKLine,
     getHistoryBars,
     getLiveBar,
+    setHistoryEnabled,
     clearSymbol,
     reset,
   }

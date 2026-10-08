@@ -84,6 +84,71 @@ export const routes: RouteRecordRaw[] = [
   },
 
   // -------------------------------------------------------------------------
+  // 广播频道（Mode B / C）
+  //
+  // ★ 为什么 /channel/:id/leaderboard 与 /channel/:id/news 也是
+  //   `channel-play` 的子视图（而不是独立顶级页）：
+  //   它们的入口都在频道页内部（底部排行榜「查看完整排行」、新闻入口），
+  //   且加载后**必须保持频道 WS 连接**（排行榜每 5 秒靠 player_update 刷新、
+  //   新闻靠 WS 推新）。若做成独立顶级页，跳过去会卸载频道页 → 连接被断
+  //   → 回来要重连、K 线重新累积，体验割裂且浪费。
+  // -------------------------------------------------------------------------
+  {
+    path: '/channel/join',
+    name: 'channel-join',
+    component: () => import('@/views/Channel/ChannelJoin.vue'),
+    meta: { title: '加入频道', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/channel/:id/play',
+    name: 'channel-play',
+    component: () => import('@/views/Channel/ChannelPlay.vue'),
+    meta: { title: '频道交易', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/channel/:id/leaderboard',
+    name: 'channel-leaderboard',
+    component: () => import('@/views/Channel/ChannelLeaderboard.vue'),
+    meta: { title: '频道排行', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/channel/:id/news',
+    name: 'channel-news',
+    component: () => import('@/views/Channel/ChannelNews.vue'),
+    meta: { title: '频道新闻', requiresAuth: true, layout: 'default' },
+  },
+
+  // -------------------------------------------------------------------------
+  // 导演控制台（仅有导演/超管身份可进）
+  //
+  // ⚠️ 这里**不能**用 layout: 'default'，因为导演控制台是全屏的 ——
+  //    但它仍然需要一个入口。当前用 default（带顶栏/侧边栏），
+  //    这样导演可以直接切回交易大厅；真正的全屏化等控制台功能做完再定。
+  // -------------------------------------------------------------------------
+  {
+    path: '/director',
+    name: 'director-home',
+    component: () => import('@/views/Director/DirectorHome.vue'),
+    meta: {
+      title: '导演控制台',
+      requiresAuth: true,
+      layout: 'default',
+      roles: ['director', 'super_director'],
+    },
+  },
+  {
+    path: '/director/:id/channel',
+    name: 'director-channel',
+    component: () => import('@/views/Director/DirectorChannel.vue'),
+    meta: {
+      title: '频道控制台',
+      requiresAuth: true,
+      layout: 'default',
+      roles: ['director', 'super_director'],
+    },
+  },
+
+  // -------------------------------------------------------------------------
   // 404：必须放在最后（pathMatch 是通配）
   // -------------------------------------------------------------------------
   {
@@ -103,18 +168,12 @@ export const routes: RouteRecordRaw[] = [
  * 个人中心：
  *   { path: '/profile', name: 'profile', component: () => import('@/views/Auth/Profile.vue'), meta: { title: '个人中心', requiresAuth: true } },
  *
- * 广播频道（Mode B / C）：
- *   { path: '/channel/join',        name: 'channel-join',        component: () => import('@/views/Channel/ChannelJoin.vue'),        meta: { title: '加入频道', requiresAuth: true } },
- *   { path: '/channel/:id/play',    name: 'channel-play',        component: () => import('@/views/Channel/ChannelPlay.vue'),        meta: { title: '频道交易', requiresAuth: true } },
- *   { path: '/channel/:id/news',    name: 'channel-news',        component: () => import('@/views/Channel/ChannelNews.vue'),        meta: { title: '频道新闻', requiresAuth: true } },
- *   { path: '/channel/:id/ranking', name: 'channel-leaderboard', component: () => import('@/views/Channel/ChannelLeaderboard.vue'), meta: { title: '频道排行', requiresAuth: true } },
- *
- * 导演控制台（roles: ['director', 'super_director']）：
- *   /director/login、/director/home、/director/:id/channel、/director/:id/price、
- *   /director/:id/events、/director/:id/players、/director/:id/script、/director/:id/settings
+ * ⚠️ 频道 / 导演路由已于本轮注册（见上方）。导演控制台剩余子页仍为空文件：
+ *   DirectorPriceControl / DirectorEvents / DirectorPlayers / DirectorScript /
+ *   DirectorSettings / DirectorLogin —— 下一轮连同控制台功能一起做。
  *
  * 超级导演后台（roles: ['super_director']）：
- *   /admin
+ *   /admin —— views/Admin/AdminPanel.vue 仍是空文件
  *
  * ⚠️ 仍未注册的已实现页面：views/Game/GameView.vue（仍是空文件，未实现）。
  */

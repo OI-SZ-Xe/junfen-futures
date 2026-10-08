@@ -21,7 +21,9 @@ export * from './account'
 export * from './loan'
 export * from './achievement'
 export * from './leaderboard'
+export * from './channel'
 
-// ⚠️ 仍然**不导出**的空文件：channel.ts / director.ts / market.ts 之外的
-//    尚未落地的模块。`export * from './channel'` 对空文件是合法的（编译能过），
+// ⚠️ 仍然**不导出**的空文件：director.ts
+//    `export * from './director'` 对空文件是合法的（编译能过），
 //    但会给人「这个模块已可用」的假象，报错位置会指向 import 处而不是定义处。
+//    导演控制台的功能（改价 / 事件 / 插针 / 踢人）下一轮实现时在这里补一行。

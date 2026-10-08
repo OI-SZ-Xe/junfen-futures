@@ -4,7 +4,8 @@
  *
  * 说明
  * ------------------------------------------------------------------
- *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan / achievement）。
+ *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan /
+ *   achievement / channel）。
  *   ⚠️ 未落地的 store（channel / director 等空文件）**不导出** —— 见文件尾说明。
  *
  *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
@@ -44,3 +45,8 @@ export { useLoanStore } from './loan'
 // 成就（含**唯一的** toast 队列，见 stores/achievement.ts 文件头）
 export { useAchievementStore } from './achievement'
 export type { AchievementToastItem } from './achievement'
+
+// 频道（Mode B / C：频道信息 + 玩家 + 新闻 + **频道 WS 连接**）
+// 它同时负责「全局行情源的让出/交还」，见 stores/channel.ts 文件头说明。
+export { useChannelStore } from './channel'
+export type { ChannelNewsItem } from './channel'
