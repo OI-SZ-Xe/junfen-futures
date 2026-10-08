@@ -22,8 +22,9 @@ export * from './loan'
 export * from './achievement'
 export * from './leaderboard'
 export * from './channel'
+export * from './director'
 
-// ⚠️ 仍然**不导出**的空文件：director.ts
-//    `export * from './director'` 对空文件是合法的（编译能过），
-//    但会给人「这个模块已可用」的假象，报错位置会指向 import 处而不是定义处。
-//    导演控制台的功能（改价 / 事件 / 插针 / 踢人）下一轮实现时在这里补一行。
+// ⚠️ 现在 api/ 下已无空文件（channel / director 本轮都落地了）。
+//    今后新增模块时仍应遵循同一条纪律：**没实现就不要导出** ——
+//    对空文件 `export *` 编译能过，但会给人「已可用」的假象，
+//    而报错位置会指向 import 处而不是定义处。

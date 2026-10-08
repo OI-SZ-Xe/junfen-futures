@@ -67,6 +67,7 @@ __all__ = [
     "manual_pin",
     "tick_channel",
     "tick_all_running",
+    "sorted_row_prices",
 ]
 
 

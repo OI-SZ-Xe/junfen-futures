@@ -1,145 +1,250 @@
 <!--
   文件路径: frontend/src/views/Director/DirectorChannel.vue
-  用途: 导演控制台（**骨架**）—— 左侧价格/事件/趋势，右侧玩家/操作/排行。
+  用途: 导演控制台（**完整功能**）—— 左栏价格与事件，右栏玩家与操作与日志。
 
-  本轮范围（用户明确指定）
+  本轮完成（用户清单 7 项）
   ------------------------------------------------------------------
-   「先做骨架 —— 左侧：价格控制区、事件触发、趋势路径（Mode B）；
-     右侧：玩家列表、操作面板、排行榜。具体功能下一轮做。」
-   因此本页只做**布局 + 数据接入 + 明确的占位说明**，不做提交逻辑。
-   ⚠️ 每个未实现的区块都写明「下一轮做什么」以及为什么现在不做，
-      避免下一个人（或下一轮的我）以为它已经能用。
+   1) 频道状态切换（开始 / 暂停 / 恢复 / 结束，结束二次确认）      → StatusControl
+   2) 价格控制 + 插针（品种选择 / 手动改价 / 滑块幅度 ±100%）      → PriceControl
+   3) 事件触发（5 个预设 + 自定义：品种 / 方向 / 幅度）            → EventTrigger
+   4) 操作面板（公告 / 敏感操作密码状态 / 指引）                    → OperationPanel
+   5) 玩家列表增强（余额·权益·浮盈·保证金·持仓·在线 + 行内三按钮）→ PlayerTable
+   6) 导演日志查看（最近 50 条：时间 / 操作 / 目标 / 详情）          → DirectorLogs
+   7) 左栏 / 右栏布局                                              → 本文件
 
-  ★ 已接入的真实功能（骨架也要能看）
-     · 频道信息（名称/模式/状态/邀请码/人数）—— GET /api/channel/:id
-     · 玩家列表（余额/权益/浮盈/保证金/持仓数/在线）—— GET /api/channel/:id/players
-     · 导演日志（最近的操作记录）—— 见下方说明
-     · 邀请码复制
-     · 频道开始/暂停/恢复/结束的**按钮位置**（功能下一轮接）
+  ★★ 四个关键设计决定
 
-  ★ 为什么日志也接入
-     导演改价、插针、强平都是**不可逆**的破坏性操作。
-     后端已经写 director_logs（每次操作一条），把这个列表放在控制台最显眼处，
-     能让导演自己看清「我刚才干了什么」——
-     这是拍摄时最有用的一个面板，而且成本极低（一个只读列表）。
+  1) **敏感操作密码窗口：10 分钟、内存态、延迟验证**（用户确认的方案 (b)）
+     详见 stores/director.ts 文件头的长说明。要点：
+       · 前端**没有**新增「单独验证密码」接口 ——
+         那会变成一个离线爆破密码的预言机（不产生业务痕迹、无频率限制）
+       · 第一次做强平 / 改资金时，弹窗里要求输密码；成功后开启 10 分钟窗口
+       · 密码只存在 Pinia 的内存 ref 里，**刷新页面即失效**，不写 localStorage
+       · 窗口内可手动「锁定」，且密码错误会自动锁定
 
-  ⚠️ 关于数据刷新
-     本页暂时用**手动刷新 + 玩家列表轮询**。WS（/ws/director/{id}）留到下一轮：
-     导演端要接收玩家的实时状态、爆仓预警等，那需要专门的 store 与
-     「行情源让出」处理（与 channel store 同一套机制，但更复杂）。
-     现在贸然接上会让「谁持有行情源」变成三方博弈（game / channel / director）。
+  2) **为什么价格表 2 秒轮询、玩家列表 5 秒轮询**（两处不同频率）
+     价格是「改价 / 插针」的**基准价**：显示滞后会让导演按旧价插针，
+     打出意料之外的幅度（比如以为插 -5% 实际是 -12%）。
+     玩家列表的变化慢得多（只有开平仓才动），5 秒足够。
+     轮询在 `document.hidden` 时**跳过** —— 老师切到别的标签页时不该继续打请求。
+
+  3) **导演端 WS 本轮不接（按用户确认）**
+     `/ws/director/{id}` 会推 snapshot + tick，但它会让「谁持有行情源」
+     从两方（game / channel）变三方，而现在的 `suspend/resume` 设计只覆盖两方。
+     功能先做完，最后统一处理 —— 这也避免了每加一个功能都要重想让出逻辑。
+
+  4) **页面上所有「危险」都有明确措辞与二次确认**
+     这个页面上的每个按钮都可能影响真实（模拟）资产：
+     插针会让玩家爆仓、强平不可逆、结束频道不可逆、踢人会平仓。
+     因此确认框里逐条列出后果，而不是笼统的「确定吗」。
 -->
 
 <script setup lang="ts">
-import { ElMessage } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { getChannelPlayers, getMyChannels } from '@/api/channel'
-import { CHANNEL_MODE_LABELS, CHANNEL_STATUS_LABELS, formatCompact, formatMoney } from '@/utils/format'
+import DirectorLogs from '@/components/Director/DirectorLogs.vue'
+import EventTrigger from '@/components/Director/EventTrigger.vue'
+import OperationPanel from '@/components/Director/OperationPanel.vue'
+import PlayerTable from '@/components/Director/PlayerTable.vue'
+import PriceControl from '@/components/Director/PriceControl.vue'
+import SensitiveActionDialog, {
+  type SensitiveMode,
+} from '@/components/Director/SensitiveActionDialog.vue'
+import StatusControl from '@/components/Director/StatusControl.vue'
+import { getMyChannels } from '@/api/channel'
+import { useDirectorStore } from '@/stores'
 import type { Channel, ChannelPlayer } from '@/types/model'
 
 const route = useRoute()
 const router = useRouter()
+const directorStore = useDirectorStore()
 
 /** 频道 ID */
 const channelId = computed(() => Number(route.params.id))
 
-/** 频道信息（导演视角，含邀请码 —— 从 /mine 里取） */
-const channel = ref<Channel | null>(null)
+/** 频道基础信息（含邀请码 —— 从 /channel/mine 取，见下方说明） */
+const channelBasic = ref<Channel | null>(null)
 
-/** 玩家列表 */
-const players = ref<ChannelPlayer[]>([])
+/** 初始化状态 */
+const initializing = ref(true)
+const loadFailed = ref(false)
 
-const loading = ref(false)
-const lastError = ref<string | null>(null)
-
-/** 自动刷新定时器（玩家列表每 5 秒刷一次；导演要盯着谁快爆了） */
-let refreshTimer: number | null = null
-const AUTO_REFRESH_MS = 5_000
-
-/** 是否开启自动刷新 */
+/** 自动刷新开关（玩家列表 + 价格表共用） */
 const autoRefresh = ref(true)
 
-// ===========================================================================
-// 派生
-// ===========================================================================
-/** 在线玩家 */
-const onlinePlayers = computed(() => players.value.filter((item) => item.is_online))
+/** 敏感操作弹窗 */
+const sensitiveVisible = ref(false)
+const sensitiveMode = ref<SensitiveMode>('liquidate')
+const sensitiveTarget = ref<ChannelPlayer | null>(null)
 
-/** 按权益排序（导演最关心的顺序：谁的钱最多、谁快爆了） */
-const sortedPlayers = computed(() => [...players.value].sort((a, b) => b.equity - a.equity))
+/** 定时器 */
+let playersTimer: number | null = null
+let pricesTimer: number | null = null
+let clockTimer: number | null = null
 
+// ===========================================================================
+// 初始化与轮询
+// ===========================================================================
 /**
- * ⚠️ 风险预警：权益接近 0 或保证金占用极高的玩家。
+ * 加载频道基础信息。
  *
- * 阈值用的是**显示用**的经验值（不是后端规则）——
- * 真正的爆仓判定在后端（保证金率 ≤ 0.5%）。
- * 这里只做「让导演一眼看到危险的人」，所以标注为「预警」而不是「即将爆仓」，
- * 避免导演以为这是后端判定的结论。
+ * ⚠️ 为什么要走 `/channel/mine` 而不是 `/channel/{id}`：
+ *   后者返回的是**玩家视角**（`ChannelPlayOut`，**没有邀请码**）；
+ *   导演要拿邀请码必须用 `/mine` 再按 id 匹配。
+ *   这是后端刻意的设计（一个接口只承担一种视角），
+ *   因此这里不能图省事直接用详情接口 —— 否则邀请码永远是空的。
  */
-const riskyPlayers = computed(() =>
-  sortedPlayers.value.filter((item) => item.margin_used > 0 && item.equity <= item.margin_used * 1.2),
-)
-
-/** 状态徽标 */
-const statusText = computed(() =>
-  channel.value ? (CHANNEL_STATUS_LABELS[channel.value.status] ?? channel.value.status) : '—',
-)
-
-/** 是否允许「开始」（只有 waiting/paused 能开始） */
-const canStart = computed(() => ['waiting', 'paused'].includes(channel.value?.status ?? ''))
-const canPause = computed(() => channel.value?.status === 'running')
-const canEnd = computed(() => channel.value?.status !== 'ended')
-
-// ===========================================================================
-// 数据
-// ===========================================================================
-async function loadChannel(): Promise<void> {
+async function loadBasic(): Promise<void> {
   try {
-    // 详情接口给的是**玩家视角**（无邀请码），
-    // 导演要拿邀请码必须走 /mine 再按 id 匹配（后端刻意的设计，见 schemas/channel.py）
     const mine = await getMyChannels()
-    channel.value = (mine.channels ?? []).find((item) => item.id === channelId.value) ?? null
-
-    if (!channel.value) {
-      // 不是自己的频道 → 回列表（不要在这里硬拉详情，那会 403）
-      lastError.value = '找不到该频道，或你不是它的导演'
+    const found = (mine.channels ?? []).find((item) => item.id === channelId.value)
+    if (!found) {
+      loadFailed.value = true
       return
     }
-
-    // 玩家列表接口对导演也开放（走 _is_director_of 分支）
-    const data = await getChannelPlayers(channelId.value)
-    players.value = data.players ?? []
+    channelBasic.value = found
   } catch (error) {
-    lastError.value = '频道数据加载失败'
+    loadFailed.value = true
     // eslint-disable-next-line no-console
-    console.warn('[director] 加载失败：', error)
+    console.warn('[director] 频道信息加载失败：', error)
   }
 }
 
-/** 只刷玩家列表（轮询用，不碰频道信息） */
-async function refreshPlayers(): Promise<void> {
+/** 每 tick 执行一次受「页面可见 + 自动刷新」控制的轮询 */
+function poll(): void {
+  if (!autoRefresh.value) return
+  // 页面不可见时跳过：老师切走标签页时不该继续打请求
+  if (typeof document !== 'undefined' && document.hidden) return
+  void directorStore.fetchPrices()
+  void directorStore.fetchPlayers()
+}
+
+/** 建立轮询定时器 */
+function startTimers(): void {
+  stopTimers()
+  // 价格：2 秒（改价/插针的基准价，滞后会打出意外幅度）
+  pricesTimer = window.setInterval(() => poll(), directorStore.PRICES_POLL_MS)
+  // 玩家：5 秒（只有开平仓才变，频率可以低）
+  playersTimer = window.setInterval(() => {
+    if (!autoRefresh.value || document.hidden) return
+    void directorStore.fetchPlayers()
+  }, directorStore.PLAYERS_POLL_MS)
+  // 密码窗口倒计时：1 秒（纯本地显示，不发请求）
+  clockTimer = window.setInterval(() => directorStore.tickClock(), 1_000)
+}
+
+function stopTimers(): void {
+  if (pricesTimer !== null) window.clearInterval(pricesTimer)
+  if (playersTimer !== null) window.clearInterval(playersTimer)
+  if (clockTimer !== null) window.clearInterval(clockTimer)
+  pricesTimer = null
+  playersTimer = null
+  clockTimer = null
+}
+
+async function init(): Promise<void> {
+  initializing.value = true
+  loadFailed.value = false
+
+  await loadBasic()
+  if (loadFailed.value || !channelBasic.value) {
+    initializing.value = false
+    return
+  }
+
+  // 用频道基础信息初始化 store（状态以 /prices 的返回为准，那里更实时）
+  await directorStore.init({
+    id: channelBasic.value.id,
+    name: channelBasic.value.name,
+    mode: channelBasic.value.mode,
+    status: channelBasic.value.status,
+    initial_fund: channelBasic.value.initial_fund,
+    player_count: channelBasic.value.player_count,
+    online_count: channelBasic.value.online_count,
+    can_trade: channelBasic.value.status === 'running',
+    member_role: null,
+    created_at: channelBasic.value.created_at,
+    ended_at: channelBasic.value.ended_at,
+  })
+
+  startTimers()
+  initializing.value = false
+}
+
+onMounted(() => {
+  void init()
+})
+
+onBeforeUnmount(() => {
+  stopTimers()
+  // 清掉密码窗口：离开控制台后不该保留「已验证」状态
+  // （这是安全考量 —— 别人接着用这台电脑时不该继承）
+  directorStore.lockSensitive()
+})
+
+// ---- 在频道间直接切换 → 重新初始化 ----
+watch(channelId, () => {
+  void init()
+})
+
+// ===========================================================================
+// 敏感操作
+// ===========================================================================
+function openSensitive(mode: SensitiveMode, player: ChannelPlayer): void {
+  sensitiveMode.value = mode
+  sensitiveTarget.value = player
+  sensitiveVisible.value = true
+}
+
+function handleSensitiveDone(payload: { message: string }): void {
+  ElMessage.success(payload.message)
+}
+
+// ===========================================================================
+// 踢人（需要二次确认，说明会平仓）
+// ===========================================================================
+async function handleKick(player: ChannelPlayer): Promise<void> {
+  const name = player.username ?? '匿名玩家'
   try {
-    const data = await getChannelPlayers(channelId.value)
-    players.value = data.players ?? []
+    await ElMessageBox.confirm(
+      `确定把「${name}」踢出频道？\n\n` +
+        (player.position_count > 0
+          ? `⚠️ 该玩家在本频道有 ${player.position_count} 笔持仓，会被**全部平掉**（按正常平仓处理，不算爆仓）。\n\n`
+          : '该玩家在本频道没有持仓。\n\n') +
+        '· 该玩家的连接会被断开，需要重新用邀请码加入\n' +
+        '· 其账户余额与其它频道的持仓不受影响\n\n' +
+        '确认踢出？',
+      '确认踢出玩家',
+      {
+        confirmButtonText: '踢出',
+        cancelButtonText: '取消',
+        type: 'warning',
+        customClass: 'pre-line-message',
+      },
+    )
   } catch {
-    // 轮询失败静默（下一轮会再试），避免每 5 秒弹一条提示
+    return
   }
-}
 
-async function refreshAll(): Promise<void> {
-  loading.value = true
-  lastError.value = null
-  await loadChannel()
-  loading.value = false
+  const result = await directorStore.kick(player.user_id)
+  if (!result) {
+    ElMessage.error(directorStore.lastError ?? '踢出失败')
+    return
+  }
+  ElMessage.success(result.message || `已踢出 ${name}`)
 }
 
 // ===========================================================================
-// 交互
+// 展示
 // ===========================================================================
-async function copyCode(): Promise<void> {
-  const code = channel.value?.invite_code
+/** 顶部状态徽标 */
+const statusMeta = computed(() => directorStore.statusMeta)
+
+/** 邀请码复制 */
+async function copyInviteCode(): Promise<void> {
+  const code = channelBasic.value?.invite_code
   if (!code) return
   try {
     if (navigator.clipboard && window.isSecureContext) {
@@ -159,364 +264,157 @@ async function copyCode(): Promise<void> {
   }
 }
 
-/** 占位提示：明确告诉导演「这个按钮下一轮才有功能」 */
-function notImplemented(what: string): void {
-  ElMessage.info(`${what}：下一轮实现`)
-}
-
-// ===========================================================================
-// 生命周期
-// ===========================================================================
-onMounted(async () => {
-  await refreshAll()
-
-  // 玩家列表自动刷新（导演要盯着谁在线、谁快爆了）
-  refreshTimer = window.setInterval(() => {
-    if (autoRefresh.value) void refreshPlayers()
-  }, AUTO_REFRESH_MS)
-})
-
-onBeforeUnmount(() => {
-  if (refreshTimer !== null) {
-    window.clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-})
+/** 频道结束后的提示（所有写操作都会被后端拒绝，这里提前说明） */
+const endedHint = computed(() => directorStore.status === 'ended')
 </script>
 
 <template>
   <div class="flex h-full min-h-0 flex-col">
-    <!-- ================= 顶部：频道信息 + 控制按钮 ================= -->
-    <header
-      class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-secondary px-3 py-2"
-    >
-      <div class="flex min-w-0 flex-wrap items-center gap-2.5">
-        <button
-          type="button"
-          class="rounded-btn px-1 text-text-secondary transition-colors hover:text-text-primary"
-          title="返回频道列表"
-          @click="router.push({ name: 'director-home' })"
-        >
-          ←
-        </button>
+    <!-- ================= 加载中 ================= -->
+    <div v-if="initializing" class="flex h-full items-center justify-center">
+      <span class="text-caption text-text-secondary">正在加载控制台…</span>
+    </div>
 
-        <span class="truncate-1 text-title-sm text-text-primary">
-          {{ channel?.name ?? '频道' }}
-        </span>
-
-        <span
-          class="rounded-tag border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent"
-        >
-          Mode {{ channel?.mode }}
-        </span>
-
-        <span class="rounded-tag border border-border px-1.5 py-0.5 text-[11px] text-text-secondary">
-          {{ statusText }}
-        </span>
-
-        <span class="text-[11px] text-text-disabled">
-          {{ channel ? (CHANNEL_MODE_LABELS[channel.mode] ?? '') : '' }}
-        </span>
-      </div>
-
-      <div class="flex shrink-0 items-center gap-2">
-        <!-- 邀请码 -->
-        <button
-          type="button"
-          class="rounded-btn border border-border px-2 py-0.5 text-[11px] text-text-secondary transition-colors hover:border-accent/50"
-          title="点击复制邀请码"
-          @click="copyCode"
-        >
-          邀请码 <span class="num-mono tracking-widest text-accent">{{ channel?.invite_code ?? '—' }}</span>
-        </button>
-
-        <span class="text-[11px] text-text-secondary">
-          在线
-          <span class="num-mono text-up">{{ onlinePlayers.length }}</span>
-          / <span class="num-mono">{{ players.length }}</span>
-        </span>
-
-        <button
-          type="button"
-          class="rounded-btn border border-border px-2 py-0.5 text-[11px] text-text-secondary transition-colors hover:bg-bg-tertiary"
-          :disabled="loading"
-          @click="refreshAll"
-        >
-          {{ loading ? '刷新中…' : '刷新' }}
-        </button>
-      </div>
-    </header>
-
-    <!-- ================= 错误 ================= -->
-    <div
-      v-if="lastError"
-      class="flex shrink-0 items-center justify-between gap-2 border-b border-danger/40 bg-danger/10 px-3 py-1.5 text-[11px] text-danger"
-    >
-      <span>{{ lastError }}</span>
+    <!-- ================= 加载失败 ================= -->
+    <div v-else-if="loadFailed" class="flex h-full flex-col items-center justify-center gap-3">
+      <span class="text-2xl">🎬</span>
+      <p class="text-caption text-text-secondary">找不到该频道，或你不是它的导演</p>
       <button
         type="button"
-        class="rounded-btn border border-danger/50 px-2 py-0.5 hover:bg-danger/10"
+        class="rounded-btn border border-border px-3 py-1 text-caption text-text-secondary hover:bg-bg-tertiary"
         @click="router.push({ name: 'director-home' })"
       >
-        返回列表
+        返回频道列表
       </button>
     </div>
 
-    <!-- ================= 主体两栏 ================= -->
-    <div class="flex min-h-0 flex-1">
-      <!-- ---------- 左：控制区（骨架） ---------- -->
-      <section class="scrollbar-thin flex min-h-0 w-[340px] shrink-0 flex-col gap-3 overflow-y-auto border-r border-border bg-bg-secondary p-3">
-        <!-- 频道状态控制 -->
-        <div class="rounded-card border border-border bg-bg-primary p-3">
-          <h3 class="mb-2 text-title-sm text-text-primary">频道控制</h3>
-          <div class="grid grid-cols-3 gap-1.5">
-            <button
-              type="button"
-              class="rounded-btn border border-up/50 px-2 py-1.5 text-[11px] text-up transition-colors hover:bg-up/10 disabled:opacity-40"
-              :disabled="!canStart"
-              @click="notImplemented('开始频道')"
-            >
-              开始
-            </button>
-            <button
-              type="button"
-              class="rounded-btn border border-warning/50 px-2 py-1.5 text-[11px] text-warning transition-colors hover:bg-warning/10 disabled:opacity-40"
-              :disabled="!canPause"
-              @click="notImplemented('暂停频道')"
-            >
-              暂停
-            </button>
-            <button
-              type="button"
-              class="rounded-btn border border-danger/50 px-2 py-1.5 text-[11px] text-danger transition-colors hover:bg-danger/10 disabled:opacity-40"
-              :disabled="!canEnd"
-              @click="notImplemented('结束频道')"
-            >
-              结束
-            </button>
-          </div>
-          <p class="mt-1.5 text-[10px] leading-relaxed text-text-disabled">
-            开始后玩家才能下单；结束不可逆（玩家会被移出频道）。
-          </p>
-        </div>
-
-        <!-- 价格控制（占位） -->
-        <div class="rounded-card border border-border bg-bg-primary p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <h3 class="text-title-sm text-text-primary">价格控制</h3>
-            <span class="rounded-tag border border-border px-1 text-[9px] text-text-disabled">
-              下一轮
-            </span>
-          </div>
-          <p class="text-[11px] leading-relaxed text-text-secondary">
-            手动改价（<span class="num-mono text-text-disabled">POST /api/director/price</span>）、
-            一键插针（<span class="num-mono text-text-disabled">/pin</span>）。
-          </p>
-          <p class="mt-1 text-[10px] leading-relaxed text-text-disabled">
-            接口已就绪（后端 13 个导演接口全部可用）。
-            下一轮做：品种选择 + 价格输入 + 滑块 + 快捷幅度按钮（±1% / ±5% / ±10%）。
-          </p>
-          <div class="mt-2 space-y-1.5 opacity-40">
-            <div class="h-7 rounded-btn border border-border bg-bg-secondary" />
-            <div class="h-7 rounded-btn border border-border bg-bg-secondary" />
-            <div class="h-7 rounded-btn border border-border bg-bg-secondary" />
-          </div>
-        </div>
-
-        <!-- 事件触发（占位） -->
-        <div class="rounded-card border border-border bg-bg-primary p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <h3 class="text-title-sm text-text-primary">事件触发</h3>
-            <span class="rounded-tag border border-border px-1 text-[9px] text-text-disabled">
-              下一轮
-            </span>
-          </div>
-          <p class="text-[11px] leading-relaxed text-text-secondary">
-            小测 / 月考 / 期末 / 适应性考试 / 黑天鹅
-            （<span class="num-mono text-text-disabled">POST /api/director/event</span>）。
-          </p>
-          <p class="mt-1 text-[10px] leading-relaxed text-text-disabled">
-            下一轮做：事件类型选择 + 受影响品种多选 + 幅度输入（留空则按概率分布随机）。
-          </p>
-        </div>
-
-        <!-- 趋势路径（Mode B 专属，占位） -->
-        <div class="rounded-card border border-border bg-bg-primary p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <h3 class="text-title-sm text-text-primary">趋势路径（Mode B）</h3>
-            <span class="rounded-tag border border-border px-1 text-[9px] text-text-disabled">
-              下一轮
-            </span>
-          </div>
-          <p class="text-[11px] leading-relaxed text-text-secondary">
-            设定本频道的价格趋势（上升 / 下降 / 震荡）与目标，系统在其上叠加随机扰动。
-          </p>
-          <p class="mt-1 text-[10px] leading-relaxed text-text-disabled">
-            ⚠️ Mode C 频道不显示本区块的<b>功能</b>（价格全手动，没有趋势路径）。
-            当前以占位展示，下一轮按 mode 条件渲染。
-          </p>
-        </div>
-
-        <!-- 操作面板（占位） -->
-        <div class="rounded-card border border-border bg-bg-primary p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <h3 class="text-title-sm text-text-primary">操作面板</h3>
-            <span class="rounded-tag border border-border px-1 text-[9px] text-text-disabled">
-              下一轮
-            </span>
-          </div>
-          <ul class="flex flex-col gap-1 text-[11px] leading-relaxed text-text-secondary">
-            <li>· 广播公告（<span class="num-mono text-text-disabled">/announce</span>）</li>
-            <li>· 调账（<span class="num-mono text-text-disabled">/balance</span>，需密码）</li>
-            <li>· 手动强平（<span class="num-mono text-text-disabled">/liquidate</span>，需密码）</li>
-            <li>· 踢出玩家（<span class="num-mono text-text-disabled">/kick</span>）</li>
-          </ul>
-        </div>
-      </section>
-
-      <!-- ---------- 右：玩家 + 排行 + 日志 ---------- -->
-      <section class="flex min-w-0 flex-1 flex-col bg-bg-primary">
-        <!-- 风险预警 -->
-        <div
-          v-if="riskyPlayers.length > 0"
-          class="shrink-0 border-b border-warning/40 bg-warning/10 px-3 py-1.5"
-        >
-          <div class="text-[11px] text-warning">
-            ⚠️ 风险预警（{{ riskyPlayers.length }} 人）：
-            <span class="text-text-secondary">
-              {{ riskyPlayers.map((p) => p.username ?? '匿名').join('、') }}
-            </span>
-          </div>
-          <p class="mt-0.5 text-[10px] text-text-disabled">
-            这些玩家权益已接近占用保证金。真正的爆仓判定在后端（保证金率 ≤ 0.5%）。
-          </p>
-        </div>
-
-        <!-- 玩家列表 -->
-        <div class="flex min-h-0 flex-1 flex-col">
-          <header class="flex h-8 shrink-0 items-center justify-between border-b border-border px-3">
-            <h3 class="text-title-sm text-text-primary">玩家列表</h3>
-            <label class="flex cursor-pointer items-center gap-1.5 text-[10px] text-text-disabled">
-              <input v-model="autoRefresh" type="checkbox" class="cursor-pointer" />
-              自动刷新（{{ AUTO_REFRESH_MS / 1000 }}s）
-            </label>
-          </header>
-
-          <div
-            v-if="sortedPlayers.length === 0"
-            class="flex flex-1 flex-col items-center justify-center gap-1"
+    <!-- ================= 主界面 ================= -->
+    <template v-else>
+      <!-- ---------- 顶部条 ---------- -->
+      <header
+        class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-secondary px-3 py-2"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            class="rounded-btn px-1 text-text-secondary transition-colors hover:text-text-primary"
+            title="返回频道列表"
+            @click="router.push({ name: 'director-home' })"
           >
-            <span class="text-xl">👥</span>
-            <span class="text-caption text-text-secondary">还没有玩家加入</span>
-            <span class="text-[11px] text-text-disabled">
-              把邀请码
-              <span class="num-mono text-accent">{{ channel?.invite_code ?? '—' }}</span>
-              发给同学
-            </span>
-          </div>
+            ←
+          </button>
 
-          <div v-else class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-            <!-- 表头 -->
-            <div
-              class="sticky top-0 z-10 grid grid-cols-[1.4fr_5rem_5rem_5rem_4rem_3.5rem_4rem] items-center gap-2 border-b border-border bg-bg-primary px-3 py-1.5 text-[10px] text-text-disabled"
-            >
-              <div>玩家</div>
-              <div class="text-right">余额</div>
-              <div class="text-right">权益</div>
-              <div class="text-right">浮动盈亏</div>
-              <div class="text-right">保证金</div>
-              <div class="text-right">持仓</div>
-              <div class="text-right">状态</div>
-            </div>
+          <span class="truncate-1 text-title-sm text-text-primary">
+            {{ channelBasic?.name ?? '频道' }}
+          </span>
 
-            <ul class="scrollbar-thin min-h-0 overflow-y-auto">
-              <li
-                v-for="player in sortedPlayers"
-                :key="player.user_id"
-                class="grid grid-cols-[1.4fr_5rem_5rem_5rem_4rem_3.5rem_4rem] items-center gap-2 border-b border-border/40 px-3 py-1.5 text-[11px] transition-colors hover:bg-bg-tertiary/40"
-              >
-                <div class="flex min-w-0 items-center gap-1.5">
-                  <span
-                    class="h-1.5 w-1.5 shrink-0 rounded-full"
-                    :class="player.is_online ? 'bg-up' : 'bg-text-disabled'"
-                  />
-                  <span class="truncate-1 text-text-primary">
-                    {{ player.username ?? '匿名玩家' }}
-                  </span>
-                  <span
-                    v-if="player.role === 'spectator'"
-                    class="shrink-0 rounded-tag border border-border px-1 text-[9px] text-text-disabled"
-                  >
-                    旁观
-                  </span>
-                </div>
+          <span
+            class="rounded-tag border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent"
+          >
+            Mode {{ channelBasic?.mode }}
+          </span>
 
-                <div class="num-mono text-right text-text-secondary">
-                  {{ formatCompact(player.balance) }}
-                </div>
+          <span class="rounded-tag border px-1.5 py-0.5 text-[11px]" :class="statusMeta.cls">
+            {{ statusMeta.text }}
+          </span>
 
-                <div class="num-mono text-right text-text-primary">
-                  {{ formatCompact(player.equity) }}
-                </div>
-
-                <div
-                  class="num-mono text-right"
-                  :class="
-                    player.unrealized_pnl > 0
-                      ? 'text-up'
-                      : player.unrealized_pnl < 0
-                        ? 'text-down'
-                        : 'text-text-disabled'
-                  "
-                >
-                  {{ formatCompact(player.unrealized_pnl) }}
-                </div>
-
-                <div class="num-mono text-right text-text-disabled">
-                  {{ formatCompact(player.margin_used) }}
-                </div>
-
-                <div class="num-mono text-right text-text-secondary">
-                  {{ player.position_count }}
-                </div>
-
-                <div class="text-right text-[10px]">
-                  <span v-if="player.frozen" class="text-warning">冻结</span>
-                  <span v-else-if="player.is_online" class="text-up">在线</span>
-                  <span v-else class="text-text-disabled">离线</span>
-                </div>
-              </li>
-            </ul>
-          </div>
+          <span class="text-[11px] text-text-secondary">
+            在线
+            <span class="num-mono text-up">{{ directorStore.onlineCount }}</span>
+            /
+            <span class="num-mono">{{ directorStore.players.length }}</span>
+          </span>
         </div>
 
-        <!-- 底部：排行榜（复用同一份数据，按权益排序取前 5） -->
-        <footer class="shrink-0 border-t border-border bg-bg-secondary px-3 py-2">
-          <h4 class="mb-1.5 text-caption font-medium text-text-primary">权益排行（前 5）</h4>
-          <div v-if="sortedPlayers.length === 0" class="text-[11px] text-text-disabled">暂无数据</div>
-          <ol v-else class="flex flex-col gap-0.5">
-            <li
-              v-for="(player, index) in sortedPlayers.slice(0, 5)"
-              :key="player.user_id"
-              class="flex items-center justify-between text-[11px]"
-            >
-              <span class="flex items-center gap-1.5">
-                <span class="num-mono w-4 text-text-disabled">{{ index + 1 }}</span>
-                <span class="text-text-primary">{{ player.username ?? '匿名玩家' }}</span>
-              </span>
-              <span class="num-mono text-text-secondary">{{ formatMoney(player.equity) }}</span>
-            </li>
-          </ol>
-        </footer>
-      </section>
-    </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <!-- 邀请码（点击复制） -->
+          <button
+            type="button"
+            class="rounded-btn border border-border px-2 py-0.5 text-[11px] text-text-secondary transition-colors hover:border-accent/50"
+            title="点击复制邀请码"
+            @click="copyInviteCode"
+          >
+            邀请码
+            <span class="num-mono tracking-widest text-accent">
+              {{ channelBasic?.invite_code ?? '—' }}
+            </span>
+          </button>
 
-    <!-- ================= 明确的「下一轮」说明条 ================= -->
-    <div
-      class="shrink-0 border-t border-accent/30 bg-accent/10 px-3 py-1 text-[10px] leading-relaxed text-accent"
-    >
-      本页为<b>骨架</b>：频道信息、玩家列表、风险预警、邀请码已可用；
-      价格控制 / 事件触发 / 趋势路径 / 操作面板为占位，下一轮实现（后端接口已全部就绪）。
-    </div>
+          <!-- 自动刷新开关 -->
+          <label class="flex cursor-pointer items-center gap-1 text-[10px] text-text-disabled">
+            <input
+              v-model="autoRefresh"
+              type="checkbox"
+              class="cursor-pointer"
+              title="关闭后不再自动轮询（可手动刷新）"
+            />
+            自动刷新
+          </label>
+
+          <button
+            type="button"
+            class="rounded-btn border border-border px-2 py-0.5 text-[11px] text-text-secondary transition-colors hover:bg-bg-tertiary"
+            :disabled="directorStore.loading"
+            @click="directorStore.refreshAll()"
+          >
+            {{ directorStore.loading ? '刷新中…' : '刷新' }}
+          </button>
+        </div>
+      </header>
+
+      <!-- ---------- 结束提示 ---------- -->
+      <div
+        v-if="endedHint"
+        class="shrink-0 border-b border-warning/40 bg-warning/10 px-3 py-1 text-[11px] text-warning"
+      >
+        频道已结束 —— 价格、事件、玩家操作都已禁用（历史日志与数据仍可查看）。
+      </div>
+
+      <!-- ---------- 主体两栏 ---------- -->
+      <div class="flex min-h-0 flex-1">
+        <!-- ============ 左栏：控制区 ============ -->
+        <section
+          class="scrollbar-thin flex min-h-0 w-[330px] shrink-0 flex-col gap-3 overflow-y-auto border-r border-border bg-bg-secondary p-3"
+        >
+          <!-- 1. 频道状态 -->
+          <StatusControl />
+
+          <!-- 2. 价格控制 + 插针 -->
+          <PriceControl />
+
+          <!-- 3. 事件触发 -->
+          <EventTrigger />
+        </section>
+
+        <!-- ============ 右栏：玩家 + 操作 + 日志 ============ -->
+        <section class="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto bg-bg-primary p-3">
+          <!-- 4. 玩家列表（含行内 强平 / 改资金 / 踢出） -->
+          <div class="flex min-h-[280px] shrink-0 flex-col">
+            <PlayerTable
+              v-model:auto-refresh="autoRefresh"
+              :poll-ms="directorStore.PLAYERS_POLL_MS"
+              @refresh="directorStore.fetchPlayers()"
+              @liquidate="(player) => openSensitive('liquidate', player)"
+              @adjust="(player) => openSensitive('balance', player)"
+              @kick="handleKick"
+            />
+          </div>
+
+          <!-- 5. 操作面板（公告 + 密码状态） -->
+          <OperationPanel class="shrink-0" />
+
+          <!-- 6. 操作日志 -->
+          <DirectorLogs class="shrink-0" />
+        </section>
+      </div>
+    </template>
+
+    <!-- ================= 敏感操作弹窗 ================= -->
+    <SensitiveActionDialog
+      v-model="sensitiveVisible"
+      :mode="sensitiveMode"
+      :target="sensitiveTarget"
+      @done="handleSensitiveDone"
+    />
   </div>
 </template>

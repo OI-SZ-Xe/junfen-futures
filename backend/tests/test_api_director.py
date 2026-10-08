@@ -36,6 +36,7 @@
 #   组 9  踢人（WS 广播对接）
 #   组 10 导演日志
 #   组 11 频道价格与全局行情隔离
+#   组 12 频道当前价 GET /prices（本步新增的只读出口，见组 12 说明）
 
 from __future__ import annotations
 
@@ -1528,3 +1529,230 @@ class TestPriceIsolation:
 
         # 而真实频道（创建时已发布整表）读到的就是自己的价，不回退
         assert market.get_channel_price(env["channel_id"], "MAT") is not None
+
+
+# ===========================================================================
+# 组 12：频道当前价（GET /api/director/prices）
+# ===========================================================================
+class TestDirectorPrices:
+    """验证目标：导演能读到本频道的当前价（改价与插针的基准价）。
+
+    为什么这个接口是被「补」出来的（第 5 例「数据在内存、只缺出口」）：
+      `channel_engine.sorted_row_prices()` 一直存在，但**只被内部调用** ——
+      全仓核对后确认**没有任何 REST 接口**能读到频道当前价，
+      唯一的出口是 WS `/ws/director/{id}` 的 snapshot，而导演端 WS 本轮不接。
+      没有它，导演改价只能盲填一个数、插针算不出「这一针会打到多少」。
+    """
+
+    async def test_prices_have_all_symbols(self, client, channel_env):
+        """★ 返回该频道全部品种的当前价（不是空表）。"""
+        env = await channel_env()
+        resp = await client.get(
+            f"/api/director/prices?channel_id={env['channel_id']}",
+            headers=env["director_headers"],
+        )
+        assert resp.status_code == 200, resp.text
+
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["channel_id"] == env["channel_id"]
+
+        symbols = [item["symbol"] for item in body["prices"]]
+        # 11 个品种（8 科目 + 3 班级），与 /api/symbols 一致
+        assert len(symbols) == 11, symbols
+        assert "MAT" in symbols
+        # 顺序固定（便于前端与品种表对齐），不应出现重复
+        assert len(set(symbols)) == 11
+
+    async def test_price_reflects_director_change(self, client, channel_env):
+        """★★ 改价后接口立刻反映新价（这是它作为「基准价」的核心价值）。"""
+        env = await channel_env()
+        cid = env["channel_id"]
+
+        await client.post(
+            "/api/director/price",
+            json={"channel_id": cid, "symbol": "MAT", "value": 3.5},
+            headers=env["director_headers"],
+        )
+
+        body = (
+            await client.get(f"/api/director/prices?channel_id={cid}", headers=env["director_headers"])
+        ).json()
+        price = next(item["price"] for item in body["prices"] if item["symbol"] == "MAT")
+        assert price == pytest.approx(3.5)
+
+    async def test_returns_channel_price_not_global(self, client, channel_env, session):
+        """★★ 返回的是**频道价**，不是 Mode A 全局价。
+
+        这是最容易写错的一处：若实现里误用 `market.get_all_prices()`（不带 channel_id），
+        导演会看到全局价，于是「我明明把数学改成了 1 块，界面显示还是 8 块10」，
+        然后他会继续改、越改越乱 —— 而且不报任何错。
+        """
+        env = await channel_env()
+        cid = env["channel_id"]
+
+        set_current_price("MAT", "8.00")  # Mode A 全局价
+        await client.post(
+            "/api/director/price",
+            json={"channel_id": cid, "symbol": "MAT", "value": 1.25},
+            headers=env["director_headers"],
+        )
+
+        body = (
+            await client.get(f"/api/director/prices?channel_id={cid}", headers=env["director_headers"])
+        ).json()
+        price = next(item["price"] for item in body["prices"] if item["symbol"] == "MAT")
+
+        assert price == pytest.approx(1.25), "必须是频道价（1.25），不是全局价（8.00）"
+        assert market.get_current_price("MAT") == Decimal("8.00"), "全局价不该被动过"
+
+    async def test_is_read_only(self, client, channel_env):
+        """★★ 接口**只读** —— 连续调用不得改变任何价格。
+
+        为什么专门测这条：它有 `ensure_engine` 调用（会创建/同步引擎），
+        实现上很容易顺手 `publish_prices` 一下「让它更完整」，
+        而 publish_prices 会写频道价格镜像 —— 那就把「读」变成了「写」。
+        """
+        env = await channel_env()
+        cid = env["channel_id"]
+
+        await client.post(
+            "/api/director/price",
+            json={"channel_id": cid, "symbol": "MAT", "value": 2.5},
+            headers=env["director_headers"],
+        )
+        before = market.get_current_price("MAT", cid)
+
+        for _ in range(3):
+            await client.get(f"/api/director/prices?channel_id={cid}", headers=env["director_headers"])
+
+        assert market.get_current_price("MAT", cid) == before, "只读接口不得改动价格"
+
+    async def test_status_and_running_reflect_state(self, client, channel_env):
+        """status / running 反映频道状态（running ↔ paused）。"""
+        env = await channel_env()  # 夹具默认已 start
+        cid = env["channel_id"]
+
+        running = (
+            await client.get(f"/api/director/prices?channel_id={cid}", headers=env["director_headers"])
+        ).json()
+        assert running["status"] == "running"
+        assert running["running"] is True
+
+        await client.post(
+            "/api/director/pause", json={"channel_id": cid}, headers=env["director_headers"]
+        )
+
+        paused = (
+            await client.get(f"/api/director/prices?channel_id={cid}", headers=env["director_headers"])
+        ).json()
+        assert paused["status"] == "paused"
+        assert paused["running"] is False, "暂停后引擎不应再推进 tick"
+
+    async def test_player_forbidden(self, client, channel_env):
+        """★ 玩家（即使是本频道成员）→ 403。"""
+        env = await channel_env()
+        resp = await client.get(
+            f"/api/director/prices?channel_id={env['channel_id']}",
+            headers=env["player_headers"],
+        )
+        assert resp.status_code == 403
+
+    async def test_other_director_forbidden(self, client, channel_env, make_director):
+        """★★ 别的频道的导演 → 403（导演是互相隔离的租户）。"""
+        env = await channel_env()
+        _other_id, other_headers = await make_director("other_dir")
+
+        resp = await client.get(
+            f"/api/director/prices?channel_id={env['channel_id']}", headers=other_headers
+        )
+        assert resp.status_code == 403
+
+    async def test_super_director_allowed(self, client, channel_env, make_super_director):
+        """super_director 可管理所有频道 → 200。"""
+        env = await channel_env()
+        _super_id, super_headers = await make_super_director("super_prices")
+
+        resp = await client.get(
+            f"/api/director/prices?channel_id={env['channel_id']}", headers=super_headers
+        )
+        assert resp.status_code == 200, resp.text
+
+    async def test_requires_auth(self, client, channel_env):
+        """未登录 → 401。"""
+        env = await channel_env()
+        resp = await client.get(f"/api/director/prices?channel_id={env['channel_id']}")
+        assert resp.status_code == 401
+
+    async def test_unknown_channel_404(self, client, channel_env):
+        """不存在的频道 → 404（而不是空价格表）。"""
+        env = await channel_env()
+        resp = await client.get("/api/director/prices?channel_id=999999", headers=env["director_headers"])
+        assert resp.status_code == 404
+
+    async def test_fields_and_json_numbers(self, client, channel_env):
+        """字段齐全，且价格是 **JSON 数字**（不是字符串）。
+
+        前端要用它做算术（滑块幅度 → 目标价），字符串会变成拼接。
+        """
+        env = await channel_env()
+        body = (
+            await client.get(
+                f"/api/director/prices?channel_id={env['channel_id']}",
+                headers=env["director_headers"],
+            )
+        ).json()
+
+        expected = {
+            "ok",
+            "channel_id",
+            "mode",
+            "status",
+            "running",
+            "prices",
+            "tick_count",
+            "broadcast_count",
+            "online_count",
+        }
+        assert set(body.keys()) == expected, set(body.keys()) ^ expected
+
+        assert set(body["prices"][0].keys()) == {"symbol", "price"}
+        assert isinstance(body["prices"][0]["price"], (int, float))
+        assert isinstance(body["prices"][0]["symbol"], str)
+
+    async def test_mode_reported(self, client, channel_env):
+        """mode 字段如实反映频道模式（B / C）。"""
+        env_c = await channel_env(mode="C", director_name="mode_c_dir", player_name="mode_c_player")
+        body_c = (
+            await client.get(
+                f"/api/director/prices?channel_id={env_c['channel_id']}",
+                headers=env_c["director_headers"],
+            )
+        ).json()
+        assert body_c["mode"] == "C"
+
+        env_b = await channel_env(mode="B", director_name="mode_b_dir", player_name="mode_b_player")
+        body_b = (
+            await client.get(
+                f"/api/director/prices?channel_id={env_b['channel_id']}",
+                headers=env_b["director_headers"],
+            )
+        ).json()
+        assert body_b["mode"] == "B"
+
+    async def test_route_not_confused_with_price(self, client, channel_env):
+        """★ 路由回归：`/prices` 不能被 `/price` 吃掉（反之亦然）。
+
+        两条路径只差一个字母，且 /price 是 POST、/prices 是 GET ——
+        若哪天有人把 /prices 误写成 POST /price 的别名，
+        导演控制台会拿到改价响应而不是价格表，且**不会报错**。
+        """
+        env = await channel_env()
+        resp = await client.get(
+            f"/api/director/prices?channel_id={env['channel_id']}",
+            headers=env["director_headers"],
+        )
+        body = resp.json()
+        # 必须是价格表结构，不是改价结果结构
+        assert "prices" in body
+        assert "old_price" not in body

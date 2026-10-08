@@ -5,8 +5,8 @@
  * 说明
  * ------------------------------------------------------------------
  *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan /
- *   achievement / channel）。
- *   ⚠️ 未落地的 store（channel / director 等空文件）**不导出** —— 见文件尾说明。
+ *   achievement / channel / director）。
+ *   ⚠️ 未落地的 store **不导出** —— 见文件尾说明。
  *
  *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
  *   但会给人「这个 store 已经可用」的假象，用到时才发现没有任何导出，
@@ -50,3 +50,7 @@ export type { AchievementToastItem } from './achievement'
 // 它同时负责「全局行情源的让出/交还」，见 stores/channel.ts 文件头说明。
 export { useChannelStore } from './channel'
 export type { ChannelNewsItem } from './channel'
+
+// 导演控制台（价格 / 事件 / 插针 / 强平 / 改资金 / 公告 / 状态 / 踢人 / 日志）
+// ★ 它持有「敏感操作密码窗口」（10 分钟、内存态），见 stores/director.ts 文件头。
+export { useDirectorStore, PASSWORD_WINDOW_MS } from './director'

@@ -83,6 +83,8 @@ from app.schemas.director import (
     DirectorPinRequest,
     DirectorPriceRequest,
     DirectorPriceResponse,
+    DirectorPricesResponse,
+    DirectorSymbolPrice,
 )
 from app.services import channel_engine
 from app.services.achievement import (
@@ -237,6 +239,61 @@ async def _channel_positions(session: DbSession, channel_id: int, user_id: int) 
 def _entry_or_none(channel_id: int):
     """取频道引擎注册表条目（可能是 None）。"""
     return channel_engine.get_entry(channel_id)
+
+
+# ===========================================================================
+# 0. 频道当前价（只读，导演控制台的基准价）
+# ===========================================================================
+@router.get(
+    "/prices",
+    response_model=DirectorPricesResponse,
+    summary="频道当前价",
+    description=(
+        "返回该频道各品种的当前价，以及引擎模式/状态/累计 tick 数。\n\n"
+        "**为什么要这个接口**：导演改价与插针都需要基准价 ——\n"
+        "不知道当前价就得盲填一个数，而 `pct` 是相对幅度、没基准价就算不出打到多少。\n"
+        "此前**没有任何 REST 接口**能读到频道行情（`sorted_row_prices` 一直存在但只被内部调用，\n"
+        "唯一出口是导演端 WS 的 snapshot，而 WS 本轮不接）。\n\n"
+        "⚠️ 返回的是**内存当前值**，会随 tick 变化 —— 前端应轮询，不要当一次性快照。\n"
+        "本接口**只读**、没有副作用，因此不需要二次密码验证。"
+    ),
+)
+async def list_prices(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorPricesResponse:
+    """频道当前价（导演视角）。
+
+    :raises ChannelNotFoundError:  频道不存在
+    :raises PermissionDeniedError: 不是该频道的导演
+
+    ★ 为什么要 ensure_engine 而不是只读：
+      频道刚创建、或服务重启后还没有人连进来时，注册表里可能没有该频道的条目，
+      此时直接读会得到空价格表 —— 导演会看到「全是 —」，以为坏了。
+      ensure_engine 是幂等的（已存在时不重建引擎），
+      因此这里「确保有引擎再读」比「读到空就报错」更符合导演的预期。
+    """
+    channel = await _require_channel_director(session, user, channel_id)
+    await channel_engine.ensure_engine(session, channel)
+
+    entry = _entry_or_none(channel.id)
+    table = channel_engine.sorted_row_prices(channel.id)
+
+    return DirectorPricesResponse(
+        ok=True,
+        channel_id=channel.id,
+        mode=entry.mode if entry is not None else None,
+        status=channel.status,
+        running=bool(entry.running) if entry is not None else False,
+        prices=[
+            DirectorSymbolPrice(symbol=symbol, price=money(price))
+            for symbol, price in table.items()
+        ],
+        tick_count=entry.tick_count if entry is not None else 0,
+        broadcast_count=entry.broadcast_count if entry is not None else 0,
+        online_count=len(manager.connections_in_channel(channel.id)),
+    )
 
 
 # ===========================================================================

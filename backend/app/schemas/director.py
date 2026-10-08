@@ -47,6 +47,8 @@ __all__ = [
     "DirectorBalanceResponse",
     "DirectorKickResponse",
     "DirectorChannelStateResponse",
+    "DirectorSymbolPrice",
+    "DirectorPricesResponse",
     "DirectorLogOut",
     "DirectorLogsResponse",
 ]
@@ -307,6 +309,45 @@ class DirectorChannelStateResponse(OrmModel):
     online_count: int = Field(default=0, description="当前在线连接数")
     delivered: int = Field(default=0, description="状态消息送达连接数")
     message: str = Field(default="")
+
+
+class DirectorSymbolPrice(OrmModel):
+    """一个品种的当前价（导演视角）。"""
+
+    symbol: str
+    price: Money
+
+
+class DirectorPricesResponse(OrmModel):
+    """频道当前价（GET /api/director/prices）。
+
+    ★ 为什么需要这个接口（本步新增，第 5 例「数据在内存、只缺出口」）
+      导演控制台的核心操作是「改价」与「插针」，两者都需要知道**基准价**：
+        · 改价：不知道当前价，就得盲填一个数（填错一个数量级全场爆仓）
+        · 插针：`pct` 是相对幅度，没有基准价就算不出「这一针会打到多少」
+      但全仓核对后确认：**没有任何 REST 接口能读到频道当前价** ——
+      `channel_engine.sorted_row_prices()` 一直存在，只被内部调用；
+      唯一能拿到频道行情的是 WS `/ws/director/{id}` 的 snapshot，
+      而导演端 WS 本轮不接（三方行情源问题，见 docs/08 A62）。
+
+      因此补一个**只读**接口。它不做任何写入、不需要二次验证（没有副作用）、
+      仍然要求「你是该频道的导演」（别的导演的频道价属于商业机密）。
+
+    ⚠️ 本接口返回的是**内存当前值**，会随 tick 变化；
+       前端应对它做**轮询**（与玩家列表同一节拍），不要当成一次性快照。
+    """
+
+    ok: bool = True
+    channel_id: int
+    mode: Optional[str] = Field(default=None, description="引擎模式 B / C")
+    status: ChannelStatus = Field(description="频道状态")
+    running: bool = Field(description="引擎是否在推进 tick（仅 running 为真）")
+    prices: List[DirectorSymbolPrice] = Field(
+        default_factory=list, description="各品种当前价（顺序固定，便于前端对齐）"
+    )
+    tick_count: int = Field(default=0, description="该频道累计推进的 tick 数")
+    broadcast_count: int = Field(default=0, description="累计广播次数")
+    online_count: int = Field(default=0, description="当前在线连接数")
 
 
 class DirectorLogOut(OrmModel):
