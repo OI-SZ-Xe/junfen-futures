@@ -64,3 +64,15 @@ class SettlementListResponse(OrmModel):
     win_rate: Optional[float] = Field(
         default=None, description="胜率 0~1；无记录时为 null"
     )
+    liquidated_count: int = Field(
+        default=0,
+        description=(
+            "强平笔数（reason=liquidated），即生涯爆仓次数。\n\n"
+            "★ 为什么放在这里而不是单开一个 /stats 接口：\n"
+            "  它本来就是结算单的一个聚合（同一个 WHERE、同一次扫描），\n"
+            "  单独开一个接口会让「爆仓次数」与「结算单列表」有了两个真源。\n"
+            "★ 与账号重置的关系：结算单在重置时**刻意保留**（成就与战绩统计需要），\n"
+            "  因此这个数字是**生涯累计**，不会因为「重新开始」而归零。\n"
+            "  前端必须这样标注，否则玩家会以为重置后次数应该清零。"
+        ),
+    )

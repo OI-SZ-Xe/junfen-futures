@@ -94,6 +94,13 @@ class ErrorCode:
     USER_BANNED: Final[str] = "USER_BANNED"
     SELF_OPERATION_FORBIDDEN: Final[str] = "SELF_OPERATION_FORBIDDEN"
 
+    # ---------- 账号安全 ----------
+    # 「修改密码时旧密码错误」单独一个码（不复用 AUTH_FAILED）的原因：
+    #   AUTH_FAILED 是「登录失败」（此时没有登录态，前端应跳登录页）；
+    #   而这个错误发生在**已登录**状态下的一次确认，前端应当聚焦在
+    #   「旧密码」输入框上原地报错，而不是把人踢到登录页。
+    INVALID_PASSWORD: Final[str] = "INVALID_PASSWORD"
+
 
 # ===========================================================================
 # 业务异常基类
@@ -218,6 +225,21 @@ class PermissionDeniedError(AppException):
 
     code: str = ErrorCode.FORBIDDEN
     message: str = "没有执行该操作的权限"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class InvalidPasswordError(AppException):
+    """旧密码校验失败（修改密码时）。
+
+    为什么是 403 而不是 401：
+      调用方**已经通过令牌认证**（用户是登录状态），这次失败的是
+      「对敏感操作的二次确认」。用 401 会让前端误以为令牌过期，
+      触发刷新流程甚至把人踢下线 —— 而他只是把旧密码打错了。
+      这与导演控制台敏感操作的密码校验保持同一策略（见 api/director.py）。
+    """
+
+    code: str = ErrorCode.INVALID_PASSWORD
+    message: str = "旧密码不正确"
     status_code: int = status.HTTP_403_FORBIDDEN
 
 

@@ -43,7 +43,11 @@ from app.core.redis import get_redis
 from app.core.security import verify_access_token
 from app.models.base import UserRole
 from app.models.user import User
-from app.services.auth import is_token_revoked, token_subject_id
+from app.services.auth import (
+    is_token_before_password_change,
+    is_token_revoked,
+    token_subject_id,
+)
 
 __all__ = [
     "get_db",
@@ -137,6 +141,12 @@ async def _load_user_from_token(
     # 黑名单检查：登出后的令牌立即失效（Redis 不可用时放行，见 services/auth 说明）
     if await is_token_revoked(redis, payload):
         raise InvalidTokenError("登录凭证已失效，请重新登录")
+
+    # 改密码之后的旧令牌立即失效（按用户的失效标记，见 services/auth 的长说明）：
+    # 逐令牌黑名单治不了这个场景 —— 改密时只拿着一个 jti，
+    # 另外几台设备的令牌 jti **根本不知道**，必须按用户比对签发时间。
+    if await is_token_before_password_change(redis, payload):
+        raise InvalidTokenError("密码已修改，请重新登录")
 
     try:
         user_id = token_subject_id(payload)

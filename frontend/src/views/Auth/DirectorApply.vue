@@ -44,6 +44,7 @@ import { computed, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { useAdminStore } from '@/stores'
+import { DISCLAIMER_TEXT } from '@/utils/constants'
 
 /** 密码 UTF-8 字节上限（与后端 BCRYPT_MAX_PASSWORD_BYTES 一致） */
 const BCRYPT_MAX_PASSWORD_BYTES = 72
@@ -232,6 +233,24 @@ async function handleSubmit(): Promise<void> {
       >
         返回交易大厅
       </button>
+
+      <!--
+        ================= 免责声明 =================
+        ★ 为什么这个页面**必须**自己带一份（与 Login / Register 同样的理由）：
+          本页是 blank 布局（无顶栏/页脚），而页脚的 DisclaimerBar 只存在于
+          default 布局。因此不在这里写一份，它就没有免责声明了。
+
+        ⚠️ 这是一个**公开页**（不需要登录）—— 意味着它很可能是
+           「一个访客看到的第一屏」，也正是需求里说的「片头」。
+           片头没有免责声明属于合规缺失，不能靠「反正页脚有」自圆其说。
+
+        文案取自 constants.DISCLAIMER_TEXT（单一真源，不得改动）。
+      -->
+      <div class="mt-4 border-t border-border pt-3">
+        <p class="text-center text-[11px] leading-relaxed text-text-disabled">
+          {{ DISCLAIMER_TEXT }}
+        </p>
+      </div>
     </div>
   </div>
 </template>

@@ -154,6 +154,21 @@ export interface LoginResponse extends TokenPair {
   user: UserProfile
 }
 
+/**
+ * 修改密码的响应（POST /api/auth/change-password）。
+ *
+ * ★ 多出来的两个字段不是「顺便给的」：
+ *   · 令牌对：拿到新令牌才能让**当前设备不掉线**（见 api/auth.ts 的说明）
+ *   · revoked_others：其它设备的旧登录是否真的失效了。
+ *     Redis 不可用时为 false —— 此时必须**如实提示**
+ *     「已改密码，但其它设备可能仍是登录状态」，而不是笼统说已安全登出。
+ */
+export interface ChangePasswordResponse extends TokenPair {
+  /** 其它设备的旧登录是否已失效（Redis 不可用时为 false） */
+  revoked_others: boolean
+  message: string
+}
+
 // ===========================================================================
 // 交易（/api/trade）
 // ===========================================================================

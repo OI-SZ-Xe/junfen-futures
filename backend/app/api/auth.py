@@ -29,6 +29,8 @@ from app.api.deps import ClientIp, CurrentUser, DbSession, RedisDep, bearer_sche
 from app.core.exceptions import InvalidTokenError, UserNotFoundError
 from app.core.security import verify_access_token, verify_refresh_token
 from app.schemas.auth import (
+    ChangePasswordRequest,
+    ChangePasswordResponse,
     LoginRequest,
     LoginResponse,
     LogoutRequest,
@@ -40,8 +42,11 @@ from app.schemas.common import MessageResponse
 from app.schemas.user import UserProfile
 from app.services.auth import (
     authenticate_user,
+    change_password,
+    is_token_before_password_change,
     is_token_revoked,
     issue_tokens,
+    mark_password_changed,
     register_user,
     revoke_token,
     token_subject_id,
@@ -141,6 +146,14 @@ async def refresh(
     if await is_token_revoked(redis, claims):
         raise InvalidTokenError("刷新令牌已失效，请重新登录")
 
+    # ★ 改密码后，**改密之前签发的 refresh token 也必须失效**
+    #   否则会出现一个很实际的漏洞：
+    #     「我改密码了，但另一台设备上用旧的 refresh token 一刷，
+    #       又拿到一对全新的合法令牌」—— 改密码形同虚设。
+    #   而 access token 只有 7 天、refresh 有 30 天，后者才是主要风险。
+    if await is_token_before_password_change(redis, claims):
+        raise InvalidTokenError("密码已修改，请重新登录")
+
     try:
         user_id = token_subject_id(claims)
     except ValueError as exc:
@@ -212,3 +225,76 @@ async def logout(
 async def me(user: CurrentUser) -> UserProfile:
     """当前登录用户信息。"""
     return UserProfile.from_user(user)
+
+
+# ===========================================================================
+# 修改密码
+# ===========================================================================
+@router.post(
+    "/change-password",
+    response_model=ChangePasswordResponse,
+    summary="修改密码",
+    description=(
+        "校验旧密码后设置新密码（设计文档未明确要求，但注册/登录/登出都有，"
+        "没有改密码则意味着「设错了就永久错了」）。\n\n"
+        "**成功后**：\n"
+        "· 其它设备的登录状态立即失效（按签发时间判定，不再依赖逐个 jti 拉黑）\n"
+        "· 本设备无感换用新令牌对（不会把人踢下线）\n\n"
+        "旧密码错误返回 **403 INVALID_PASSWORD**（不是 401）—— 调用方是已登录状态，"
+        "用 401 会让前端误以为令牌过期而触发刷新甚至踢下线。"
+    ),
+)
+async def change_my_password(
+    payload: ChangePasswordRequest,
+    user: CurrentUser,
+    session: DbSession,
+    redis: RedisDep,
+) -> ChangePasswordResponse:
+    """修改当前用户密码。
+
+    :raises InvalidPasswordError: 旧密码不正确（403）
+    :raises AppException:        新密码非法（400 VALIDATION_ERROR）
+
+    ★ 事务顺序（每一步都不能颠倒）：
+      1) 校验并写入新哈希（服务层，只改内存对象）
+      2) **先把旧时间戳写进 Redis**，再签发新令牌
+         —— 若颠倒，新令牌的 iat 可能等于改密时刻（同一秒），
+            而在严格小于的比较下它是「不小于」所以安全；
+            但反过来（先签发、后写标记且标记早于 iat）也没问题。
+            真正要避免的是「签发完令牌才写标记、且写标记失败」，
+            这会让新令牌也被判为失效 —— 所以先写标记再签发，
+            并且标记失败也不阻断（见下）。
+      3) commit（服务层只 flush，路由层负责提交）
+    """
+    # ---- 1. 校验 + 写入新哈希（失败会抛异常，不会走到 commit）----
+    change_password(user, payload.old_password, payload.new_password)
+    await session.flush()
+
+    # ---- 2. 标记「此刻改了密码」→ 使其它设备的旧令牌失效 ----
+    # ⚠️ 这一句失败（Redis 不可用）**不能**让改密码失败：
+    #    用户的目的是改掉密码，那件事已经做成了。
+    #    缺失的只是一个增强的失效；用 revoked_others=False 如实告知前端。
+    revoked_others = await mark_password_changed(redis, user.id)
+
+    await session.commit()
+
+    # ---- 3. 给**当前设备**签发新令牌（否则自己也被踢下线）----
+    # 刷新一次拿最新状态（改密码不改其它字段，但保持与登录接口一致的写法）
+    await session.refresh(user)
+    tokens = issue_tokens(user)
+
+    logger.info(
+        "用户 %s 修改了密码（其它设备失效=%s）",
+        user.id,
+        revoked_others,
+    )
+
+    return ChangePasswordResponse(
+        **tokens,
+        revoked_others=revoked_others,
+        message=(
+            "密码修改成功"
+            if revoked_others
+            else "密码已修改，但令牌吊销服务暂不可用 —— 其它设备的登录状态可能仍然有效"
+        ),
+    )

@@ -28,8 +28,10 @@ __all__ = [
     "LoginRequest",
     "RefreshRequest",
     "LogoutRequest",
+    "ChangePasswordRequest",
     "TokenPair",
     "LoginResponse",
+    "ChangePasswordResponse",
     "BCRYPT_MAX_PASSWORD_BYTES",
     "USERNAME_MIN_LENGTH",
     "USERNAME_MAX_LENGTH",
@@ -130,6 +132,68 @@ class TokenPair(OrmModel):
     token_type: str = Field(default="bearer", description="令牌类型，固定 bearer")
     expires_in: int = Field(description="访问令牌有效秒数")
     refresh_expires_in: int = Field(description="刷新令牌有效秒数")
+
+
+class ChangePasswordRequest(OrmModel):
+    """POST /api/auth/change-password 请求体。
+
+    ★ 为什么把长度校验写在 Field 上而不是只依赖服务层：
+      写在 Field 上会直接变成 **422**（带字段定位），前端能把错误
+      精确显示在对应输入框；而服务层抛的是 400，只能整体提示。
+      服务层仍然会再查一次 —— 因为服务层还要被非 HTTP 入口调用（未来可能的
+      后台代重置），不能依赖 pydantic。
+
+    ⚠️ 上界 72 是**字节**而不是字符（见下方 validator 的说明）。
+       这里写 max_length=64 是粗筛（64 个 ASCII 字符 = 64 字节，安全），
+       真正的中文超长判定在 validator 里按字节算。
+    """
+
+    old_password: str = Field(min_length=1, max_length=64, description="当前密码")
+    new_password: str = Field(min_length=6, max_length=64, description="新密码，至少 6 位")
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password(cls, value: str) -> str:
+        """按 UTF-8 **字节数**校验新密码（bcrypt 只处理前 72 字节）。
+
+        为什么不能只靠 max_length=64：
+          64 个中文字符在 UTF-8 下是 192 字节，而 bcrypt 只取前 72 字节 ——
+          超出部分会被**静默丢弃**，于是「两次输入的密码后段不同」也能登录。
+          这个坑很隐：不报错、只是认证行为变得难以预测。
+        """
+        if not value:
+            raise ValueError("新密码不能为空")
+        if len(value.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+            raise ValueError(
+                f"新密码过长（UTF-8 编码后不得超过 {BCRYPT_MAX_PASSWORD_BYTES} 字节）"
+            )
+        return value
+
+
+class ChangePasswordResponse(TokenPair):
+    """改密码成功后的返回体。
+
+    ★★ 为什么要**返回新的令牌对**（而不是只返回一条 message）
+      改密码会让「签于此刻之前的令牌」全部失效（见 services/auth.py 的
+      `is_token_before_password_change`）。若只返回消息，那么**当前这台设备**
+      手里的 access token 也是改密之前签的 → 下一个请求就会 401，
+      用户刚改完密码就被踢到登录页 —— 他会以为「改密码把账号弄坏了」。
+
+      因此改密成功后立即签发新令牌对，前端无感替换：
+        · 当前设备：拿着新令牌继续用，不掉线
+        · 其它设备：旧令牌 iat 早于改密时刻 → 下一次请求即 401
+      一举两得，而且这是业界标准做法（GitHub、Google 都是这么做的）。
+
+    `revoked_others` 告知前端「其它设备的失效是否确实生效了」：
+      若 Redis 不可用，标记写不进去 → 返回 False。
+      此时必须**如实告诉用户**「已改密码，但其它设备的登录状态可能仍然有效」,
+      而不是笼统地说「您已被安全登出」。
+    """
+
+    revoked_others: bool = Field(
+        description="其它设备的旧登录是否已失效（Redis 不可用时为 false）"
+    )
+    message: str = Field(default="密码修改成功")
 
 
 class LoginResponse(TokenPair):

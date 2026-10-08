@@ -386,6 +386,71 @@ class TestMustNotTouch:
         after = (await client.get("/api/position/settlements", headers=headers)).json()
         assert after["count"] == before["count"]
 
+    async def test_liquidated_count_survives_reset(self, client, session, make_user):
+        """★ 重置后 `liquidated_count`（生涯爆仓次数）**不归零**。
+
+        ⚠️ 这一条是给个人中心的「爆仓次数」用的。
+           玩家看到「重新开始」后会很自然地期待「战绩也清零了」，
+           但结算单是**刻意保留**的（成就与战绩统计需要），
+           因此这个数字是**生涯累计**。
+
+           —— 测试钉住的是「事实」，而界面负责把这件事说清楚
+              （个人中心里标注「生涯累计，重置不清零」）。
+           若哪天有人把重置改成删结算单，这条用例会立刻变红。
+        """
+        _, headers = await make_user("reset_liqcount")
+
+        # 造一笔结算单，并把它的 reason 改成 liquidated（模拟一次爆仓）
+        order = await client.post(
+            "/api/trade/order",
+            headers=headers,
+            json={"symbol": "MAT", "side": "buy", "type": "market", "quantity": 5},
+        )
+        position_id = order.json()["position_id"]
+        await client.post(
+            "/api/trade/close", headers=headers, json={"position_id": position_id}
+        )
+
+        from sqlalchemy import select
+
+        from app.models.base import SettlementReason
+        from app.models.settlement import Settlement
+
+        settlement = (
+            await session.execute(select(Settlement).limit(1))
+        ).scalars().first()
+        assert settlement is not None
+        settlement.reason = SettlementReason.LIQUIDATED
+        await session.commit()
+
+        before = (await client.get("/api/position/settlements", headers=headers)).json()
+        assert before["liquidated_count"] == 1
+
+        await make_insolvent(session, "reset_liqcount")
+        await client.post(ENDPOINT, headers=headers)
+
+        after = (await client.get("/api/position/settlements", headers=headers)).json()
+        assert after["liquidated_count"] == 1, "爆仓次数是生涯累计，重置不清零"
+
+    async def test_settlement_summary_fields(self, client, make_user):
+        """★ 结算单汇总字段都在，且类型正确（个人中心直接消费它们）。"""
+        _, headers = await make_user("settle_shape")
+
+        body = (await client.get("/api/position/settlements", headers=headers)).json()
+        # 新账号：全部为 0，但字段必须在
+        assert set(body.keys()) >= {
+            "items",
+            "count",
+            "total_pnl",
+            "total_fee",
+            "win_count",
+            "loss_count",
+            "win_rate",
+            "liquidated_count",
+        }
+        assert body["liquidated_count"] == 0
+        assert isinstance(body["liquidated_count"], int)
+
     async def test_does_not_touch_other_users(self, client, session, make_user):
         """★ 只重置自己（归属安全）。
 

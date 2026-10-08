@@ -84,6 +84,22 @@ export const routes: RouteRecordRaw[] = [
   },
 
   // -------------------------------------------------------------------------
+  // 个人中心（需登录）
+  //
+  // ★ 路径放在 /profile 而不是 /game/profile：
+  //   它属于**账号层**（改密码、导出数据、重置账号），不是游戏内页面。
+  //   与 /director/apply 同一层级的考虑：按语义分组，不按菜单位置分组。
+  // ⚠️ requiresAuth 必须为 true：页面内容全是「我的」数据，
+  //   未登录时会一片空白（而不是报错），很容易被当成 bug。
+  // -------------------------------------------------------------------------
+  {
+    path: '/profile',
+    name: 'profile',
+    component: () => import('@/views/Auth/Profile.vue'),
+    meta: { title: '个人中心', requiresAuth: true, layout: 'default' },
+  },
+
+  // -------------------------------------------------------------------------
   // 广播频道（Mode B / C）
   //
   // ★ 为什么 /channel/:id/leaderboard 与 /channel/:id/news 也是

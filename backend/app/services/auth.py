@@ -34,7 +34,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
+    AppException,
     AuthenticationError,
+    ErrorCode,
+    InvalidPasswordError,
     RateLimitedError,
     UsernameAlreadyExistsError,
 )
@@ -45,6 +48,8 @@ from app.core.security import (
     needs_rehash,
     verify_password,
 )
+from app.core.config import get_settings
+from app.schemas.auth import BCRYPT_MAX_PASSWORD_BYTES
 from app.models.base import UserRole
 from app.models.user import User
 from app.services.position import now_utc
@@ -62,6 +67,11 @@ __all__ = [
     "issue_tokens",
     "revoke_token",
     "is_token_revoked",
+    "change_password",
+    "PASSWORD_MIN_LENGTH",
+    "password_changed_key",
+    "mark_password_changed",
+    "is_token_before_password_change",
     "token_subject_id",
     "failure_key",
     "lock_key",
@@ -93,6 +103,120 @@ def lock_key(username: str) -> str:
 def revoked_key(jti: str) -> str:
     """已失效令牌（黑名单）键。"""
     return f"jf:auth:revoked:{jti}"
+
+
+def password_changed_key(user_id: int) -> str:
+    """「该用户最近一次改密码的时刻」键（epoch 秒）。
+
+    ★★ 为什么需要这个（而不是只把当前令牌加黑名单）
+      JWT 是无状态的，改密码后**旧令牌仍然合法**，直到它自然过期。
+      本项目的 access token 有效期是 **7 天**（JWT_EXPIRE_MINUTES 默认 10080）——
+      也就是说：如果只改密码不做别的，**被窃取的会话会继续可用一周**，
+      而用户以为「我改密码就安全了」。这在共享电脑的校园场景尤其糟。
+
+      ⚠️ 逐令牌加黑名单解决不了这个问题：改密时手上只有一个 jti，
+         另外几台设备的令牌 jti **根本不知道**。
+         因此必须用「**按用户**的时间戳」：令牌签发时间早于该时刻 → 失效。
+
+    ★ 为什么用 Redis 而不是 users 表加一列：
+      ① 不必改 schema、不必写迁移；
+      ② TTL 天然清理 —— 当最长令牌寿命（access 7 天 / refresh 30 天）
+         过去后，所有早于该时刻的令牌都已自然过期，这条记录就没意义了。
+    """
+    return f"jf:auth:pwdchanged:{int(user_id)}"
+
+
+# ===========================================================================
+# 账号安全：改密码后使旧令牌失效
+# ===========================================================================
+def _password_changed_ttl_seconds() -> int:
+    """标记的存活时长 = 最长令牌寿命 + 一点余量。
+
+    取 refresh 与 access 的较大者：refresh token 有效期更长（默认 30 天），
+    若 TTL 只按 access 算，会出现「标记已过期但 refresh 还能用」的窗口 ——
+    那正是我们要堵的洞。
+    """
+    settings = get_settings()
+    longest = max(
+        int(settings.JWT_REFRESH_EXPIRE_MINUTES),
+        int(settings.JWT_EXPIRE_MINUTES),
+    )
+    return longest * 60 + 60  # 多留 60 秒，避免临界点上刚好漏掉
+
+
+async def mark_password_changed(redis: Optional[Redis], user_id: int) -> bool:
+    """记录「该用户在此时刻改了密码」。
+
+    :return: 是否成功写入（Redis 不可用返回 False）
+
+    ⚠️ 调用方**不要**因为返回 False 而让改密失败：
+       密码本身已经改掳（那是用户的目的），只是一个增强失效
+       没生效而已。应当提示「已修改，但其它设备可能仍处于登录状态」。
+    """
+    if redis is None:
+        return False
+
+    now_ts = int(datetime.now(tz=timezone.utc).timestamp())
+    try:
+        await redis.set(
+            password_changed_key(user_id),
+            str(now_ts),
+            ex=_password_changed_ttl_seconds(),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("写入改密码标记失败（旧令牌可能仍有效）: %s", exc)
+        return False
+
+
+async def is_token_before_password_change(
+    redis: Optional[Redis], payload: Dict[str, Any]
+) -> bool:
+    """该令牌是否**签于**用户最近一次改密码之前（→ 应当失效）。
+
+    Redis 不可用时返回 False（放行）——与 is_token_revoked 保持同一取舍，
+    理由见文件头「令牌黑名单」一节：不能因为缓存故障把全部已登录用户踢下线。
+
+    ★★ 比较用 **iat**（签发时间）而不是「当前时间」：
+       改密后我们会给当前设备**签发新令牌对**（否则用户自己也被踢下线）；
+       新令牌的 iat 晚于改密时刻 → 不会被误杀。
+       而其它设备手里的旧令牌 iat 更早 → 正确失效。
+    """
+    if redis is None:
+        return False
+
+    try:
+        user_id = token_subject_id(payload)
+    except ValueError:
+        # 载荷里没有可用的 sub → 交给上层处理（他们会报 InvalidTokenError）
+        return False
+
+    try:
+        raw = await redis.get(password_changed_key(user_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取改密码标记失败（放行）: %s", exc)
+        return False
+
+    if not raw:
+        return False
+
+    try:
+        changed_at = int(raw)
+    except (TypeError, ValueError):
+        # 值被写坏（如手动塞了字符串）→ 宁可放行也不要误杀所有登录
+        logger.warning("改密码标记值非法（忽略）: %r", raw)
+        return False
+
+    iat = payload.get("iat")
+    try:
+        issued_at = int(iat)
+    except (TypeError, ValueError):
+        # 没有 iat 的老令牌：无法判定。
+        # 选择**放行**而不是失效：否则发一个格式不同的令牌就能把
+        # 全部用户踢下线（拒绝服务），代价比「可能漏掉一个旧令牌」大。
+        return False
+
+    return issued_at < changed_at
 
 
 # ===========================================================================
@@ -361,3 +485,68 @@ def token_subject_id(payload: Dict[str, Any]) -> int:
         return int(subject)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"令牌 sub 不是合法的用户 ID: {subject!r}") from exc
+
+
+# ===========================================================================
+# 修改密码
+# ===========================================================================
+# 新密码的最小长度。与注册一致（见 schemas/auth.py 的 Field(min_length=6)）——
+# 若这里更宽松，就会出现「改密码能设成 3 位、注册不能」的怪事。
+PASSWORD_MIN_LENGTH: int = 6
+
+
+def change_password(
+    user: User,
+    old_password: str,
+    new_password: str,
+) -> None:
+    """校验旧密码并替换为新密码（**只改内存对象，不 flush**）。
+
+    :raises InvalidPasswordError: 旧密码不正确（403，见异常类说明）
+    :raises AppException:        新密码与旧密码相同 / 太短 / 过长（VALIDATION_ERROR 400）
+
+    为什么放在服务层：
+      改密码需要「校验旧密码 → 校验新密码 → 重新哈希」三步的固定顺序，
+      且以后可能多入口（导演后台帮人重置、匿名玩家绑定账号）。
+      逻辑只有一份才不会出现某个入口漏校验的情况。
+
+    ⚠️ 事务由调用方掌握（本项目约定：服务层只 flush，路由层 commit）。
+    """
+    # ---- 1. 旧密码校验 ----
+    # 用 ``or ""`` 兜底：匿名玩家的 password_hash 可能为 NULL，
+    # 此时 verify_password 会拿到空串而直接失败（而不是抛 TypeError）。
+    if not verify_password(old_password, user.password_hash or ""):
+        logger.warning("修改密码失败：旧密码不正确 user=%s", user.id)
+        raise InvalidPasswordError("旧密码不正确")
+
+    # ---- 2. 新密码的基本校验 ----
+    # 按**字节**而不是字符：bcrypt 只处理明文前 72 字节（与 schemas/auth.py 一致），
+    # 30 个中文字符在 UTF-8 下是 90 字节 —— 按字符数校验会放过去，
+    # 然后在 hash_password 阶段抛异常变成 500。
+    #
+    # ⚠️ 这里必须用 AppException + VALIDATION_ERROR，项目里**没有**
+    #    `ValidationError` 这个类（同类校验一律这么写，见 api/trade.py）。
+    if len(new_password.encode("utf-8")) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise AppException(
+            f"新密码过长（UTF-8 编码后不得超过 {BCRYPT_MAX_PASSWORD_BYTES} 字节）",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+    if len(new_password) < PASSWORD_MIN_LENGTH:
+        raise AppException(
+            f"新密码至少 {PASSWORD_MIN_LENGTH} 位",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+
+    # ---- 3. 新旧密码不能相同 ----
+    # 不是一个「安全策略」而是一个防误操作检查：
+    # 用户以为自己改了密码（而实际输入的是旧密码）时，他会以为
+    # 「已经防住了那个知道我旧密码的人」—— 实际上什么都没变。
+    if new_password == old_password:
+        raise AppException(
+            "新密码不能与旧密码相同",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
+
+    # ---- 4. 写入新哈希 ----
+    user.password_hash = hash_password(new_password)
+

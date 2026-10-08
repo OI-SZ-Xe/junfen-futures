@@ -110,6 +110,14 @@ export const ERROR_CODES = {
   SELF_OPERATION_FORBIDDEN: 'SELF_OPERATION_FORBIDDEN',
   /** 运营封禁（与断线冻结 FORBIDDEN 区分，提示文案不同） */
   USER_BANNED: 'USER_BANNED',
+  /**
+   * 修改密码时旧密码错误（403）。
+   *
+   * ⚠️ 与 AUTH_FAILED 区分开：AUTH_FAILED 是「登录失败」（没有登录态，
+   *    应引导去登录页）；而这个错误发生在**已登录**状态下的一次确认，
+   *    应当聚焦在「旧密码」输入框上原地报错，**不能**把人踢到登录页。
+   */
+  INVALID_PASSWORD: 'INVALID_PASSWORD',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   /** 前端自造的码：请求根本没到后端（网络断开、超时、被 CORS 拦截） */
   NETWORK_ERROR: 'NETWORK_ERROR',

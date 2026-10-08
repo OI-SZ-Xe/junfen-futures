@@ -25,7 +25,7 @@ from sqlalchemy import case, func, select
 
 from app.api.deps import CurrentUser, DbSession
 from app.core.exceptions import PositionNotFoundError
-from app.models.base import PositionStatus
+from app.models.base import PositionStatus, SettlementReason
 from app.models.position import Position
 from app.models.settlement import Settlement
 from app.schemas.position import PositionListResponse, PositionOut
@@ -154,11 +154,20 @@ async def list_settlements(
                 func.coalesce(func.sum(case((Settlement.pnl > 0, 1), else_=0)), 0),
                 # 亏损笔数：pnl < 0
                 func.coalesce(func.sum(case((Settlement.pnl < 0, 1), else_=0)), 0),
+                # 强平笔数：reason == liquidated（→ 生涯爆仓次数）
+                # 用 case 而不是再加一次查询：同一个 WHERE、同一次扫描，
+                # 而且保证「爆仓次数」与「结算单列表」永远是同一份数据的两个视角。
+                func.coalesce(
+                    func.sum(
+                        case((Settlement.reason == SettlementReason.LIQUIDATED, 1), else_=0)
+                    ),
+                    0,
+                ),
             ).where(Settlement.user_id == user.id)
         )
     ).one()
 
-    total_count, total_pnl, total_fee, win_count, loss_count = summary
+    total_count, total_pnl, total_fee, win_count, loss_count, liquidated_count = summary
     decided = int(win_count) + int(loss_count)
     win_rate = (int(win_count) / decided) if decided > 0 else None
 
@@ -170,6 +179,7 @@ async def list_settlements(
         win_count=int(win_count),
         loss_count=int(loss_count),
         win_rate=win_rate,
+        liquidated_count=int(liquidated_count),
     )
 
 

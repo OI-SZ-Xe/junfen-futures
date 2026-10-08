@@ -36,7 +36,7 @@ import {
   saveTokens,
   setItem,
 } from '@/utils/storage'
-import type { LoginRequest, RegisterRequest } from '@/types/api'
+import type { ChangePasswordResponse, LoginRequest, RegisterRequest } from '@/types/api'
 import type { UserProfile } from '@/types/model'
 
 export const useUserStore = defineStore('user', () => {
@@ -197,6 +197,38 @@ export const useUserStore = defineStore('user', () => {
     await fetchMe()
   }
 
+  /**
+   * 修改密码。
+   *
+   * ★★ 这里必须把返回的**新令牌对写盘**（不能只当成一个「成功通知」）：
+   *   改密码会让改密之前签发的令牌全部失效（后端 services/auth.py）。
+   *   若不换用新令牌，当前设备手里的旧令牌在下一个请求就会 401 ——
+   *   用户刚改完密码就被踢到登录页，他会以为「改密码把账号弄坏了」。
+   *
+   *   所以完整的闭环是：
+   *     后端：改哈希 → 标记失效时刻 → 给当前设备签发新令牌
+   *     前端：saveTokens(新令牌) → 后续请求自动带上新令牌（request.ts 读 storage）
+   *
+   * ⚠️ 不在这里清 profile：用户名、角色、余额都没变（改的只是密码），
+   *    清掉反而会让界面闪一下。
+   *
+   * @returns 后端返回体（含 `revoked_others`，界面据此提示其它设备是否已失效）
+   */
+  async function changePassword(payload: {
+    old_password: string
+    new_password: string
+  }): Promise<ChangePasswordResponse> {
+    loading.value = true
+    try {
+      const data = await authApi.changePassword(payload)
+      // ★ 关键：换用新令牌（旧令牌此刻已失效）
+      saveTokens(data.access_token, data.refresh_token)
+      return data
+    } finally {
+      loading.value = false
+    }
+  }
+
   return {
     // state
     profile,
@@ -219,5 +251,6 @@ export const useUserStore = defineStore('user', () => {
     fetchMe,
     restore,
     refreshProfile,
+    changePassword,
   }
 })

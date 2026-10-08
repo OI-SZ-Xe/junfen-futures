@@ -315,6 +315,22 @@ export interface SettlementList {
   win_count: number
   loss_count: number
   win_rate?: number | null
+  /**
+   * 强平笔数（reason=liquidated）—— 即**生涯爆仓次数**。
+   *
+   * ⚠️ 重置账号**不会**让它归零：结算单是刻意保留的（成就与战绩统计需要），
+   *    因此界面必须标注「生涯累计」。玩家会自然地以为「重新开始了就清零」，
+   *    不标注就会被当成 bug。
+   */
+  liquidated_count: number
+}
+
+/** 结算单查询参数（GET /api/position/settlements） */
+export interface SettlementQuery {
+  /** 按品种过滤 */
+  symbol?: string
+  limit?: number
+  offset?: number
 }
 
 // ===========================================================================

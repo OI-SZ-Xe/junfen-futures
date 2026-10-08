@@ -39,6 +39,7 @@ from app.api import (
     auth,
     channel,
     director,
+    dividend,
     leaderboard,
     loan,
     market,
@@ -78,6 +79,10 @@ api_router.include_router(loan.router)
 # ---- 排行与成就 ----
 api_router.include_router(leaderboard.router)
 api_router.include_router(achievement.router)
+
+# 分红（规则 / 我的分红明细 / 下次倒计时）——
+# 分红直接改余额、不进结算单，此前**没有任何途径**能让玩家看到自己的分红记录。
+api_router.include_router(dividend.router)
 
 # ---- 频道与导演控制台（Mode B / C）----
 # 注意 register 顺序：channel 在 director 之前。

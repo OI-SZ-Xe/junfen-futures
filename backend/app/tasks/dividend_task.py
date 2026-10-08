@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.core.database import session_scope
 from app.core.db_guard import run_db_task
@@ -49,6 +49,7 @@ __all__ = [
     "DividendTaskStats",
     "run_dividend_task",
     "reset_dividend_state",
+    "dividend_schedule_snapshot",
 ]
 
 
@@ -91,6 +92,54 @@ def reset_dividend_state() -> None:
     """重置调度状态（测试用、或服务器重启后重新开始计时）。"""
     global _state
     _state = _DividendState()
+
+
+def dividend_schedule_snapshot(now: Optional[int] = None) -> Dict[str, Any]:
+    """分红调度状态快照（供只读接口展示「下次分红倒计时」）。
+
+    ★ 为什么需要它（第 6 例「数据在内存、只缺出口」）
+      `_state.last_class_ms / last_pe_ms` 就是**分红是否到点的真实依据**
+      （见 run_dividend_task 的两个 if 判断），但它们活在进程内存里，
+      没有任何接口能读到。
+      玩家端的「下次分红倒计时」若靠**审计日志**推算，会在
+      「本期无人持有 → 不发钱 → 不写日志」时彻底失真 ——
+      因为那种情况下**根本没有日志**（distribute_dividend 在 involved 为空时直接返回）。
+      所以必须读这里的真实计时基准。
+
+    ★ 与 channel_engine.registry_snapshot() 是同一做法：
+      进程内状态由自己模块提供快照函数，而不是把私有变量暴露出去。
+
+    :param now: 当前 epoch 毫秒（不传则取 now_ms()，便于测试固定时间）
+    :return: 含两条时间线与「距下次还有多少秒」的字典
+
+    ⚠️ `initialized=False` 表示调度器还没跑过第一轮（刚启动或未启用调度器）：
+       此时 last_*_ms 为 0，不能拿它算倒计时 —— 调用方应显示「未知」
+       而不是一个大负数或 1970 年的时间。
+    """
+    stamp = int(now) if now is not None else now_ms()
+    class_interval = class_interval_s()
+    pe_interval = pe_interval_s()
+
+    def _seconds_until(last_ms: int, interval_s: int) -> Optional[int]:
+        """距下次发放还有多少秒（未初始化返回 None）。
+
+        结果**允许为 0**（已到点但调度器还没醒来），不允许为负：
+        到点却没发（如上一轮 DB 不可用跳过了）时夹到 0，语义是「随时会发」。
+        """
+        if not _state.ready or last_ms <= 0:
+            return None
+        remaining = (last_ms + interval_s * 1000 - stamp) / 1000
+        return max(0, int(round(remaining)))
+
+    return {
+        "initialized": _state.ready,
+        "class_interval_s": class_interval,
+        "pe_interval_s": pe_interval,
+        "class_last_ms": _state.last_class_ms or None,
+        "pe_last_ms": _state.last_pe_ms or None,
+        "class_next_in_seconds": _seconds_until(_state.last_class_ms, class_interval),
+        "pe_next_in_seconds": _seconds_until(_state.last_pe_ms, pe_interval),
+    }
 
 
 # ===========================================================================

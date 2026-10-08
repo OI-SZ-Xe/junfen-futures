@@ -66,6 +66,17 @@ const navItems: NavItem[] = [
 ]
 
 /**
+ * 账号类导航（所有登录用户可见）。
+ *
+ * ⚠️ 与 navItems 分开一组：这一组是「账号层」而不是「游戏内」（改密码、导出数据、重置）。
+ *    混在一起会让「个人中心」看起来跟「持仓」同级 ——
+ *    而它实际上是一个很少进、但进去就要办事的页面。
+ */
+const accountNavItems: NavItem[] = [
+  { name: 'profile', label: '个人中心', icon: '👤', match: '/profile' },
+]
+
+/**
  * 导演专属导航（仅导演/超管可见）。
  *
  * ⚠️ 前端藏起来只是「不让玩家看到无用的入口」，**不是权限**：
@@ -209,6 +220,25 @@ watch(
             {{ positionBadge }}
           </span>
         </template>
+      </router-link>
+    </nav>
+
+    <!-- ================= 账号导航 ================= -->
+    <nav class="flex flex-col gap-0.5 px-1.5 pb-1.5">
+      <router-link
+        v-for="item in accountNavItems"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
+        :class="
+          isActive(item)
+            ? 'bg-bg-tertiary font-medium text-text-primary'
+            : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+        "
+        :title="collapsed ? item.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
+        <span v-if="!collapsed" class="truncate-1">{{ item.label }}</span>
       </router-link>
     </nav>
 

@@ -30,6 +30,7 @@
 import { request } from '@/utils/request'
 import { isApiError, ERROR_CODES, type ApiError } from '@/utils/request'
 import type {
+  ChangePasswordResponse,
   LoginRequest,
   LoginResponse,
   MessageResponse,
@@ -89,6 +90,30 @@ export function fetchMe(): Promise<UserProfile> {
   return request.get<UserProfile>('/auth/me', undefined, { _silent: true })
 }
 
+/**
+ * 修改密码。
+ *
+ * ★★ 为什么必须用返回值里的新令牌（而不是只当它是个「成功通知」）
+ *   改密码会让「签于此刻之前的令牌」全部失效（见后端 services/auth.py）：
+ *     · 当前设备：拿旧令牌 → 下一个请求就 401，用户以为「改密码把账号弄坏了」
+ *     · 其它设备：下次请求 401，这是我们要的效果
+ *   因此后端在成功时**顺便签发了一对新令牌**，调用方必须把它们存下来。
+ *   本函数只负责发请求 + 返回结果，**存盘交给 stores/user.ts**
+ *   （与 login/register 同一约定：谁改令牌只能有一个地方，见文件头说明）。
+ *
+ * ⚠️ `_silent: true`：旧密码错误要标在「旧密码」输入框上，
+ *    而不是飘一个全局 toast。后端此时返回 403 + `INVALID_PASSWORD`
+ *    （不是 401 —— 调用方是已登录状态，用 401 会让人误以为令牌过期）。
+ */
+export function changePassword(payload: {
+  old_password: string
+  new_password: string
+}): Promise<ChangePasswordResponse> {
+  return request.post<ChangePasswordResponse>('/auth/change-password', payload, {
+    _silent: true,
+  })
+}
+
 // ===========================================================================
 // 错误提示（把后端 code 翻成玩家能看懂的一句话）
 // ===========================================================================
@@ -124,6 +149,10 @@ export function describeAuthError(error: unknown): string {
       return '尝试过于频繁，请稍后再试'
     case ERROR_CODES.USER_BANNED:
       return '账号已被封禁，无法登录'
+    case ERROR_CODES.INVALID_PASSWORD:
+      // 修改密码时旧密码错误（403）——与登录失败区分开：
+      // 这里调用方是登录状态，**不能**引导他去登录页。
+      return '旧密码不正确'
     case ERROR_CODES.DATABASE_UNAVAILABLE:
       return '服务暂不可用，请稍后重试'
     default:
@@ -173,6 +202,7 @@ export const authApi = {
   refresh,
   logout,
   fetchMe,
+  changePassword,
   describeAuthError,
   extractFieldErrors,
 }
