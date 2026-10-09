@@ -5,7 +5,7 @@
  * 说明
  * ------------------------------------------------------------------
  *   只导出**已实现**的 store（theme / user / game / symbol / market / position / loan /
- *   achievement / channel / director / admin）。
+ *   achievement / channel / director / admin / ending / tour）。
  *   ⚠️ 未落地的 store **不导出** —— 见文件尾说明。
  *
  *   为什么：`export * from './market'` 对空文件是合法的（编译能过），
@@ -59,3 +59,10 @@ export { useDirectorStore, PASSWORD_WINDOW_MS } from './director'
 // ⚠️ 它的用户列表**状态筛选是前端筛选**，局限见 stores/admin.ts 文件头。
 export { useAdminStore } from './admin'
 export type { UserStatusFilter } from './admin'
+
+// 本轮结局（结局画面：留在实验 / 去布吉 / 上天台）
+// ★ 结局由**后端**判定（GET /api/account/outcome），本 store 只负责展示与重置入口。
+export { useEndingStore } from './ending'
+
+// 新手引导（首登自动开始；侧边栏/帮助页可重播）
+export { useTourStore } from './tour'

@@ -744,24 +744,200 @@ def _seed_user(session, username: str, **kwargs):  # noqa: ANN001, ANN202
 
 
 class TestGameEndpoint:
-    """验证目标：Mode A 端点的鉴权、就绪消息与轻量指令。"""
+    """验证目标：Mode A 端点的鉴权（**可选**）、就绪消息、公共/私有消息隔离与轻量指令。"""
 
-    def test_missing_token_closes_4001(self, ws_env):
-        """未带令牌 → 关闭码 4001。"""
-        from starlette.websockets import WebSocketDisconnect
+    # -----------------------------------------------------------------
+    # 匿名访客（方案 A：/ws/game 改为可选鉴权）
+    # -----------------------------------------------------------------
+    def test_anonymous_can_connect_and_gets_connected_then_snapshot(self, ws_env):
+        """未登录（不带令牌）也能连上：先 received connected，再 snapshot。
 
-        with pytest.raises(WebSocketDisconnect) as excinfo:
-            with ws_env.client.websocket_connect("/ws/game") as ws:
-                # 必须在 accept 后读一次才能观察到服务端的 close（见文件头说明）
-                ws.receive_json()
-        assert excinfo.value.code == WS_CLOSE_AUTH_FAILED
+        这是「匿名玩家能玩 Mode A」的最小前提 —— 之前这里会直接 4001 断掉。
+        """
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            first = ws.receive_json()
+            assert first["type"] == "connected"
+            assert first["data"]["user_id"] is None, "匿名连接的 user_id 必须是 None"
+            assert first["data"]["is_anonymous"] is True
+            assert first["data"]["role"] == "guest"
+            assert first["data"]["username"] is None
+            assert first["data"]["is_global"] is True
+            assert first["channel_id"] == 0
 
+            second = ws.receive_json()
+            assert second["type"] == "snapshot"
+            assert second["data"]["prices"], "匿名访客也要能拿到首屏行情"
+
+    def test_anonymous_receives_public_tick(self, ws_env):
+        """匿名连接能收到公共行情（tick）—— 游客能看到实时行情。"""
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import broadcast_market
+
+                return await broadcast_market({"MAT": Decimal("8.88")}, ts=FIXED_TS)
+
+            delivered = ws_env.client.portal.call(_push)
+            assert delivered >= 1, "匿名连接应计入广播目标"
+
+            message = ws.receive_json()
+            assert message["type"] == "tick"
+            assert message["data"]["prices"]["MAT"] == 8.88
+
+    def test_anonymous_does_not_receive_private_messages(self, ws_env):
+        """匿名连接**不会**收到 player_update / liquidation。
+
+        验证方式：推送一条给真实玩家的私有消息后，向匿名连接发 ping；
+        若队列里没有被夹带的私有消息，下一条必定是 pong。
+        """
+        registered = ws_env.register("anon_priv_target")
+        target_id = registered["user"]["id"]
+
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+
+            async def _push() -> None:
+                from app.services.broadcast import broadcast_liquidation, notify_player_update
+
+                await notify_player_update(target_id, balance=Decimal("1234.56"), positions=[])
+                await broadcast_liquidation(target_id, total_loss=Decimal("-500"), ts=FIXED_TS)
+
+            ws_env.client.portal.call(_push)
+
+            ws.send_json({"type": "ping"})
+            message = ws.receive_json()
+            assert message["type"] == "pong", (
+                f"匿名连接收到了不该有的私有消息：{message['type']}"
+            )
+
+    def test_logged_in_still_receives_player_update(self, ws_env):
+        """回归：已登录玩家照旧能收到自己的私有消息。"""
+        registered = ws_env.register("priv_user")
+        user_id = registered["user"]["id"]
+        token = ws_env.token_for("priv_user")
+
+        with ws_env.client.websocket_connect(f"/ws/game?token={token}") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import notify_player_update
+
+                return await notify_player_update(
+                    user_id, balance=Decimal("123.45"), positions=[]
+                )
+
+            delivered = ws_env.client.portal.call(_push)
+            assert delivered >= 1, "已登录玩家的连接应匹配到 user_id"
+
+            message = ws.receive_json()
+            assert message["type"] == "player_update"
+            assert message["data"]["user_id"] == user_id
+            assert message["data"]["balance"] == 123.45
+
+    def test_two_anonymous_connections_do_not_kick_each_other(self, ws_env):
+        """两个匿名访客可同时在线。
+
+        ★ 这条钉住的是「合成 ID 必须唯一」这个设计：
+          连接按 (channel_id, user_id) 去重，若所有游客共用同一个键，
+          第二个游客连上会把第一个顶掉（4009）—— 表现为「教室里多人
+          看同一个行情，总有人莫名断线重连」。
+        """
+        with ws_env.client.websocket_connect("/ws/game") as ws1, ws_env.client.websocket_connect(
+            "/ws/game"
+        ) as ws2:
+            for ws in (ws1, ws2):
+                ws.receive_json()  # connected
+                ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import broadcast_market
+
+                return await broadcast_market({"MAT": Decimal("7.77")}, ts=FIXED_TS)
+
+            delivered = ws_env.client.portal.call(_push)
+            assert delivered >= 2, "两条匿名连接都应收到广播"
+
+            for ws in (ws1, ws2):
+                message = ws.receive_json()
+                assert message["type"] == "tick"
+
+            # 两条连接都活着（没有被对方顶替）
+            async def _count() -> int:
+                from app.ws.manager import manager
+
+                return manager.stats()["connections"]
+
+            assert ws_env.client.portal.call(_count) == 2
+
+    def test_anonymous_not_counted_as_online_user(self, ws_env):
+        """匿名连接不计入 online_users（presence 只统计真实用户）。
+
+        ★ 为什么重要：presence 会被「断线冻结巡检」消费
+          （`select(User).where(id.in_(candidates))`）。游客没有 users 记录，
+          若写进 presence，冻结巡检会为一个永远不存在（也永不冻结）的 ID 白跑。
+        """
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+
+            async def _stats() -> Dict[str, Any]:
+                from app.ws.manager import manager
+
+                return manager.stats()
+
+            stats = ws_env.client.portal.call(_stats)
+            assert stats["anonymous_connections"] == 1
+            assert stats["online_users"] == 0, "匿名连接不应被当成在线用户"
+            assert stats["connections"] == 1
+
+    def test_anonymous_subscribe_lists_public_topics_only(self, ws_env):
+        """匿名访客订阅确认里只列公共主题（不声称订阅它收不到的东西）。"""
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            ws.receive_json()
+            ws.receive_json()
+
+            ws.send_json({"type": "subscribe"})
+            message = ws.receive_json()
+            assert message["type"] == "subscribed"
+            assert message["data"]["topics"] == ["tick", "event", "news"]
+
+    def test_anonymous_ping_works(self, ws_env):
+        """匿名连接同样支持心跳（否则会被静默看门狗判为「行情中断」）。"""
+        with ws_env.client.websocket_connect("/ws/game") as ws:
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json()["type"] == "pong"
+
+    # -----------------------------------------------------------------
+    # 鉴权失败仍然拒绝（可选鉴权**不等于**无鉴权）
+    # -----------------------------------------------------------------
     def test_invalid_token_closes_4001(self, ws_env):
-        """乱写的令牌 → 4001。"""
+        """乱写的令牌 → 4001（**不因可选鉴权而静默降级为匿名**）。
+
+        为什么不降级：客户端会以为自己仍是登录状态，界面正常却收不到持仓与
+        强平通知，而且永远不会触发重新登录 —— 属于 docs/09 那类静默失效。
+        """
         from starlette.websockets import WebSocketDisconnect
 
         with pytest.raises(WebSocketDisconnect) as excinfo:
             with ws_env.client.websocket_connect("/ws/game?token=not-a-jwt") as ws:
+                ws.receive_json()
+        assert excinfo.value.code == WS_CLOSE_AUTH_FAILED
+
+    def test_token_of_deleted_user_closes_4001(self, ws_env):
+        """令牌有效但账号不存在 → 4001（也不能当匿名放行）。"""
+        from starlette.websockets import WebSocketDisconnect
+
+        from app.core.security import create_access_token
+
+        token = create_access_token(subject="999999")
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            with ws_env.client.websocket_connect(f"/ws/game?token={token}") as ws:
                 ws.receive_json()
         assert excinfo.value.code == WS_CLOSE_AUTH_FAILED
 

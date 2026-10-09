@@ -331,6 +331,17 @@ function validate(): string | null {
 async function submit(side: OrderSide): Promise<void> {
   if (submitting.value) return
 
+  // ★ 未登录拦截（匿名访客可以看行情，但不能交易）。
+  //
+  //   为什么不直接让它请求失败：匿名访客看到的价格是真的（行情公开），
+  //   下单会请求 /api/trade/order，后端返回 **401**，前端只会弹一句
+  //   「登录已失效」——但游客从来就没登录过，这个提示会把人弄晕。
+  //   因此在这里直接给出可理解的提示，并保留玩家已填的表单内容。
+  if (!userStore.isLoggedIn) {
+    ElMessage.warning('游客只能看行情，请先登录后再下单')
+    return
+  }
+
   const error = validate()
   if (error) {
     ElMessage.warning(error)
@@ -457,6 +468,7 @@ onBeforeUnmount(() => {
   <aside
     class="flex h-full min-h-0 flex-col border-l border-border bg-bg-secondary"
     :class="collapsed ? 'w-10' : ''"
+    data-tour="order-panel"
   >
     <!-- ================= 头部 ================= -->
     <header class="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
@@ -671,13 +683,55 @@ onBeforeUnmount(() => {
           {{ riskHint.text }}
         </p>
       </section>
+    </div>
 
-      <!-- ================= 主按钮：买入 / 卖出 ================= -->
-      <section class="mt-auto flex shrink-0 gap-2">
+    <!--
+      ================= 主按钮：买入 / 卖出（★ 常驻底栏）=================
+
+      ⚠️ 这两个按钮原本放在上面那个 `overflow-y-auto` 的**滚动容器内部**
+      （用 mt-auto 顶到底部）。当表单内容变多（限价单多一行、预估区多几行提示）
+      超过面板高度时，它们会被挤到**折叠线以下** —— 面板里看不到任何「买入/卖出」
+      按钮，必须先向下滚动才会出现。用户报告的就是这个现象（按钮「不显示」）。
+
+      现在把按钮与提示移到滚动区**之外**（放 aside 的直接子元素）：
+        · 无论表单多长，交易主按钮始终可见（交易界面里它是最重要的元素）；
+        · 表单区自己滚动，不会带动按钮；
+        · `v-if="!collapsed"` 与滚动区保持一致（折叠时不显示）。
+    -->
+    <template v-if="!collapsed">
+      <!-- 游客提示：未登录可以看行情但不能下单，先把话说在前面 -->
+      <p
+        v-if="!userStore.isLoggedIn"
+        class="shrink-0 border-t border-border bg-warning/10 px-3 py-1.5 text-center text-[11px] text-warning"
+      >
+        游客模式：行情可看，下单需先
+        <router-link to="/login" class="underline">登录</router-link>
+      </p>
+
+      <!--
+        ★ flex-wrap 与 min-w：窄屏下（手机抽屉、320px 面板）若两个按钮
+          挤到文字被截断，允许换行 —— 换行后各自占满一整行，
+          比「两个字被切成一个」清楚得多。
+          正常情况下（：宽 ≥ 约 200px）它们仍并排显示，不会换行。
+      -->
+      <section class="flex shrink-0 flex-wrap gap-2 border-t border-border p-3">
+        <!--
+          ★ 按钮底色用 `bg-up-solid` / `bg-down-solid`（实心按钮专用令牌）。
+
+          历史 bug（已修）：这两个按钮曾写成 `style="background-color: var(--up)"`，
+          而项目里**不存在** `--up`（只有 `--color-up`）→ 浏览器直接忽略 →
+          背景透明。文字是 text-white，于是：
+            · 深色主题（面板底 #161b22）→ 白字看得见，看起来「正常」
+            · 浅色主题（面板底 #f6f8fa）→ 白字看不见，按钮「存在但消失」
+
+          ⚠️ 另外：即使把变量名改对，也**不能**直接用 --color-up 当底色 ——
+             它是「深底上的文字色」，白字压上去对比度不足
+             （--color-down #3FB950 实测仅 2.54:1）。故用 -solid 令牌，
+             浅深两套主题实测均 ≥ 4.5:1。详见 global.css。
+        -->
         <button
           type="button"
-          class="flex-1 rounded-btn py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
-          style="background-color: var(--up)"
+          class="min-w-[5.5rem] flex-1 whitespace-nowrap rounded-btn bg-up-solid py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
           :disabled="submitting || !quantityValid"
           :title="`买入（做多）${symbolName}`"
           @click="submit('buy')"
@@ -686,8 +740,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="flex-1 rounded-btn py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
-          style="background-color: var(--down)"
+          class="min-w-[5.5rem] flex-1 whitespace-nowrap rounded-btn bg-down-solid py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
           :disabled="submitting || !quantityValid"
           :title="`卖出（做空）${symbolName}`"
           @click="submit('sell')"
@@ -697,9 +750,9 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- 当前方向说明：因为方向由按钮决定，这里只做确认提示 -->
-      <p class="shrink-0 text-center text-[10px] text-text-disabled">
+      <p class="shrink-0 pb-2 text-center text-[10px] text-text-disabled">
         点击按钮即选中方向并下单 · 红色买入（做多）/ 绿色卖出（做空）
       </p>
-    </div>
+    </template>
   </aside>
 </template>

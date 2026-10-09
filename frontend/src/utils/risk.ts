@@ -114,15 +114,20 @@ export function riskTextClass(level: RiskLevel): string {
 
 /** 风险等级 → 进度条/DOM 用的 CSS 变量色 */
 export function riskColor(level: RiskLevel): string {
+  // ⚠️ 变量名必须带 `color-` 前缀。项目定义的令牌是：
+  //     --color-up / --color-down / --color-warning / --color-danger
+  //    写成 var(--up) 之类**不会报错** —— 浏览器直接忽略该声明，
+  //    元素就变成透明/继承色（历史 bug：买入卖出按钮背景就是因此消失的）。
+  //    本文件曾有 4 处写错，已全部修正。
   switch (level) {
     case 'critical':
-      return 'var(--danger)'
+      return 'var(--color-danger)'
     case 'danger':
-      return 'var(--up)'
+      return 'var(--color-up)'
     case 'caution':
-      return 'var(--warning)'
+      return 'var(--color-warning)'
     default:
-      return 'var(--down)'
+      return 'var(--color-down)'
   }
 }
 

@@ -112,6 +112,21 @@ function isActive(item: NavItem): boolean {
 /** 是否显示导演导航 */
 const showDirectorNav = computed(() => userStore.isDirector)
 
+/**
+ * 帮助导航（所有登录用户可见）。
+ *
+ * ★ 为什么单独一组、且在**最下面**：
+ *   它不是「游戏内」也不是「账号层」，而是**说明书**。
+ *   放在最下面既不会干扰日常操作的视觉动线，又总能在需要时找到。
+ *
+ * ⚠️ 与 /help 路由的 requiresAuth=false 不矛盾：
+ *   侧边栏只在登录后才显示，但路由本身是公开的 ——
+ *   未登录的访客可以通过登录页的链接或直接输 URL 打开帮助。
+ */
+const helpNavItems: NavItem[] = [
+  { name: 'help', label: '帮助', icon: '❓', match: '/help' },
+]
+
 /** 是否显示超级导演导航（仅超管，见上方说明） */
 const showSuperDirectorNav = computed(() => userStore.isSuperDirector)
 
@@ -303,6 +318,25 @@ watch(
       <span class="shrink-0 text-title-sm leading-none">📡</span>
       <span class="truncate-1">{{ channelStore.current?.name }}</span>
     </router-link>
+
+    <!-- ================= 帮助导航（说明书，放最下面） ================= -->
+    <nav class="border-t border-border flex flex-col gap-0.5 p-1.5">
+      <router-link
+        v-for="item in helpNavItems"
+        :key="item.name"
+        :to="{ name: item.name }"
+        class="flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
+        :class="
+          isActive(item)
+            ? 'bg-bg-tertiary font-medium text-text-primary'
+            : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+        "
+        :title="collapsed ? item.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ item.icon }}</span>
+        <span v-if="!collapsed" class="truncate-1">{{ item.label }}</span>
+      </router-link>
+    </nav>
 
     <!-- ================= 账户速览（收起时不显示，信息量太大） ================= -->
     <div v-if="!collapsed" class="mx-1.5 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5">

@@ -11,12 +11,22 @@
    · 点击后调重置逻辑             → positionStore.resetAccount()
 
   ★★ 触发条件：只有真上天台才显示
-     后端的去向判定（services/liquidation.py）：
-       assets ≤ 0 且无欠款        → buji   布吉中学
-       assets ≥ debt 且有剩余     → stay   留在深圳实验
-       assets < debt（还不上）    → rooftop 上天台  ← 本画面
-     也就是说**只有资不抵债**才会上天台。这与「重置需要余额 < 0」是同一个判据，
-     因此这个画面上出现「重新开始」在逻辑上永远成立（不会点了被后端拒绝）。
+     后端的去向判定（services/liquidation.py，设计文档 9.2）：
+       无欠款：assets ≤ 0 → buji 布吉 ｜ assets > 0 → stay 留在实验
+       有欠款：还得上（还完归零→buji / 有剩余→stay）｜ 还不上 → rooftop 上天台
+     本画面只在 rooftop 时显示。
+
+  ⚠️ 容易误解的一点（已在帮助页写明）：
+     「余额是负数」**不等于**上天台。判定看的是「还不还得上」——
+     余额为负但**没有欠款**时，结局是 buji（归零出局），而不是本画面。
+     所以本画面出现的前提是「资产 < 欠款」，不是「余额 < 0」。
+
+  ★ 关于「重不重置」的最新规则（已变更，旧注释已废弃）：
+     重置门槛现在是「只要没被封禁就能重置（随时可重开）」——
+     旧规则「必须资不抵债才能重置」已废弃，因为它会诱导玩家为了重开而故意爆仓，
+     与本项目「看清杠杆后果」的教育目的相背。详见 services/account.py 与
+     core/exceptions.AccountResetNotAllowedError。
+     因此本画面上点「重新开始」**不会**被后端以「不欠债」为由拒绝。
 
   ★ 为什么故事文本要逐句淡入
      这是游戏里唯一一处叙事时刻（灵感来自《FX 战士久留美》）。
@@ -33,10 +43,12 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import { usePositionStore } from '@/stores'
+import { useEndingStore, usePositionStore } from '@/stores'
 import { formatMoney } from '@/utils/format'
 
 const positionStore = usePositionStore()
+/** 用于登记「rooftop 结局已解锁」（见 open() 内说明） */
+const endingStore = useEndingStore()
 
 /** 强制不可操作的时长（毫秒）—— 与强平弹窗保持一致的手感 */
 const LOCK_MS = 3000
@@ -142,6 +154,21 @@ function startCountdown(): void {
 function open(): void {
   visible.value = true
   resetResult.value = null
+
+  // -------------------------------------------------------------------------
+  // ★ 登记「rooftop 结局已解锁」
+  //
+  //   本画面**就是** rooftop 结局的叙事展示（比 EndingModal 更完整）。
+  //   若不在这里登记，就会出现：
+  //     爆仓 → 看到上天台画面 → 之后在个人中心点「重新开始」看结局时，
+  //     又被告知「首次解锁上天台」—— 明明是第二次看到，徽标却说首次。
+  //
+  //   ⚠️ 这里刻意**不**弹 EndingModal：玩家刚刚就在看上天台画面，
+  //      再叠一层「你上天台了」的弹窗是重复且扰人的。
+  //      所以本画面保留自己的重置流程，只把「已解锁」记录同步过去。
+  // -------------------------------------------------------------------------
+  endingStore.recordOutcomeSeen('rooftop')
+
   startCountdown()
 }
 
@@ -170,7 +197,7 @@ async function handleRestart(): Promise<void> {
         '· 清空全部持仓\n' +
         '· 免除全部欠款\n' +
         '· 重置次数 +1\n\n' +
-        '成交记录与结算单会保留。此操作**不可撤销**，确定吗？',
+        '成交记录与结算单会保留。此操作不可撤销，确定吗？',
       '重新开始',
       {
         confirmButtonText: '重新开始',

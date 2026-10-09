@@ -40,6 +40,18 @@ export const STORAGE_KEYS = {
   LAST_SYMBOL: 'jf:last_symbol',
   /** 界面偏好（如是否显示隐藏成就） */
   UI_PREFS: 'jf:ui_prefs',
+
+  /** 新手引导是否已完成（'1' 表示已完成；缺失 = 没看过） */
+  TOUR_DONE: 'jf:tour_done',
+  /**
+   * 「已解锁过的结局」记录（JSON 对象，如 {"stay":true,"rooftop":true}）。
+   * 用于结局画面上的「首次解锁」标记。
+   *
+   * ⚠️ 存在本地而非后端：它只是**一个 UI 徽标**，不是游戏进度。
+   *    代价：清掉浏览器数据或换设备后，会重新显示「首次解锁」。
+   *    （若要跨设备持久化，需后端加列/加表，属于产品决策，不在此处自作主张。）
+   */
+  ENDINGS_SEEN: 'jf:endings_seen',
 } as const
 
 export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS]

@@ -70,8 +70,10 @@ function onOrdered(result: OrderResult): void {
 
 onMounted(() => {
   void symbolStore.ensureLoaded()
+  // 行情：匿名也连（后端 /ws/game 为可选鉴权）
+  gameStore.connect()
+  // 持仓与交易规则属于私有数据，未登录时不请求
   if (userStore.isLoggedIn) {
-    gameStore.connect()
     void positionStore.fetchPositions()
   }
 })

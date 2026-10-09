@@ -32,6 +32,8 @@ import type {
   LoanRepayResult,
   /** 注意：这里是**响应模型** LoanStatusResponse，不是表示状态的联合类型 */
   LoanStatusResponse,
+  /** 爆仓后去向 / 本轮结局的联合类型（'buji' | 'stay' | 'rooftop'） */
+  LiquidationActionCode,
   Order,
   OrderResult,
   Position,
@@ -661,7 +663,7 @@ export interface ResetUnlockedAchievement {
  */
 export interface AccountResetResponse {
   user_id: number
-  /** 重置前余额（⚠️ 通常为**负数**，重置的前提就是资不抵债） */
+  /** 重置前余额（⚠️ 可能为**负数**：穿仓后余额就是负的） */
   balance_before: number
   /** 重置后余额（= 初始资金 100000） */
   balance_after: number
@@ -677,7 +679,57 @@ export interface AccountResetResponse {
   waived_debt: number
   /** 本次解锁的成就（可空） */
   unlocked: ResetUnlockedAchievement[]
+  // ---- 本轮结局（★ 重置**前**的判定，见 EndingModal）----
+  /** 本轮结局代码 */
+  outcome_code: OutcomeCode
+  /** 结局按钮文案（如「离开鹏城实验，前往布吉中学」） */
+  outcome_label: string
+  /** 判定时的总资产（= 重置前余额） */
+  outcome_assets: number
+  /** 判定时的总欠款（本金 + 利息） */
+  outcome_debt: number
+  /** 是否资不抵债（assets < debt） */
+  outcome_insolvent: boolean
   message: string
+}
+
+/**
+ * 本轮结局的联合类型
+ *
+ * ★ 为什么不重新写一遍 'buji' | 'stay' | 'rooftop'：
+ *   同一组字面量在 model.ts 已经有 `LiquidationActionCode`。
+ *   再声明一个同形状的类型，两处将来会分别演进
+ *   （而且 TypeScript 对**同模块内同名 interface** 会静默合并，
+ *     对同名 type 则报 TS2300 —— 曾经的 F 系列问题就是这么来的）。
+ *   所以直接别名过去：一处定义，两处使用。
+ */
+export type OutcomeCode = LiquidationActionCode
+
+/**
+ * 本轮结局预览（GET /api/account/outcome）—— **只读，不重置**。
+ *
+ * ★ 为什么前端不自己算结局
+ *   判定树是「余额 vs 欠款（本金 + 利息）」外加「还完是否正好归零」，
+ *   真源在后端 services/liquidation.py。前端重算 = 第二个真源，
+ *   后端一改就会出现「弹窗说去布吉、实际是上天台」这种**不报错**的不一致。
+ */
+export interface AccountOutcomeResponse {
+  /** 结局代码：buji / stay / rooftop */
+  code: OutcomeCode
+  /** 结局按钮文案（与强平弹窗同一套文案表） */
+  label: string
+  /** 当前总资产（= 余额，可能为负） */
+  total_assets: number
+  /** 当前总欠款（本金 + 利息，无贷款时为 0） */
+  total_debt: number
+  /** 是否资不抵债（assets < debt） */
+  is_insolvent: boolean
+  /** 当前余额 */
+  balance: number
+  /** 若立刻还清全部欠款后的余额（负数 = 还不清） */
+  net_after_repay: number
+  /** 当前是否允许重置（唯一禁止原因：账号被封禁） */
+  can_reset: boolean
 }
 
 // ===========================================================================

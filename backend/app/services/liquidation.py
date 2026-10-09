@@ -77,6 +77,8 @@ __all__ = [
     "AfterLiquidation",
     "LiquidationResult",
     "check_liquidation",
+    "decide_outcome_code",
+    "evaluate_run_outcome",
     "liquidate",
     "force_liquidate_for_loan",
     "finalize_liquidation",
@@ -383,10 +385,10 @@ async def check_liquidation(
 
 
 # ===========================================================================
-# 爆仓后处理（设计文档 9.2）
+# 本轮结局判定（设计文档 9.2）
 # ===========================================================================
-async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLiquidation:
-    """根据资产与欠款判定爆仓后去向（设计文档 9.2）。
+def decide_outcome_code(total_assets: Decimal, total_debt: Decimal) -> str:
+    """**纯函数**：由「资产 + 欠款」判定结局代码。
 
     判定树（逐条对应设计文档 9.2 伪代码）：
 
@@ -399,6 +401,37 @@ async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLi
                 还完还有剩余 → stay
             assets < debt   → rooftop （还不上）
 
+    ★ 为什么把它单独抽成纯函数（不碰数据库、不碰 User 对象）
+      这条判定树现在**有两个调用方**：
+        · `handle_after_liquidation` —— 爆仓后的去向
+        · `reset_account`           —— 重置前记录「本轮以什么结局结束」
+      如果两处各写一遍，将来改规则必然只改一处，
+      于是「爆仓时判定是 stay、重置时判定是 buji」这种矛盾会静默存在
+      （与 docs/09 里记的那类静默失效同型）。
+      抽成纯函数后：规则只有一份，且能脱离数据库直接单测。
+
+    :param total_assets: 判定时的总资产（= 余额，可能为负）
+    :param total_debt:   判定时的总欠款（本金 + 利息，无贷款时传 0）
+    :return: 'buji' | 'stay' | 'rooftop'
+    """
+    if total_debt <= 0:
+        # 无欠款：归零去布吉，还有钱就留下
+        return "buji" if total_assets <= 0 else "stay"
+    if total_assets >= total_debt:
+        # 有欠款但还得上：看还完之后是否归零
+        return "buji" if money(total_assets - total_debt) <= 0 else "stay"
+    # 还不上的那一种
+    return "rooftop"
+
+
+async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLiquidation:
+    """根据资产与欠款判定爆仓后去向（设计文档 9.2）。
+
+    ⚠️ **本函数是只读的**：只读 `user.balance` 与进行中的贷款，
+       不修改任何状态（落库「上天台记录」是在 `liquidate()` 里做的）。
+       正因为它只读，重置流程（`reset_account`）也直接复用它，
+       见 `evaluate_run_outcome`。
+
     :return: AfterLiquidation（code / label / 资产 / 欠款 / 是否资不抵债）
     """
     total_assets = money(user.balance)
@@ -406,15 +439,7 @@ async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLi
     loan = await get_active_loan(session, user.id)
     total_debt = money(loan.remaining + loan.interest) if loan is not None else Decimal("0")
 
-    if total_debt <= 0:
-        # 无欠款
-        code = "buji" if total_assets <= 0 else "stay"
-    elif total_assets >= total_debt:
-        # 有欠款但还得上：看还完之后是否归零
-        code = "buji" if money(total_assets - total_debt) <= 0 else "stay"
-    else:
-        # 还不上的那一种
-        code = "rooftop"
+    code = decide_outcome_code(total_assets, total_debt)
 
     return AfterLiquidation(
         code=code,
@@ -423,6 +448,22 @@ async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLi
         total_debt=total_debt,
         is_insolvent=total_assets < total_debt,
     )
+
+
+async def evaluate_run_outcome(session: AsyncSession, user: User) -> AfterLiquidation:
+    """**只读**评估「当前这一轮」的结局（buji / stay / rooftop）。
+
+    ★ 为什么需要这个别名，而不是让重置流程直接调 `handle_after_liquidation`
+      「重置账号」与「爆仓后处理」用的是**同一套判定树**（设计文档 9.2），
+      但「重置时调用爆仓处理函数」读起来像在做两件不相干的事 ——
+      下一个人很容易误以为重置挂了爆仓流程而改成别的实现。
+      给同一实现一个语义化的名字，既保持「规则只有一份」，
+      也让调用点的意图一目了然。
+
+    ⚠️ 必须在**改余额之前**调用，否则读到的是重置后的初始资金，
+       结局永远是 stay。
+    """
+    return await handle_after_liquidation(session, user)
 
 
 async def trigger_rooftop(

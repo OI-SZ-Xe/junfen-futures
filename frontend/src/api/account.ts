@@ -36,7 +36,7 @@
  */
 
 import { request } from '@/utils/request'
-import type { AccountResetResponse } from '@/types/api'
+import type { AccountOutcomeResponse, AccountResetResponse } from '@/types/api'
 // ⚠️ SettlementList / SettlementQuery 定义在 types/model.ts（领域模型），
 //    不是 types/api.ts（那个文件只放 REST 请求/响应与错误体）。
 import type { SettlementList, SettlementQuery } from '@/types/model'
@@ -49,6 +49,27 @@ import type { SettlementList, SettlementQuery } from '@/types/model'
  */
 export function resetAccount(): Promise<AccountResetResponse> {
   return request.post<AccountResetResponse>('/account/reset')
+}
+
+/**
+ * 查看**当前这一轮**的结局（只读，不重置）。
+ *
+ * ★ 为什么要有这个接口（而不是让前端自己算结局）
+ *   结局判定树是「余额 vs 欠款（本金 + 利息）」外加「还完是否正好归零」，
+ *   真源在后端 services/liquidation.py。前端重算就会成为**第二个真源**：
+ *   后端一改门槛，就会出现「弹窗说去布吉、实际是上天台」这类**不报错**的不一致。
+ *
+ * ★ 用法（结局画面的标准流程）
+ *   1) 玩家点「重新开始」→ 先调本接口拿到本轮结局
+ *   2) 展示结局画面（「再来一局」/「先看看」）
+ *   3) 玩家确认后才真正调 resetAccount()
+ *   这样「结局」与「实际重置」依据的是同一份判定，不会前后矛盾。
+ *
+ * ⚠️ 接口**不修改任何状态**，可安全反复调用（实测无副作用）。
+ *    `_silent`：结局画面前置拉取，失败时不应弹全局错误提示（不影响展示）。
+ */
+export function fetchAccountOutcome(): Promise<AccountOutcomeResponse> {
+  return request.get<AccountOutcomeResponse>('/account/outcome', undefined, { _silent: true })
 }
 
 /**
@@ -70,6 +91,7 @@ export function fetchSettlementSummary(limit = 1): Promise<SettlementList> {
 /** 账号接口集合 */
 export const accountApi = {
   resetAccount,
+  fetchAccountOutcome,
   fetchSettlementSummary,
 }
 

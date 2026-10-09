@@ -34,6 +34,8 @@ import { computed, reactive, ref, shallowRef } from 'vue'
 import { WSClient, type WsState } from '@/utils/websocket'
 import { EVENT_HIGHLIGHT_MS } from '@/utils/constants'
 import { nowMs } from '@/utils/format'
+// 判断「现在是否应该以匿名身份连接」——需要读令牌（可能不存在）
+import { getAccessToken } from '@/utils/storage'
 import { useMarketStore } from '@/stores/market'
 import { usePositionStore } from '@/stores/position'
 import { useAchievementStore } from '@/stores/achievement'
@@ -97,9 +99,19 @@ export const useGameStore = defineStore('game', () => {
 
   /** 连接状态（供 UI 显示「行情中断」等） */
   const connectionState = ref<WsState>('idle')
-
   /** 状态说明文案 */
   const connectionMessage = ref('未连接')
+
+  /**
+   * 当前这条连接是否为**匿名访客**连接。
+   *
+   * ★ 为什么要单独存一个 ref：
+   *   · 它是「连接的身份」，而不是「用户是否登录」——
+   *     登录后的那一瞬间，旧连接仍是匿名的，两者会短暂不一致；
+   *   · 界面据此显示「游客模式」提醒（未登录可看行情、不能下单）。
+   *   取值来源是 `WSClient.isAnonymous`（建 URL 时确定），不是 storage。
+   */
+  const anonymous = ref(true)
 
   /** 关闭码（调试与提示用） */
   const lastCloseCode = ref<number | undefined>(undefined)
@@ -313,7 +325,12 @@ export const useGameStore = defineStore('game', () => {
     return first
   }
 
-  /** 连接（幂等）。已登录才需要调用 —— 后端会校验令牌。 */
+  /** 连接（幂等）。
+   *
+   * ★ 鉴权是可选的（后端 /ws/game 已改为可选鉴权）：
+   *   未登录也调用本函数，游客同样能看到实时行情（只是收不到私有消息）。
+   *   能不能下单由后端决定（需要令牌），前端只在提交前给友好提示。
+   */
   function connect(): void {
     // ★ 让出期间不允许被任何页面“抢回”连接。
     //
@@ -327,6 +344,8 @@ export const useGameStore = defineStore('game', () => {
 
     if (client.value) {
       client.value.connect()
+      // 幂等：已连接时 connect() 是空操作，这里同步一次身份标记也无害
+      anonymous.value = client.value.isAnonymous
       return
     }
 
@@ -368,6 +387,44 @@ export const useGameStore = defineStore('game', () => {
 
     client.value = ws
     ws.connect()
+    // 建 URL 的那一刻身份就定了（见 WSClient.isAnonymous 的说明）
+    anonymous.value = ws.isAnonymous
+  }
+
+  /**
+   * 登录/登出后同步连接身份。
+   *
+   * ★★ 为什么需要「换一次连接」而不能在连接内升级身份 ★★
+   *   令牌是**在握手那一刻**放进 URL 的（浏览器 WebSocket 不能设请求头），
+   *   服务端一旦接受了这条连接，它的身份（或匿名）就固定了。
+   *   因此匿名 → 已登录必须重建连接。
+   *
+   * ★ 为什么重建**不会**触发关闭码 4009（“同一账号在别处登录”）：
+   *   4009 的判据是 `(channel_id, user_id)` 相同。匿名连接用的是
+   *   **负数合成 ID**（后端 manager 分配），与真实 user_id 不可能相同，
+   *   所以新旧连接不互踢 —— 与「同一个账号开两个标签页」是两回事。
+   */
+  function syncAuth(): void {
+    if (suspended.value) return
+
+    const shouldBeAnonymous = !getAccessToken()
+
+    // ① 还没连上（或已终止）→ 直接建立
+    if (
+      !client.value ||
+      connectionState.value === 'idle' ||
+      connectionState.value === 'closed' ||
+      connectionState.value === 'failed'
+    ) {
+      connect()
+      return
+    }
+
+    // ② 身份没变 → 什么都不用做（不重建，避免无意义的行情中断）
+    if (anonymous.value === shouldBeAnonymous) return
+
+    // ③ 身份变了 → 重建（见上方说明：握手时身份固定）
+    reconnect()
   }
 
   /** 断开（登出时调用；主动断开后不会再自动重连） */
@@ -376,11 +433,15 @@ export const useGameStore = defineStore('game', () => {
     client.value = null
     connectionState.value = 'idle'
     connectionMessage.value = '未连接'
+    // 断开后与任何身份都无关；syncAuth() 会按当前令牌重新建立连接
+    anonymous.value = !getAccessToken()
   }
 
   /** 强制重连（用户点「重新连接」或令牌刷新成功后） */
   function reconnect(): void {
     client.value?.reconnectNow()
+    // reconnectNow() 同步走完 connect()，因此这里能拿到本次连接的真实身份
+    if (client.value) anonymous.value = client.value.isAnonymous
   }
 
   // =========================================================================
@@ -470,6 +531,7 @@ export const useGameStore = defineStore('game', () => {
     client,
     connectionState,
     connectionMessage,
+    anonymous,
     lastCloseCode,
     prices,
     prevPrices,
@@ -494,6 +556,7 @@ export const useGameStore = defineStore('game', () => {
     connect,
     disconnect,
     reconnect,
+    syncAuth,
     suspend,
     resume,
     resetPrices,

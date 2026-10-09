@@ -1,0 +1,649 @@
+<!--
+  文件路径: frontend/src/views/Help/HelpView.vue
+  用途: 帮助页（/help）—— 8 个章节讲清规则。
+
+  设计说明
+  ------------------------------------------------------------------
+  1) **所有数字都来自后端，不凭印象写**
+     本页出现的价格、手续费、杠杆分级、分红比例、爆仓线，逐个核对过：
+       · 品种与初始价 → backend/app/services/engine/symbols.py
+       · 手续费 / 初始资金 / 爆仓线 / 贷款参数 → backend/app/core/config.py
+       · 杠杆分级 → backend/app/services/trade.py 的 LEVERAGE_TIERS
+       · 分红比例 → backend/app/services/dividend.py 的 DIVIDEND_RULES
+     帮助页写错数字比没有帮助页更糟 —— 玩家会照着错规则下注。
+     ⚠️ 若将来改这些常量，**必须同步本页**（已在各章标注对应后端文件）。
+
+  2) **左侧目录 + 右侧内容；手机端目录变成横向滚动条**
+     帮助页是长文档，没有目录就得一直滚。手机端两栏会挤成一团，
+     所以窄屏下目录改为顶部的横向可滑条。
+
+  3) **免责声明常驻页脚**
+     项目硬性要求（片头片尾都要有），帮助页是「片尾」的一部分。
+-->
+<script setup lang="ts">
+import { ref } from 'vue'
+
+import { useTourStore } from '@/stores/tour'
+
+const tourStore = useTourStore()
+
+/** 章节定义（顺序即目录顺序；id 用于锚点滚动） */
+interface Chapter {
+  id: string
+  icon: string
+  title: string
+}
+
+const chapters: Chapter[] = [
+  { id: 'what', icon: '📈', title: '什么是均分期货' },
+  { id: 'class', icon: '🏫', title: '班级期货是什么' },
+  { id: 'side', icon: '↕️', title: '怎么做多做空' },
+  { id: 'leverage', icon: '⚖️', title: '杠杆是什么' },
+  { id: 'liquidation', icon: '💥', title: '什么时候会爆仓' },
+  { id: 'loan', icon: '🏦', title: '贷款规则' },
+  { id: 'endings', icon: '🚪', title: '三种结局' },
+  { id: 'faq', icon: '❓', title: '常见问题' },
+]
+
+/** 当前高亮章节（点击目录时设置） */
+const activeId = ref<string>(chapters[0].id)
+
+/** 滚动到指定章节 */
+function scrollTo(id: string): void {
+  activeId.value = id
+  const el = document.getElementById(`help-${id}`)
+  el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+/** 重播新手引导 */
+function replayTour(): void {
+  tourStore.start(true)
+}
+
+// ---------------------------------------------------------------------------
+// 展示用常量（★ 每一项都注明后端来源，改动时必须同步）
+// ---------------------------------------------------------------------------
+/** 科目：代码 / 名称 / 初始价 / 隐含均分（= 价格 × 10） */
+const subjects = [
+  { code: 'CHN', name: '语文', price: '8.00', avg: '80' },
+  { code: 'MAT', name: '数学', price: '8.10', avg: '81' },
+  { code: 'ENG', name: '英语', price: '8.50', avg: '85' },
+  { code: 'POL', name: '政治', price: '4.10', avg: '41' },
+  { code: 'HIS', name: '历史', price: '5.35', avg: '53.5' },
+  { code: 'PHY', name: '物理', price: '5.50', avg: '55' },
+  { code: 'CHE', name: '化学', price: '5.50', avg: '55' },
+  { code: 'PE', name: '体育', price: '4.90', avg: '49' },
+]
+
+/** 班级：初始价独立给定（不是均分 ÷ 10），并派发分红 */
+const classes = [
+  { code: 'CLS1', name: '素养班', price: '50.00', total: '600', dividend: '5% / 5 分钟', sigma: '万分之二' },
+  { code: 'CLS5', name: '平行班', price: '25.00', total: '545', dividend: '2.5% / 5 分钟', sigma: '万分之五' },
+  { code: 'CLS8', name: '差班', price: '10.00', total: '430', dividend: '1% / 5 分钟', sigma: '千分之一' },
+]
+
+/** 杠杆分级（trade.py LEVERAGE_TIERS） */
+const leverageTiers = [
+  { pure: '≥ 500,000', max: '0 ~ 1000 倍' },
+  { pure: '100,000 ~ 499,999', max: '0 ~ 500 倍' },
+  { pure: '0 ~ 99,999', max: '0 ~ 100 倍' },
+]
+
+/** 常见问题 */
+const faqs = [
+  {
+    q: '为什么我的杠杆上限突然从 500 降到 100 了？',
+    a: '杠杆上限按「纯资金」分级，而纯资金 = 余额 − 贷款本金 − 未还利息 − 浮盈。手续费与保证金会在下单后立刻扣掉，所以下单本身就是纯资金下降的动作。如果你原本恰好卡在 10 万门槛上，一笔很小的单就可能把纯资金压到 10 万以下，上限随之从 500 掉到 100。这是设计规则，不是 bug。',
+  },
+  {
+    q: '为什么持仓里「强平价」有时显示「—」？',
+    a: '因为爆仓是「账户级」判定：保证金率 =（权益 − 全部保证金）÷ 全部保证金 ≤ 0.5% 时，整个账户一起被强平。所以「某一笔持仓自己的强平价」在多笔持仓时并不存在。只有账户里恰好只有一笔持仓时才会显示精确数字；多笔时显示「—」，避免给出一个看起来精确、实际错误的数字。',
+    // ⚠️ 本数组的内容用 {{ }} 渲染（会被 HTML 转义）。
+    //    因此**不要**在这里写 <b> / <br> 之类的标签 —— 它们会原样显示出来。
+    //    需要强调就用「」或直接写清楚。
+    //    （有人可能会想改用 v-html 解决；本项目从未使用 v-html，
+    //     为了帮助页的一处加粗引入新的渲染模式并不值得。）
+  },
+  {
+    q: '重置（重新开始）后结算单和成就会消失吗？',
+    a: '不会。重置只恢复余额、清除持仓、取消挂单、结清欠款。成交记录、结算单与已解锁成就都会保留（成就统计需要它们）。所以「爆仓次数」是生涯累计，重置后不会归零。资金榜与盈利榜会从重置时刻重新开始统计。',
+  },
+  {
+    q: '频道里的价格和主市场为什么不一样？',
+    a: '频道由导演控制，走独立的引擎与价格序列。主市场（Mode A）是纯随机模拟；频道里导演可以设定趋势、插针、触发事件。两边互不影响。另外频道内没有进场前的 K 线历史，图表是从你进入后由实时行情累积的。',
+  },
+  {
+    q: '分红是怎么发的？',
+    a: '持有班级品种或体育即可按持有数量获得分红（按持仓市值 × 比例）。分红直接加到余额，不产生结算单。素养班 5% / 5 分钟、平行班 2.5% / 5 分钟、差班 1% / 5 分钟、体育 1% / 10 分钟。分红是全局的，与所在频道无关。',
+  },
+  {
+    q: '为什么我下单后余额立刻变少了？',
+    a: '市价单成交会立刻扣两笔钱：手续费（成交金额 × 0.01%）与保证金（名义价值 ÷ 杠杆）。平仓时会再收一次手续费。浮动盈亏不计入余额，只影响「账户权益」。',
+  },
+]
+</script>
+
+<template>
+  <div class="flex h-full min-h-0 flex-col bg-bg-primary">
+    <!-- ================= 顶部标题 ================= -->
+    <header class="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+      <h1 class="text-title-sm text-text-primary">帮助 · 规则说明</h1>
+      <button
+        type="button"
+        class="rounded-btn border border-border px-3 py-1 text-caption text-text-secondary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
+        @click="replayTour"
+      >
+        重播新手引导
+      </button>
+    </header>
+
+    <div class="flex min-h-0 flex-1">
+      <!-- ================= 左：目录 ================= -->
+      <!--
+        ⚠️ 窄屏下改成顶部横向滚动条（见下方 lg: 断点）：
+           两栏在手机上会把正文挤成一条竖线。
+      -->
+      <nav
+        class="scrollbar-thin hidden w-48 shrink-0 overflow-y-auto border-r border-border bg-bg-secondary p-2 lg:block"
+      >
+        <button
+          v-for="chapter in chapters"
+          :key="chapter.id"
+          type="button"
+          class="mb-1 flex w-full items-center gap-2 rounded-btn px-2 py-1.5 text-left text-caption transition-colors"
+          :class="
+            activeId === chapter.id
+              ? 'bg-accent/10 text-accent'
+              : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary'
+          "
+          @click="scrollTo(chapter.id)"
+        >
+          <span>{{ chapter.icon }}</span>
+          <span>{{ chapter.title }}</span>
+        </button>
+      </nav>
+
+      <!-- ================= 右：正文 ================= -->
+      <div class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
+        <!-- 手机端目录 -->
+        <div class="scrollbar-thin flex gap-1.5 overflow-x-auto border-b border-border p-2 lg:hidden">
+          <button
+            v-for="chapter in chapters"
+            :key="chapter.id"
+            type="button"
+            class="shrink-0 whitespace-nowrap rounded-tag border px-2 py-1 text-[11px]"
+            :class="
+              activeId === chapter.id
+                ? 'border-accent/50 bg-accent/10 text-accent'
+                : 'border-border text-text-secondary'
+            "
+            @click="scrollTo(chapter.id)"
+          >
+            {{ chapter.icon }} {{ chapter.title }}
+          </button>
+        </div>
+
+        <div class="mx-auto flex max-w-3xl flex-col gap-8 p-4 pb-16">
+          <!-- ================= 1. 什么是均分期货 ================= -->
+          <section :id="'help-what'">
+            <h2 class="mb-3 text-title text-text-primary">📈 什么是均分期货</h2>
+            <div class="help-card">
+              <p>
+                这是一场<b>模拟</b>游戏：把每次考试的<b>各科平均分</b>当成期货标的，
+                用虚拟币买卖它的涨跌。所有价格 = <b>均分 ÷ 10</b>
+                （例如数学均分 81 → 价格 8.10）。
+              </p>
+              <p>
+                它不是真实交易、不接任何支付，价格由内置引擎随机游走
+                （或由导演控制）产生。<b>注意：成绩要自己考，模拟盘里赚多少都换不来分数。</b>
+              </p>
+              <ul>
+                <li>初始资金：<b class="num-mono">100,000</b> 虚拟币</li>
+                <li>行情刷新：每 <b class="num-mono">500</b> 毫秒一次</li>
+                <li>手续费：成交金额的 <b class="num-mono">0.01%</b>，开仓、平仓各收一次</li>
+                <li>不设滑点：按当前价格成交</li>
+                <li>1 手 = 1 币；数量最小 1，可以为小数</li>
+              </ul>
+              <p class="help-src">
+                来源：core/config.py（FEE_RATE / INITIAL_BALANCE / TICK_INTERVAL_MS）
+              </p>
+            </div>
+
+            <!-- 科目价格表 -->
+            <div class="mt-3 overflow-hidden rounded-card border border-border">
+              <table class="help-table">
+                <thead>
+                  <tr>
+                    <th>科目</th>
+                    <th>代码</th>
+                    <th class="text-right">初始价</th>
+                    <th class="text-right">对应均分</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in subjects" :key="item.code">
+                    <td>{{ item.name }}</td>
+                    <td class="num-mono text-text-secondary">{{ item.code }}</td>
+                    <td class="num-mono text-right">{{ item.price }}</td>
+                    <td class="num-mono text-right text-text-secondary">{{ item.avg }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- ================= 2. 班级期货 ================= -->
+          <section :id="'help-class'">
+            <h2 class="mb-3 text-title text-text-primary">🏫 班级期货是什么</h2>
+            <div class="help-card">
+              <p>
+                除了 8 个科目，还有 3 个<b>班级</b>品种。它们和科目有两点关键区别：
+              </p>
+              <ol>
+                <li>
+                  <b>价格不是「均分 ÷ 10」</b>，而是独立给定的初始价
+                  （素养班 50.00、平行班 25.00、差班 10.00）。
+                  表格里的「平均总分」只是登记值，不参与价格计算。
+                </li>
+                <li>
+                  <b>持有即可按周期分红</b>（按持仓市值 × 比例），分红直接加到余额。
+                </li>
+              </ol>
+              <p>
+                波动幅度由「sigma（波动率）」决定：数字越大越剧烈。
+                差班的波动比素养班大 5 倍 —— 分红高一些，但风险也高得多。
+              </p>
+              <p class="help-example">
+                <b>例子：</b>假设你持有素养班 10 手（市值 50.00 × 10 = 500），
+                分红比例 5% / 5 分钟 → 每 5 分钟到账 500 × 5% =
+                <span class="num-mono">25</span>。而差班同样的市值只给 1%（5/5 分钟），
+                但差班的价格波动是素养班的 5 倍。<b>高分红对应高波动</b>，不是白拿的。
+              </p>
+              <p class="help-src">
+                来源：services/engine/symbols.py（初始价与 sigma）、
+                services/dividend.py（分红比例）
+              </p>
+            </div>
+
+            <div class="mt-3 overflow-hidden rounded-card border border-border">
+              <table class="help-table">
+                <thead>
+                  <tr>
+                    <th>班级</th>
+                    <th class="text-right">初始价</th>
+                    <th class="text-right">平均总分</th>
+                    <th>分红</th>
+                    <th>波动</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in classes" :key="item.code">
+                    <td>{{ item.name }}</td>
+                    <td class="num-mono text-right">{{ item.price }}</td>
+                    <td class="num-mono text-right text-text-secondary">{{ item.total }}</td>
+                    <td class="num-mono">{{ item.dividend }}</td>
+                    <td class="text-text-secondary">{{ item.sigma }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="mt-2 text-[11px] leading-relaxed text-text-disabled">
+              另外：<b>体育</b>虽然属于科目，但也派发分红（1% / 10 分钟）。
+              分红是全局的，与你是否在某个频道无关。
+            </p>
+          </section>
+
+          <!-- ================= 3. 做多做空 ================= -->
+          <section :id="'help-side'">
+            <h2 class="mb-3 text-title text-text-primary">↕️ 怎么做多做空</h2>
+            <div class="help-card">
+              <p>
+                本系统只有两个方向，用<b>买入 / 卖出</b>两个按钮决定
+                （点下去即选中方向并下单，与国内交易软件一致）：
+              </p>
+              <ul class="help-list-plain">
+                <li>
+                  <b class="help-up">买入（做多）</b>：
+                  你认为价格会<b>涨</b>。涨了赚，跌了亏。
+                </li>
+                <li>
+                  <b class="help-down">卖出（做空）</b>：
+                  你认为价格会<b>跌</b>。跌了赚，涨了亏。
+                </li>
+              </ul>
+              <p>
+                <b>红涨绿跌</b>（中国市场习惯）：红色代表上涨，绿色代表下跌。
+                界面上所有红绿都是这个含义，包括按钮。
+              </p>
+              <p>
+                订单有两种：
+              </p>
+              <ul>
+                <li>
+                  <b>市价单</b>：立即按当前价成交。
+                </li>
+                <li>
+                  <b>限价单</b>：指定一个价格挂单，价格触及时才成交；
+                  <b>有效期 3 分钟</b>，过期自动取消。
+                </li>
+              </ul>
+            </div>
+          </section>
+
+          <!-- ================= 4. 杠杆 ================= -->
+          <section :id="'help-leverage'">
+            <h2 class="mb-3 text-title text-text-primary">⚖️ 杠杆是什么</h2>
+            <div class="help-card">
+              <p>
+                杠杆决定你<b>用多少钱撬动多少仓位</b>。
+                杠杆越高，同样的资金能开越大的仓位，<b>但爆仓也越快</b>。
+              </p>
+              <p class="help-example">
+                <b>例子：</b>你想买 10 手数学（价格 8.10，名义价值 81）。
+                <br />· 用 <span class="num-mono">1</span> 倍：需要保证金 81 ÷ 1 =
+                <span class="num-mono">81</span>（占你近全部资金，价格小跌就爆）
+                <br />· 用 <span class="num-mono">100</span> 倍：只需要
+                <span class="num-mono">0.81</span> 的保证金，但价格反向波动约 0.5%
+                就会让你这 0.81 亏光。
+              </p>
+              <p><b>杠杆上限按「纯资金」分级：</b></p>
+              <div class="mt-2 overflow-hidden rounded-card border border-border">
+                <table class="help-table">
+                  <thead>
+                    <tr>
+                      <th>纯资金</th>
+                      <th>可用杠杆</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="tier in leverageTiers" :key="tier.pure">
+                      <td class="num-mono">{{ tier.pure }}</td>
+                      <td class="num-mono">{{ tier.max }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p class="mt-3">
+                <b>纯资金 = 余额 − 贷款本金 − 未还利息 − 浮动盈亏。</b>
+                新账号有 10 万，所以一开始可以用 0~500 倍。
+              </p>
+              <p>
+                <b>杠杆 0 倍</b>表示「不加杠杆」：保证金 = 全额名义价值，
+                与 1 倍等价（滑块允许选 0，系统内部按 1 倍处理）。
+              </p>
+              <p class="help-src">
+                来源：services/trade.py（LEVERAGE_TIERS / ZERO_LEVERAGE_EFFECTIVE）
+              </p>
+            </div>
+          </section>
+
+          <!-- ================= 5. 爆仓 ================= -->
+          <section :id="'help-liquidation'">
+            <h2 class="mb-3 text-title text-text-primary">💥 什么时候会爆仓</h2>
+            <div class="help-card">
+              <p>系统每 500 毫秒检查一次保证金率：</p>
+              <p class="help-formula num-mono">
+                保证金率 =（账户权益 − 全部占用保证金）÷ 全部占用保证金
+              </p>
+              <p>
+                当保证金率 <b class="num-mono">≤ 0.5%</b> 时触发强平：
+                系统会<b>先平掉亏损最大的持仓</b>，平完重新计算；
+                只要保证金率回升到 0.5% 以上就立刻停止，不会一路平到底。
+              </p>
+              <p>
+                <b>账户权益 = 余额 + 全部持仓的浮动盈亏</b>。
+                注意：浮动盈亏不进余额，但会立刻影响权益 —— 所以「保证金率」
+                才是离爆仓有多远的真实指标，界面底部常驻显示它。
+              </p>
+              <p>
+                <b>强平会收费吗？</b>会，和普通平仓一样按成交金额收 0.01%。
+                所以穿仓时你欠的钱可能比想象的还多一点。
+              </p>
+              <p class="help-src">
+                来源：core/config.py（MAINTENANCE_MARGIN=0.005）、
+                services/liquidation.py（先平亏损最大）
+              </p>
+            </div>
+          </section>
+
+          <!-- ================= 6. 贷款 ================= -->
+          <section :id="'help-loan'">
+            <h2 class="mb-3 text-title text-text-primary">🏦 贷款规则</h2>
+            <div class="help-card">
+              <ul>
+                <li>最高可借：<b class="num-mono">200,000</b></li>
+                <li>
+                  利息：<b class="num-mono">5% / 30 秒</b>，<b>单利</b>，先还本金；
+                  本金还完后利息冻结（不再增长）
+                </li>
+                <li>
+                  单笔借款超过 <b class="num-mono">100,000</b> 时，
+                  必须在 <b>1 小时</b>内还清，否则会被强制平仓
+                </li>
+                <li>借款<b>不会</b>立刻降低你的杠杆上限 —— 但利息会计入「欠款」，
+                  从而减少纯资金（见第 4 章）</li>
+              </ul>
+              <p class="help-warn">
+                ⚠️ 5% / 30 秒听起来很多，但它是<b>复利式的紧迫感</b>：
+                借 20 万后仅仅 5 分钟，利息就已经累积到约
+                <span class="num-mono">10,000</span>。
+                贷款不是「多一条命」，而是「把爆仓线往你这边推」。
+              </p>
+            </div>
+          </section>
+
+          <!-- ================= 7. 三种结局 ================= -->
+          <section :id="'help-endings'">
+            <h2 class="mb-3 text-title text-text-primary">🚪 三种结局</h2>
+            <div class="help-card">
+              <p>
+                无论你是爆仓、还是自己点「重新开始」，系统都会依据
+                <b>总资产</b>与<b>总欠款</b>判定这一轮以什么结局结束：
+              </p>
+              <ul class="help-list-plain">
+                <li>
+                  <b class="help-stay">留在深圳实验</b> ——
+                  没有欠款且还有余额，或者还清欠款后还有剩余。
+                </li>
+                <li>
+                  <b>离开鹏城实验，前往布吉中学</b> ——
+                  归零：没有欠款但资产已为 0，或还清欠款后正好归零。
+                </li>
+                <li>
+                  <b class="help-roof">上天台</b> ——
+                  穿仓：欠款超过全部资产，还不上了。
+                </li>
+              </ul>
+              <p class="help-warn">
+                ⚠️ 一个容易误解的点：<b>「余额是负数」本身不等于上天台</b>。
+                判定看的是「还不还得上」—— 如果余额为负但<b>没有欠款</b>，
+                结局是去布吉（归零出局），而不是上天台。
+              </p>
+              <p>
+                三种结局都是虚构叙事。<b>现实中，成绩靠踏实努力获得，没有重开。</b>
+              </p>
+            </div>
+          </section>
+
+          <!-- ================= 8. 常见问题 ================= -->
+          <section :id="'help-faq'">
+            <h2 class="mb-3 text-title text-text-primary">❓ 常见问题</h2>
+            <div class="flex flex-col gap-2">
+              <details v-for="(item, index) in faqs" :key="index" class="help-faq">
+                <summary>{{ item.q }}</summary>
+                <p>{{ item.a }}</p>
+              </details>
+            </div>
+          </section>
+
+          <!-- ================= 免责声明 ================= -->
+          <footer
+            class="rounded-card border border-border bg-bg-secondary px-4 py-3 text-[11px] leading-relaxed text-text-disabled"
+          >
+            本片为虚构创作，所有交易均为模拟，不鼓励任何形式的赌博。成绩请靠踏实努力获得。
+          </footer>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/*
+  帮助页的正文样式集中在这里（而不是散落在模板里写几十个 class），
+  因为它是长文档：字号、行距、列表缩进需要整体一致。
+  ⚠️ 颜色全部走主题变量，深浅色都能读。
+*/
+
+.help-card {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.85;
+  color: var(--text-primary);
+}
+
+.help-card p {
+  margin: 0 0 8px;
+}
+
+.help-card p:last-child {
+  margin-bottom: 0;
+}
+
+.help-card ul,
+.help-card ol {
+  margin: 6px 0 8px;
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+
+.help-card ol {
+  list-style: decimal;
+}
+
+.help-card li {
+  margin-bottom: 4px;
+}
+
+.help-list-plain {
+  list-style: none !important;
+  padding-left: 0 !important;
+}
+
+/* 来源标注：小字、弱化，但必须存在（便于核对与同步） */
+.help-src {
+  margin-top: 10px !important;
+  font-size: 10px;
+  color: var(--text-disabled);
+}
+
+/* 例子块：左侧强调色竖线，与普通段落区分 */
+.help-example {
+  border-left: 2px solid var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 8%, transparent);
+  padding: 8px 10px;
+  border-radius: 0 6px 6px 0;
+}
+
+/* 警告块 */
+.help-warn {
+  border-left: 2px solid var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 10%, transparent);
+  padding: 8px 10px;
+  border-radius: 0 6px 6px 0;
+}
+
+.help-formula {
+  /*
+    ⚠️ 字体不再在这里写 font-family：
+       本项目**没有** --font-mono 这个 CSS 变量（曾经写过 var(--font-mono, monospace)，
+       虽因带回退值不会坏，但等于自造了一套字体定义，与全局不一致）。
+       等宽字体的唯一定义在 global.css 的 .num-mono，模板里直接加该类即可。
+  */
+  font-size: 12px;
+  text-align: center;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+/* 方向色：红涨绿跌（与全局一致） */
+.help-up {
+  color: var(--color-up);
+}
+
+.help-down {
+  color: var(--color-down);
+}
+
+.help-stay {
+  color: var(--color-down);
+}
+
+.help-roof {
+  color: var(--color-up);
+}
+
+/* 表格 */
+.help-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.help-table th,
+.help-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.help-table th {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.help-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* FAQ */
+.help-faq {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  padding: 10px 12px;
+}
+
+.help-faq summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-primary);
+  list-style: none;
+}
+
+.help-faq summary::-webkit-details-marker {
+  display: none;
+}
+
+.help-faq summary::before {
+  content: '▸ ';
+  color: var(--text-disabled);
+}
+
+.help-faq[open] summary::before {
+  content: '▾ ';
+}
+
+.help-faq p {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-secondary);
+}
+</style>

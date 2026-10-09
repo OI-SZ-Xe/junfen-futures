@@ -102,13 +102,16 @@ const riskLevel = computed<'low' | 'medium' | 'high'>(() => {
 })
 
 const riskColor = computed(() => {
+  // ⚠️ 变量名必须带 `color-` 前缀：项目里不存在 `--up` / `--warning`。
+  //    写错不会报错 —— CSS 会直接忽略这条声明，
+  //    表现是「颜色变回继承色」而不是崩溃（属于 docs/09 那类静默失效）。
   switch (riskLevel.value) {
     case 'low':
-      return { color: 'var(--down)', text: '低杠杆' }
+      return { color: 'var(--color-down)', text: '低杠杆' }
     case 'medium':
-      return { color: 'var(--warning)', text: '中等杠杆' }
+      return { color: 'var(--color-warning)', text: '中等杠杆' }
     default:
-      return { color: 'var(--up)', text: '高杠杆' }
+      return { color: 'var(--color-up)', text: '高杠杆' }
   }
 })
 

@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Annotated, Any, AsyncIterator, Dict, Optional, Tuple
 
 from fastapi import Depends, WebSocket
@@ -54,6 +55,8 @@ __all__ = [
     "WsDb",
     "extract_token",
     "authenticate_ws",
+    "optional_ws_auth",
+    "WsIdentity",
     "require_db_available",
     "resolve_channel",
     "require_channel_access",
@@ -206,6 +209,80 @@ async def authenticate_ws(
         return None
 
     return user
+
+
+# ===========================================================================
+# 可选鉴权（匿名访客）
+# =========================================================================
+@dataclass(frozen=True)
+class WsIdentity:
+    """可选鉴权的解析结果。
+
+    `user is None` 表示**匿名访客**（客户端压根没带令牌）—— 这是合法的，
+    不是错误。注意与「鉴权失败返回 None」区分：后者返回的是 `WsIdentity` 的
+    `None`（整个对象），连接已被关闭。
+    """
+
+    user: Optional[User]
+
+    @property
+    def is_anonymous(self) -> bool:
+        return self.user is None
+
+
+async def optional_ws_auth(
+    websocket: WebSocket,
+    token: Optional[str],
+    session: AsyncSession,
+) -> Optional[WsIdentity]:
+    """可选鉴权：**无令牌→当作匿名访客放行；有令牌但无效→仍然拒绝**。
+
+    为什么必须把「没带令牌」与「令牌坏了」分开处理：
+      · 没带令牌 = 游客，这是我们要支持的场景（匿名也能看行情）；
+      · 令牌坏了（过期/伪造/账号不存在）= 客户端**以为自己是登录状态**。
+        若也当匿名放行，用户会看到界面正常、却收不到持仓与强平通知，
+        而且永远不会触发重新登录 —— 这正是 `docs/09` 里那类静默失效。
+        因此依旧用 4001（前端的终止性关闭码，会引导用户重新登录）。
+
+    :return: 成功（含匿名）→ WsIdentity；鉴权失败 → None（**连接已被关闭**）
+    """
+    raw = extract_token(websocket, token)
+
+    # ---- ① 没带令牌：匿名访客，不 accept 也不 close，交给调用方继续----
+    if not raw:
+        logger.debug("WebSocket 以匿名身份连接 path=%s", websocket.url.path)
+        return WsIdentity(user=None)
+
+    # ---- ② 带了令牌：必须有效（与 authenticate_ws 同样的拒绝方式）----
+    try:
+        payload = verify_access_token(raw)
+    except TokenExpiredError:
+        await websocket.accept()
+        await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="登录已过期，请重新登录")
+        logger.info("WebSocket 认证失败：令牌过期 path=%s", websocket.url.path)
+        return None
+    except InvalidTokenError as exc:
+        await websocket.accept()
+        await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="令牌无效")
+        logger.info("WebSocket 认证失败：%s path=%s", exc, websocket.url.path)
+        return None
+
+    subject = payload.get("sub")
+    try:
+        user_id = int(str(subject))
+    except (TypeError, ValueError):
+        await websocket.accept()
+        await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="令牌载荷异常")
+        return None
+
+    user = await session.get(User, user_id)
+    if user is None:
+        # 账号被删除（或库被重置）→ 不能当匿名，否则客户端会以为仍登录着
+        await websocket.accept()
+        await websocket.close(code=WS_CLOSE_AUTH_FAILED, reason="账号不存在")
+        return None
+
+    return WsIdentity(user=user)
 
 
 # ===========================================================================

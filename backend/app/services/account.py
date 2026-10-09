@@ -77,6 +77,12 @@ from app.models.order import Order
 from app.models.position import Position
 from app.models.user import User
 from app.services.achievement import EVENT_RESET, safe_check_achievements
+# ★ 导入 liquidation 不会造成循环导入：
+#   · liquidation.py 只依赖 achievement / position / trade
+#   · 全仓只有 api/account.py 引用本模块（services 层无人反向引用）
+#   本轮结局的判定规则只在 liquidation.decide_outcome_code 里有一份，
+#   本模块**不重新实现**（两处各写一遍 = 两个真源，必然分叉）。
+from app.services.liquidation import evaluate_run_outcome
 from app.services.position import money
 
 logger = logging.getLogger(__name__)
@@ -110,6 +116,18 @@ class ResetResult:
     #: 本次解锁的成就（供前端 toast）
     unlocked: List[Dict[str, Any]] = field(default_factory=list)
 
+    # ---- 本轮结局（★ 重置**前**的状态判定，见 reset_account 第 0 步）----
+    #: 'buji' | 'stay' | 'rooftop'
+    outcome_code: str = "stay"
+    #: 结局按钮文案（如「离开鹏城实验，前往布吉中学」）
+    outcome_label: str = ""
+    #: 判定时的总资产（= 重置前余额）
+    outcome_assets: Decimal = Decimal("0")
+    #: 判定时的总欠款（本金 + 利息）
+    outcome_debt: Decimal = Decimal("0")
+    #: 是否资不抵债（assets < debt）
+    outcome_insolvent: bool = False
+
     def as_dict(self) -> Dict[str, Any]:
         """给 API 响应用的扁平字典（金额用 float，便于 JSON 序列化）。"""
         return {
@@ -122,6 +140,11 @@ class ResetResult:
             "cleared_loans": self.cleared_loans,
             "waived_debt": float(self.waived_debt),
             "unlocked": self.unlocked,
+            "outcome_code": self.outcome_code,
+            "outcome_label": self.outcome_label,
+            "outcome_assets": float(self.outcome_assets),
+            "outcome_debt": float(self.outcome_debt),
+            "outcome_insolvent": self.outcome_insolvent,
         }
 
 
@@ -176,6 +199,24 @@ async def reset_account(
 
     stamp = now or datetime.now(timezone.utc).replace(tzinfo=None)
     result = ResetResult(user_id=user.id, balance_before=money(user.balance))
+
+    # ------------------------------------------------------------------
+    # 0) 【必须在任何修改之前】记录「本轮以什么结局结束」
+    # ------------------------------------------------------------------
+    # ★ 顺序至关重要：下面的第 4 步会把 balance 改回初始资金、
+    #   第 3 步会把贷款标记为已还清。若把结局判定放到它们之后，
+    #   读到的是「10 万余额 + 0 欠款」→ 结局永远是 stay，
+    #   而且**不会报任何错**（前端只是永远显示「留在深圳实验」）。
+    #
+    # ★ 复用 liquidation 的判定树而不是在这里重写：
+    #   爆仓时与重置时必须是**同一套**规则（设计文档 9.2），
+    #   两处各写一份必然分叉（那正是 docs/09 记的那类静默失效）。
+    outcome = await evaluate_run_outcome(session, user)
+    result.outcome_code = outcome.code
+    result.outcome_label = outcome.label
+    result.outcome_assets = outcome.total_assets
+    result.outcome_debt = outcome.total_debt
+    result.outcome_insolvent = outcome.is_insolvent
 
     # ------------------------------------------------------------------
     # 1) 清除未平仓持仓
@@ -290,11 +331,12 @@ async def reset_account(
     ]
 
     logger.warning(
-        "账号已重置 user=%s 第 %s 次：余额 %s → %s，清除持仓 %d 笔 / 挂单 %d 笔 / 结清贷款 %d 笔（免债 %s），统计起点 %s",
+        "账号已重置 user=%s 第 %s 次：余额 %s → %s，本轮结局 %s，清除持仓 %d 笔 / 挂单 %d 笔 / 结清贷款 %d 笔（免债 %s），统计起点 %s",
         user.id,
         result.reset_count,
         result.balance_before,
         result.balance_after,
+        result.outcome_code,
         result.closed_positions,
         result.cancelled_orders,
         result.cleared_loans,

@@ -81,6 +81,12 @@ class _Connection:
     closed: bool = False
     # 兜底关闭原因，writer 检测到发送失败时写入，供上层日志使用
     close_reason: str = ""
+    # 是否为匿名（游客）连接。
+    # ★ 为什么需要这个标记：匿名连接用的是**负数合成 ID**（见 connect()），
+    #   而 `send_to_user(user_id)` 是「按 user_id 匹配所有连接」——
+    #   没有这个标记就无法在只读的地方（导演控制台在线列表、/health）
+    #   把游客与真实玩家区分开。
+    anonymous: bool = False
 
     def __post_init__(self) -> None:
         self.queue = asyncio.Queue(maxsize=int(settings.WS_QUEUE_MAXSIZE))
@@ -98,6 +104,7 @@ class _Connection:
         return {
             "channel_id": self.channel_id,
             "user_id": self.user_id,
+            "anonymous": self.anonymous,
             "connected_at_ms": self.connected_at_ms,
             "sent": self.sent_count,
             "dropped": self.dropped_count,
@@ -135,6 +142,8 @@ class ConnectionManager:
         self._total_sent: int = 0
         self._total_dropped: int = 0
         self._replacements: int = 0
+        # 匿名连接的合成 ID 计数器（见 connect 的 anonymous 参数）
+        self._anon_seq: int = 0
 
     # ------------------------------------------------------------------
     # 锁（按事件循环缓存，见文件头说明）
@@ -153,38 +162,73 @@ class ConnectionManager:
     async def connect(
         self,
         channel_id: int,
-        user_id: int,
+        user_id: Optional[int],
         ws: WebSocket,
         *,
         accept: bool = True,
+        anonymous: bool = False,
     ) -> _Connection:
         """注册一条连接（并启动它的独立发送任务）。
 
         :param accept: 是否由本方法执行 ws.accept()。默认 True；
                        端点若已在前面 accept（例如为了先校验再握手）可传 False。
+        :param anonymous: 是否为**匿名（游客）连接**。为 True 时 `user_id` 被忽略，
+                       由管理器分配一个**唯一的负数合成 ID**。
         :return: 连接对象
 
         若同一用户在同一频道已有连接，会先把旧连接**安全关闭**（4009），
         再把新连接放入 —— 保证一个用户在一个频道只有一条有效连接。
+
+        ★ 为什么匿名连接必须有**唯一的合成 ID**（而不是都用 None/0）：
+          连接是按 `(channel_id, user_id)` 去重的。若所有游客共用同一个键，
+          第二个游客连上就会把第一个顶掉（4009）—— 表现为「多人看同一个
+          Mode A 行情时，总有人莫名断线重连」。
+          用负数还避开了与自增主键（从 1 开始）相撞的可能。
+
+        ★ 为什么匿名连接**不写 `_presence`**：
+          presence 是「按真实用户」统计的，并被这些逻辑消费：
+            · 断线冻结巡检（会 `select(User).where(id.in_(candidates))`）
+            · `online_users` / `is_online` / team 在线状态
+          游客没有 users 记录，写进去只会让这些数字失真
+          （而且一个负数 ID 永远不可能被冻结/解冻，白白占用条目）。
         """
         if accept:
             await ws.accept()
 
-        conn = _Connection(channel_id=int(channel_id), user_id=int(user_id), ws=ws)
-
         replaced: Optional[_Connection] = None
-        async with self._lock():
-            bucket = self._channels.setdefault(int(channel_id), {})
-            replaced = bucket.get(int(user_id))
-            bucket[int(user_id)] = conn
+        if anonymous:
+            # ★ 匿名连接：分配唯一的负数合成 ID，**不走「顶替旧连接」逻辑**。
+            #   因为合成 ID 全局唯一（计数器只在锁内自增），不可能撞上已有连接。
+            #   注意这里**不能**提前 return —— 下面创建 writer 任务的公共尾段
+            #   对它同样必需（否则消息入了队列却永远不发出去）。
+            async with self._lock():
+                self._anon_seq += 1
+                anon_id = -self._anon_seq
+                conn = _Connection(
+                    channel_id=int(channel_id),
+                    user_id=anon_id,
+                    ws=ws,
+                    anonymous=True,
+                )
+                # 不写 _presence：匿名连接没有 users 记录（见 docstring 说明）
+                self._channels.setdefault(int(channel_id), {})[anon_id] = conn
+        else:
+            if user_id is None:
+                raise ValueError("非匿名连接必须提供 user_id")
+            conn = _Connection(channel_id=int(channel_id), user_id=int(user_id), ws=ws)
 
-            presence = self._presence.setdefault(int(user_id), _Presence())
-            presence.connections += 1
-            presence.last_offline_at = None
-            if replaced is not None:
-                self._replacements += 1
-                # 旧连接的计数在这里就扣掉，避免它的 writer 收尾时重复扣
-                self._presence[int(user_id)].connections = max(0, presence.connections - 1)
+            async with self._lock():
+                bucket = self._channels.setdefault(int(channel_id), {})
+                replaced = bucket.get(int(user_id))
+                bucket[int(user_id)] = conn
+
+                presence = self._presence.setdefault(int(user_id), _Presence())
+                presence.connections += 1
+                presence.last_offline_at = None
+                if replaced is not None:
+                    self._replacements += 1
+                    # 旧连接的计数在这里就扣掉，避免它的 writer 收尾时重复扣
+                    self._presence[int(user_id)].connections = max(0, presence.connections - 1)
 
         # 旧连接在锁外关闭（关闭涉及网络 IO，不能占锁）
         if replaced is not None:
@@ -196,9 +240,10 @@ class ConnectionManager:
         # 独立发送任务：所有出站消息都经队列，保证单连接只有一个发送者
         conn.writer = asyncio.create_task(self._writer(conn))
         logger.debug(
-            "WebSocket 已连接: channel=%s user=%s 在线连接数=%s",
+            "WebSocket 已连接: channel=%s user=%s 匿名=%s 在线连接数=%s",
             channel_id,
-            user_id,
+            conn.user_id,
+            conn.anonymous,
             self._connection_count(channel_id),
         )
         return conn
@@ -549,8 +594,16 @@ class ConnectionManager:
         return len(self._channels.get(int(channel_id)) or {})
 
     def online_user_ids(self) -> List[int]:
-        """当前在线的用户 ID（去重）。"""
-        return sorted({conn.user_id for conn in self._all_connections()})
+        """当前在线的**真实用户** ID（去重，不含匿名访客）。
+
+        ★ 这里必须过滤 `anonymous`：本方法是**从连接推导**的
+          （`{conn.user_id for conn in ...}`），而匿名连接用的是负数合成 ID ——
+          不过滤的话，/health 的 online_users 会把游客当成用户统计进去。
+          （`_presence` 字典里本来就没有匿名连接，但本方法不读 presence。）
+        """
+        return sorted(
+            {conn.user_id for conn in self._all_connections() if not conn.anonymous}
+        )
 
     def is_online(self, user_id: int) -> bool:
         """该用户当前是否有任何连接。"""
@@ -645,6 +698,8 @@ class ConnectionManager:
             "channels": len(self._channels),
             "connections": len(connections),
             "online_users": len(self.online_user_ids()),
+            # 匿名（游客）连接数 —— 不计入 online_users
+            "anonymous_connections": sum(1 for conn in connections if conn.anonymous),
             "total_sent": self._total_sent,
             "total_dropped": self._total_dropped,
             "replacements": self._replacements,

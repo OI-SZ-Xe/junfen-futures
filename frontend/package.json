@@ -6,10 +6,11 @@
   "description": "均分期货模拟交易系统 · 前端（Vue3 + Vite + TypeScript）",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "npm run check:css && vue-tsc --noEmit && vite build",
     "build:only": "vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "check:css": "node scripts/check-css-vars.mjs",
     "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
     "format:check": "prettier --check \"src/**/*.{ts,vue,css}\""
   },

@@ -497,6 +497,14 @@ class TestResponseShape:
             "waived_debt",
             "unlocked",
             "message",
+            # 本轮结局（★ 重置**前**的判定，见 services/account.py 第 0 步）。
+            # 这一组字段是后加的，本用例的「字段集严格相等」因此失效一次 ——
+            # 这正是它存在的意义：合同变化必须显式更新，而不是默默通过。
+            "outcome_code",
+            "outcome_label",
+            "outcome_assets",
+            "outcome_debt",
+            "outcome_insolvent",
         }
         assert set(body.keys()) == expected, set(body.keys()) ^ expected
 

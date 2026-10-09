@@ -1,0 +1,95 @@
+/**
+ * 文件路径: frontend/src/components/Tour/steps.ts
+ * 用途: 新手引导的步骤定义（文案 + 高亮目标）。
+ *
+ * ★ 为什么用 `data-tour` 属性选择器，而不是给组件加 ref
+ *   · 引导需要高亮的元素分散在 5 个不同组件里（行情列表 / K 线 / 下单面板 /
+ *     持仓 / 账户摘要）。用 ref 就要把这些组件全部改造成「向上暴露 DOM」，
+ *     耦合极强，且每加一步都要动一个业务组件。
+ *   · `data-tour="xxx"` 只是一个普通 HTML 属性，对组件零侵入：
+ *     删掉引导时业务组件只剩几个多余属性，不会留下必须清理的接口。
+ *
+ * ★ 为什么步骤可以「找不到目标就跳过」
+ *   手机端（<1024px）三栏布局不存在 —— 行情/下单/持仓在抽屉里，
+ *   未打开抽屉时 DOM 中根本没有这些元素。若强行等待会卡住整场引导。
+ *   所以 AppTour 会**跳过**找不到目标的步骤，而不是报错或空转。
+ *   代价：手机端的引导只有 2~3 步，这一点写在 README 的手动验证章节里。
+ */
+
+/** 引导步骤 */
+export interface TourStep {
+  /** 步骤标识（也用于埋点/调试） */
+  key: string
+  /** 高亮目标的选择器；null = 无目标（居中展示，用于欢迎页与结束页） */
+  target: string | null
+  /** 标题 */
+  title: string
+  /** 说明正文 */
+  body: string
+  /** 提示卡片相对目标的位置（无目标时忽略） */
+  placement?: 'top' | 'bottom'
+}
+
+/**
+ * 引导步骤（顺序即展示顺序）。
+ *
+ * 第 0 步是无目标的欢迎页（需求里的「首次登录弹窗」），
+ * 最后一步是无目标的结束页 —— 让引导有明确的开头和收尾，
+ * 而不是「讲完最后一条就突然消失」。
+ */
+export const TOUR_STEPS: TourStep[] = [
+  {
+    key: 'welcome',
+    target: null,
+    title: '欢迎来到均分期货',
+    body: '30 秒学会交易。下面会用高亮带你认一遍界面，随时可以跳过。',
+  },
+  {
+    key: 'market',
+    target: '[data-tour="market-list"]',
+    title: '行情列表',
+    body: '11 个品种，红涨绿跌。价格每 500 毫秒刷新一次。',
+    placement: 'bottom',
+  },
+  {
+    key: 'classes',
+    target: '[data-tour="class-symbols"]',
+    title: '班级期货',
+    body: '素养班 / 平行班 / 差班 这三个是班级期货，可以吃分红，波动比科目小。',
+    placement: 'bottom',
+  },
+  {
+    key: 'kline',
+    target: '[data-tour="kline"]',
+    title: 'K 线图',
+    body: '分时图，500 毫秒刷新。红色为涨、绿色为跌，虚线是初始价格。',
+    placement: 'bottom',
+  },
+  {
+    key: 'order',
+    target: '[data-tour="order-panel"]',
+    title: '下单面板',
+    body: '选品种 → 红买绿卖 → 选杠杆 → 下单。杠杆越高越危险，爆仓线是保证金率 0.5%。',
+    placement: 'bottom',
+  },
+  {
+    key: 'positions',
+    target: '[data-tour="position-list"]',
+    title: '持仓列表',
+    body: '这里显示你的持仓与浮动盈亏。红字是赚、绿字是亏。',
+    placement: 'top',
+  },
+  {
+    key: 'summary',
+    target: '[data-tour="account-summary"]',
+    title: '账户摘要',
+    body: '余额是口袋里剩的钱；权益要算上浮动盈亏；保证金率跌破 0.5% 就会被强平。',
+    placement: 'top',
+  },
+  {
+    key: 'done',
+    target: null,
+    title: '开始吧',
+    body: '随时可以在侧边栏「帮助」里重播本引导，或去帮助页看完整规则。',
+  },
+]

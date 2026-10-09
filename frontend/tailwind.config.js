@@ -74,12 +74,20 @@ export default {
         // 涨红跌绿（中国市场习惯：红涨绿跌）
         //   深色: up #F85149 / down #3FB950
         //   浅色: up #CF222E / down #1A7F37
+        //
+        // ★ solid = **实心按钮底色**（白字写在其上）。
+        //   为什么与 DEFAULT 分开：DEFAULT 那两个色是「深底上的文字色」，
+        //   必须够亮；当底色用时白字对比度不足
+        //   （实测 --color-down #3FB950 + 白字仅 2.54:1，连 3:1 都不到）。
+        //   详见 src/assets/styles/global.css 里的对比度实测表与历史 bug 说明。
         up: {
           DEFAULT: 'var(--color-up)',
+          solid: 'var(--color-up-solid)',
           bg: 'var(--color-up-bg)',
         },
         down: {
           DEFAULT: 'var(--color-down)',
+          solid: 'var(--color-down-solid)',
           bg: 'var(--color-down-bg)',
         },
 

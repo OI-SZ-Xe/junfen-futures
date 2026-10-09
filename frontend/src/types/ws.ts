@@ -231,12 +231,16 @@ export interface WsPriceSetData {
 
 /** connected：连接就绪 */
 export interface WsConnectedData {
-  user_id: number
+  /** 已登录时为真实用户 ID；**匿名访客为 null**（/ws/game 改为可选鉴权） */
+  user_id: number | null
   username?: string | null
+  /** 匿名访客为 'guest'，其余为 player / director / super_director */
   role: string
   channel_id: number
   /** 是否在 Mode A 全局频道 */
   is_global: boolean
+  /** ★ 是否为匿名访客。前端据此显示「游客模式」提醒（不必自己解析 role） */
+  is_anonymous?: boolean
   /** 服务器时间（毫秒），客户端据此对齐倒计时/心跳，不依赖本地时钟 */
   server_time_ms: number
   /** 建议的心跳间隔（秒） */

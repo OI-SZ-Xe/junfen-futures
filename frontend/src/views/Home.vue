@@ -162,12 +162,14 @@ onMounted(() => {
   // 品种表：确保已加载（幂等，不会重复请求）
   void symbolStore.ensureLoaded()
 
-  // 已登录才连行情（后端会校验令牌）。
-  // 未登录时后端会以 4001 关闭连接并停止重连，因此这里先判断，省掉一次无意义的失败。
+  // ★ 行情连接：**不再判断登录**。
+  //   后端 /ws/game 已改为可选鉴权 —— 匿名访客也能看到实时行情
+  //   （Mode A 是开放的沙盒），只是收不到私有消息、也不能下单。
+  gameStore.connect()
+
+  // 持仓与交易规则是**账号私有数据**，未登录时请求会 401，因此仍然判断。
+  // 放在这里而不是 OrderPanel 里，是因为「持仓」还影响本页的账户摘要区。
   if (userStore.isLoggedIn) {
-    gameStore.connect()
-    // 持仓与交易规则：下单面板要用杠杆上限，行情列表下方也要显示持仓汇总。
-    // 放在这里而不是 OrderPanel 里，是因为「持仓」还影响本页的账户摘要区。
     void positionStore.fetchPositions()
   }
 })
@@ -230,7 +232,7 @@ onMounted(() => {
           被旧的时间记录挡住新数据的 update。
           代价是重建一次 canvas（毫秒级），换来的是绝不会画错品种。
         -->
-        <div class="min-h-0 flex-1">
+        <div class="min-h-0 flex-1" data-tour="kline">
           <KLineChart :key="selectedSymbol" :symbol="selectedSymbol" />
         </div>
 
@@ -243,7 +245,7 @@ onMounted(() => {
             对容器高度变化需要 resize —— 频繁 resize 会让图表看起来在抖。
             给持仓一个固定高度（内部自己滚动）能让 K 线保持稳定。
         -->
-        <div class="h-[210px] shrink-0">
+        <div class="h-[210px] shrink-0" data-tour="position-list">
           <PositionList />
         </div>
 
@@ -254,6 +256,7 @@ onMounted(() => {
         -->
         <div
           class="grid shrink-0 grid-cols-2 gap-px border-t border-border bg-border sm:grid-cols-4"
+          data-tour="account-summary"
         >
           <div class="bg-bg-secondary px-3 py-2">
             <div class="text-[11px] text-text-secondary">账户余额</div>

@@ -160,7 +160,10 @@ async function handleCloseAll(): Promise<void> {
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-col border-t border-border bg-bg-secondary">
+  <section
+    class="flex min-h-0 flex-col border-t border-border bg-bg-secondary"
+    data-tour="position-list"
+  >
     <!-- ================= 表头 ================= -->
     <header
       class="flex h-8 shrink-0 items-center justify-between border-b border-border px-2"

@@ -75,6 +75,21 @@ const rows = computed(() =>
   }),
 )
 
+/**
+ * 按类型分组：科目 / 班级。
+ *
+ * ★ 为什么要分组（而不是维持原来的单一列表）：
+ *   1) 新手引导需要单独高亮「班级期货」这一组（data-tour="class-symbols"），
+ *      扁平列表无法作为一个整体被框住。
+ *   2) 班级期货与科目期货的规则不同（班级吃分红、波动更小），
+ *      在界面上分开本来就是更清楚的表达。
+ *
+ * ⚠️ 分组不改变排序：后端返回的就是「前 8 个科目 + 后 3 个班级」，
+ *    这里只做筛选，不重排。
+ */
+const subjectRows = computed(() => rows.value.filter((row) => row.type !== 'class'))
+const classRows = computed(() => rows.value.filter((row) => row.type === 'class'))
+
 /** 选中品种名（顶部提示用） */
 const selectedName = computed(() => symbolStore.nameOf(props.selected))
 
@@ -135,54 +150,114 @@ const statusBadge = computed(() => {
     </div>
 
     <!-- ================= 列表 ================= -->
-    <ul class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-      <li
-        v-for="row in rows"
-        :key="row.code"
-        class="flex cursor-pointer items-center justify-between border-b border-border/50 px-3 py-2 transition-colors duration-500 mobile:py-3"
-        :class="[
-          row.direction > 0 ? 'bg-up-bg' : row.direction < 0 ? 'bg-down-bg' : 'bg-transparent',
-          // 选中态：内描一圈强调色，一眼看出 K 线图在看哪个品种
-          selected === row.code ? 'ring-1 ring-inset ring-accent/60' : '',
-        ]"
-        :title="`查看 ${row.name} 的 K 线`"
-        @click="emit('select', row.code)"
-      >
-        <div class="min-w-0">
-          <div class="truncate-1 text-body text-text-primary">
-            {{ row.name }}
-            <!-- 吃分红的品种打个标记：科目不吃分红，班级与体育吃（文字版 5.7/9.2） -->
-            <span
-              v-if="row.paysDividend"
-              class="ml-1 text-[10px] text-accent"
-              title="该品种派发分红"
-            >
-              息
-            </span>
+    <!--
+      ★ 滚动容器从 <ul> 上移到了外层 div。
+        原因：现在有两个 <ul>（科目 / 班级），滚动必须在它们**共同的外层**，
+        否则两组会各自滚动。
+    -->
+    <div class="scrollbar-thin min-h-0 flex-1 overflow-y-auto" data-tour="market-list">
+      <!-- ---- 科目组 ---- -->
+      <ul>
+        <li
+          v-for="row in subjectRows"
+          :key="row.code"
+          class="flex cursor-pointer items-center justify-between border-b border-border/50 px-3 py-2 transition-colors duration-500 mobile:py-3"
+          :class="[
+            row.direction > 0 ? 'bg-up-bg' : row.direction < 0 ? 'bg-down-bg' : 'bg-transparent',
+            // 选中态：内描一圈强调色，一眼看出 K 线图在看哪个品种
+            selected === row.code ? 'ring-1 ring-inset ring-accent/60' : '',
+          ]"
+          :title="`查看 ${row.name} 的 K 线`"
+          @click="emit('select', row.code)"
+        >
+          <div class="min-w-0">
+            <div class="truncate-1 text-body text-text-primary">
+              {{ row.name }}
+              <!-- 吃分红的品种打个标记：科目不吃分红，班级与体育吃（文字版 5.7/9.2） -->
+              <span
+                v-if="row.paysDividend"
+                class="ml-1 text-[10px] text-accent"
+                title="该品种派发分红"
+              >
+                息
+              </span>
+            </div>
+            <div class="num-mono text-[11px] text-text-disabled">
+              {{ row.code }}
+              <!-- 隐含均分：科目 = 价格 × 10；班级显示为登记的平均总分（仅展示） -->
+              <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
+                · 均 {{ row.impliedAverage }}
+              </span>
+            </div>
           </div>
-          <div class="num-mono text-[11px] text-text-disabled">
-            {{ row.code }}
-            <!-- 隐含均分：科目 = 价格 × 10；班级显示为登记的平均总分（仅展示） -->
-            <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
-              · 均 {{ row.impliedAverage }}
-            </span>
-          </div>
-        </div>
 
-        <div class="text-right">
-          <!-- 价格：等宽字体，保证跳动时不左右晃 -->
-          <div class="num-mono text-num-sm" :class="directionTextClass(row.direction)">
-            {{ row.hasPrice ? formatPrice(row.price) : '—' }}
+          <div class="text-right">
+            <!-- 价格：等宽字体，保证跳动时不左右晃 -->
+            <div class="num-mono text-num-sm" :class="directionTextClass(row.direction)">
+              {{ row.hasPrice ? formatPrice(row.price) : '—' }}
+            </div>
+            <div class="num-mono text-[11px]" :class="directionTextClass(row.direction)">
+              <template v-if="row.changePct !== null">
+                {{ directionArrow(row.direction) }}
+                {{ formatSignedPercent(row.changePct) }}
+              </template>
+              <template v-else>—</template>
+            </div>
           </div>
-          <div class="num-mono text-[11px]" :class="directionTextClass(row.direction)">
-            <template v-if="row.changePct !== null">
-              {{ directionArrow(row.direction) }}
-              {{ formatSignedPercent(row.changePct) }}
-            </template>
-            <template v-else>—</template>
+        </li>
+      </ul>
+
+      <!-- ---- 班级组（可吃分红，新手引导会单独高亮这一组） ---- -->
+      <div
+        class="border-b border-border bg-bg-tertiary/60 px-3 py-1 text-[10px] tracking-widest text-text-secondary"
+      >
+        班级 · 可分红
+      </div>
+      <ul data-tour="class-symbols">
+        <li
+          v-for="row in classRows"
+          :key="row.code"
+          class="flex cursor-pointer items-center justify-between border-b border-border/50 px-3 py-2 transition-colors duration-500 mobile:py-3"
+          :class="[
+            row.direction > 0 ? 'bg-up-bg' : row.direction < 0 ? 'bg-down-bg' : 'bg-transparent',
+            selected === row.code ? 'ring-1 ring-inset ring-accent/60' : '',
+          ]"
+          :title="`查看 ${row.name} 的 K 线`"
+          @click="emit('select', row.code)"
+        >
+          <div class="min-w-0">
+            <div class="truncate-1 text-body text-text-primary">
+              {{ row.name }}
+              <span
+                v-if="row.paysDividend"
+                class="ml-1 text-[10px] text-accent"
+                title="该品种派发分红"
+              >
+                息
+              </span>
+            </div>
+            <div class="num-mono text-[11px] text-text-disabled">
+              {{ row.code }}
+              <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
+                · 均 {{ row.impliedAverage }}
+              </span>
+            </div>
           </div>
-        </div>
-      </li>
-    </ul>
+
+          <div class="text-right">
+            <div class="num-mono text-num-sm" :class="directionTextClass(row.direction)">
+              {{ row.hasPrice ? formatPrice(row.price) : '—' }}
+            </div>
+            <div class="num-mono text-[11px]" :class="directionTextClass(row.direction)">
+              <template v-if="row.changePct !== null">
+                {{ directionArrow(row.direction) }}
+                {{ formatSignedPercent(row.changePct) }}
+              </template>
+              <template v-else>—</template>
+            </div>
+          </div>
+        </li>
+      </ul>
+    </div>
   </div>
 </template>

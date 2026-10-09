@@ -26,16 +26,19 @@ import AppHeader from '@/components/common/AppHeader.vue'
 import AppSidebar from '@/components/common/AppSidebar.vue'
 import NewsTicker from '@/components/News/NewsTicker.vue'
 import AchievementToast from '@/components/Achievement/AchievementToast.vue'
+import EndingModal from '@/components/Ending/EndingModal.vue'
 import LiquidationModal from '@/components/Liquidation/LiquidationModal.vue'
 import RooftopScreen from '@/components/Rooftop/RooftopScreen.vue'
+import AppTour from '@/components/Tour/AppTour.vue'
 import { setSessionExpiredHandler } from '@/utils/request'
-import { useGameStore, useSymbolStore, useThemeStore, useUserStore } from '@/stores'
+import { useGameStore, useSymbolStore, useThemeStore, useTourStore, useUserStore } from '@/stores'
 
 const route = useRoute()
 const themeStore = useThemeStore()
 const userStore = useUserStore()
 const gameStore = useGameStore()
 const symbolStore = useSymbolStore()
+const tourStore = useTourStore()
 
 /**
  * 布局模式。
@@ -66,24 +69,37 @@ const connectionAlert = computed(() => {
 })
 
 // ---------------------------------------------------------------------------
-// 登录态 → WS 连接生命周期
+// 登录态 → WS 连接身份切换
 // ---------------------------------------------------------------------------
 /**
- * 登录后自动连接，登出后立即断开。
+ * 登录/登出后同步 WS 连接（**匿名访客也连**）。
  *
- * 为什么要立刻断开：连接是带令牌建立的，登出后若不关闭，
- * 连接会继续保持「已认证状态」——在共用设备的教室里这属于串号风险。
+ * 为什么要立刻断开再重连（而不是继续用旧连接）：
+ *   连接是带令牌（或不带）在**握手时**建立的，身份固定。
+ *   登出后若不关闭，连接会继续保持「已认证状态」——
+ *   在共用设备的教室里这属于串号风险。
+ *
+ * ★ 与上一版的区别：登出后**不再断开就完事**，而是立即以匿名身份重连 ——
+ *   这样游客打开页面就能看到实时行情（Mode A 本身是开放的沙盒）。
+ *   下单仍需登录，由下单面板提示。
+ *
+ * ★ 匿名 → 已登录的重连**不会**触发关闭码 4009：
+ *   4009 的判据是 (channel_id, user_id) 相同，而匿名连接用的是
+ *   负数合成 ID，与真实 user_id 不可能相撞。
  */
 watch(
   () => userStore.isLoggedIn,
   (loggedIn) => {
     if (loggedIn) {
-      gameStore.connect()
+      // 带上令牌（若当前是匿名连接，syncAuth 会自动重建一次）
+      gameStore.syncAuth()
     } else {
+      // 先断开已认证连接（串号风险），清掉上一个账号的私有数据，
+      // 再以匿名身份连上 —— 游客也能看行情。
       gameStore.disconnect()
       gameStore.reset()
-      // 持仓/订单/规则是**上一个账号的私有数据**，一并清掉。
-      // game.reset() 内部已经调了 position().reset()，这里不重复调用
+      gameStore.syncAuth()
+      // 注：game.reset() 内部已经调了 position().reset()，这里不重复调用
       // （重复调用无害但多余，保持单一入口更清楚）。
     }
   },
@@ -111,6 +127,37 @@ onMounted(() => {
     console.warn('[App] 会话失效：', reason)
   })
 })
+
+// ---------------------------------------------------------------------------
+// 新手引导：首次进入交易大厅时自动开始
+// ---------------------------------------------------------------------------
+/**
+ * 触发条件（三个必须同时满足）：
+ *   1) 还没看过（tourStore.isDone() 为 false）
+ *   2) 已登录 —— 游客看到一半去注册会让引导断掉，且新手引导讲的都是账号相关操作
+ *      （下单、持仓）
+ *   3) 当前在交易大厅 `/` —— 引导高亮的目标元素都在这一页。
+ *      在其他页面启动会导致大部分步骤因「找不到目标」而被跳过，
+ *      玩家只看到两步就完了，反而以为功能坏了。
+ *
+ * ★ 为什么用 watch 而不是 onMounted：
+ *   登录后会跳转到 `/`（地址栏变化），此时 App 早已挂载，onMounted 不会重跑。
+ *   watch route.path 才能捕获「登录完成、落到大厅」这个时刻。
+ * ★ 为什么要延迟：大厅刚挂载时行情列表还没渲染完，立即测量会找不到目标。
+ */
+watch(
+  () => [userStore.isLoggedIn, route.path] as const,
+  ([loggedIn, path]) => {
+    if (!loggedIn || path !== '/' || tourStore.active || tourStore.isDone()) return
+    window.setTimeout(() => {
+      // 再次校验：延时期间玩家可能已经离开大厅
+      if (route.path === '/' && userStore.isLoggedIn && !tourStore.isDone()) {
+        tourStore.start()
+      }
+    }, 800)
+  },
+  { immediate: true },
+)
 
 onBeforeUnmount(() => {
   // 根组件卸载（热更新/应用销毁）：释放 WS 与全局监听，避免泄漏
@@ -185,12 +232,16 @@ onBeforeUnmount(() => {
           若放进 default 布局里，blank 布局（登录页）下就永远收不到强平通知。
         · 上天台画面尤其如此：它出现时往往伴随一次重定向，
           放在布局里很容易恰好落在切换的空隙里。
-      层级（由下到上）：成就 toast 2000 < 强平弹窗 3000 < 上天台 3100。
-      顺序刻意如此：爆仓时最该看到的是损失，不是成就。
+      层级（由下到上）：成就 toast 2000 < 强平弹窗 3000 < 上天台 3100
+                        < 结局画面 3200 < 新手引导 4000。
+      顺序刻意如此：爆仓时最该看到的是损失，不是成就；
+      而新手引导永远在最上层（它就是要盖住一切把界面讲一遍）。
     -->
     <AchievementToast />
     <LiquidationModal />
     <RooftopScreen />
+    <EndingModal />
+    <AppTour />
   </div>
 </template>
 

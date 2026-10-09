@@ -56,15 +56,15 @@
 
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 
 import { fetchDividendStatus } from '@/api/dividend'
-import { fetchSettlementSummary, resetAccount } from '@/api/account'
+import { fetchSettlementSummary } from '@/api/account'
 import { authApi, changePassword } from '@/api/auth'
 import { getAchievements } from '@/api/achievement'
 import { getLoanStatus } from '@/api/loan'
 import { getLeaderboard } from '@/api/leaderboard'
-import { useUserStore } from '@/stores'
+import { useEndingStore, useUserStore } from '@/stores'
 import { buildCsv, downloadTextFile, fileStamp } from '@/utils/csv'
 import { parseServerTime } from '@/utils/assetCurve'
 import {
@@ -378,9 +378,20 @@ function formatExportTime(value: string | null | undefined): string {
 }
 
 // ===========================================================================
-// 重置账号（破坏性，需输入用户名确认）
+// 重置账号（破坏性）
 // ===========================================================================
-const resetting = ref(false)
+//
+// ★ 本步变更：不再在这里直接调 resetAccount，而是交给**结局画面**。
+//
+//   理由：重置会抹掉余额、持仓、欠款 —— 而「本轮结局」正是依据这些数据判定的。
+//   先重置再展示，就只能显示「初始资金 10 万 / 无欠款」→ 结局永远是「留在实验」。
+//   所以流程改为：
+//     点「重新开始」→ 先拉一次结局（只读）→ 结局画面 →「再来一局」才真正重置
+//
+//   ⚠️ 原本的「输入用户名确认」保留：它是防误触的最后一道关卡。
+//      结局画面只是把确认变得更有一层叙事意义，而不是取代它。
+//   ⚠️ 重置入口**只有** stores/ending.ts 一处（避免出现绕过结局画面的旁路）。
+const endingStore = useEndingStore()
 
 async function handleReset(): Promise<void> {
   const name = profile.value?.username ?? ''
@@ -391,12 +402,12 @@ async function handleReset(): Promise<void> {
         '· 免掉全部欠款与利息\n' +
         '· 余额恢复到 100,000\n' +
         '· 盈利榜重新计算（从此刻开始）\n\n' +
-        '**会保留**：结算单、成交记录、已解锁成就、爆仓次数。\n' +
+        '会保留：结算单、成交记录、已解锁成就、爆仓次数。\n' +
         '（若账号被运营封禁，则无法重置。）\n\n' +
         `请输入你的用户名「${name}」以确认：`,
       '确认重新开始',
       {
-        confirmButtonText: '确认重置',
+        confirmButtonText: '下一步',
         cancelButtonText: '取消',
         type: 'error',
         inputPlaceholder: name,
@@ -410,18 +421,28 @@ async function handleReset(): Promise<void> {
     return // 取消
   }
 
-  resetting.value = true
-  try {
-    await resetAccount()
-    ElMessage.success('已重新开始')
-    await userStore.refreshProfile()
-    await loadAll()
-  } catch {
-    ElMessage.error('重置失败 —— 账号可能已被封禁（封禁状态下无法重置）')
-  } finally {
-    resetting.value = false
-  }
+  // 打开结局画面（它会先拉 GET /api/account/outcome 拿到权威判定）
+  await endingStore.requestReset()
 }
+
+/**
+ * 结局画面关闭后刷新本页数据。
+ *
+ * ★ 为什么在这里刷新，而不是在结局画面里刷：
+ *   两个按钮的结果不同 ——
+ *     · 「再来一局」：账号已重置，余额/持仓/统计全变了
+ *     · 「先看看」：什么都没发生，刷新也无害
+ *   统一在「关闭时」刷一次，比在 store 里分别通知两个入口更简单且不会漏。
+ */
+watch(
+  () => endingStore.visible,
+  async (visible, previous) => {
+    if (previous && !visible) {
+      await userStore.refreshProfile().catch(() => undefined)
+      await loadAll()
+    }
+  },
+)
 
 onMounted(async () => {
   await loadAll()
@@ -770,16 +791,17 @@ onMounted(async () => {
           <button
             type="button"
             class="rounded-btn border border-danger/50 px-3 py-1.5 text-caption text-danger transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-40"
-            :disabled="resetting || pwdSubmitting"
+            :disabled="endingStore.loading || pwdSubmitting"
             @click="handleReset"
           >
-            {{ resetting ? '重置中…' : '重新开始（重置账号）' }}
+            {{ endingStore.loading ? '加载中…' : '重新开始（重置账号）' }}
           </button>
         </div>
 
         <p class="mt-2 text-[10px] leading-relaxed text-text-disabled">
-          「重新开始」需要输入用户名确认 —— 它会清空持仓并免掉欠款，
-          属于破坏性操作。（正式入口在「上天台」画面；被运营封禁的账号无法重置。）
+          「重新开始」需要输入用户名确认，然后会先展示<b class="text-text-secondary">本轮结局</b>，
+          确认后再执行重置。它会清空持仓并免掉欠款，属于破坏性操作。
+          （正式入口在「上天台」画面；被运营封禁的账号无法重置。）
         </p>
       </section>
     </div>

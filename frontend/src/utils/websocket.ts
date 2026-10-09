@@ -208,6 +208,18 @@ export class WSClient {
   /** 浏览器在线状态（offline 时不重连，等 online 事件再连，省电且日志干净） */
   private browserOnline = true
 
+  /**
+   * 本条连接是否以**匿名身份**建立（连接时未带令牌）。
+   *
+   * ★ 为什么存在连接实例上而不是读 storage：
+   *   身份是在**握手那一刻**固定的（URL 里带没带 token），
+   *   之后用户登录/登出都不会改变**已有连接**的身份。
+   *   若每次去读 storage，就会出现「登录后认为已认证、实际连接仍是匿名的」
+   *   这种错位 —— 而它不会报错，只会表现为「收不到持仓/强平」（docs/09 那类静默失效）。
+   *   store 据此判断「是否需要换一条连接」。
+   */
+  isAnonymous = true
+
   constructor(options: WsClientOptions) {
     this.options = {
       path: options.path,
@@ -283,6 +295,11 @@ export class WSClient {
     this.manualClosed = false
     this.clearReconnectTimer()
     this.setState('connecting')
+
+    // ★ 在**建 URL 的那一刻**记录身份：reconnectNow() 会重新走一遍本函数，
+    //   因此用户登录后重连能自动带上新令牌（而旧连接的 isAnonymous 保持不变）。
+    const tokenForThisConnection = this.options.withToken ? getAccessToken() : null
+    this.isAnonymous = !tokenForThisConnection
 
     const url = buildWsUrl(this.options.path, this.options.withToken)
 
