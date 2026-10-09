@@ -53,10 +53,12 @@ from app.core.exceptions import (
     InvalidPriceError,
     InvalidQuantityError,
     LeverageExceededError,
+    LiquidationImminentError,
     PermissionDeniedError,
     SymbolNotFoundError,
     UserBannedError,
 )
+from app.core.logging import get_logger
 from app.models.base import LoanStatus, OrderSide, OrderStatus, OrderType, PositionSide, PositionStatus
 from app.models.loan import Loan
 from app.models.order import Order
@@ -74,8 +76,12 @@ from app.services.position import (
     fetch_open_positions,
     fee_rate,
     get_current_price,
+    maintenance_margin,
     money,
     now_utc,
+    projected_margin_ratio,
+    risk_snapshot,
+    total_margin,
     total_unrealized_pnl,
 )
 
@@ -102,6 +108,8 @@ __all__ = [
 ]
 
 settings = get_settings()
+
+logger = get_logger(__name__)
 
 # ===========================================================================
 # 杠杆相关常量（文字版 6.1）
@@ -464,6 +472,34 @@ async def place_order(
             available=float(user.balance),
         )
 
+    # ---- 8.5 开仓即爆拦截（本轮新增）----
+    #
+    # ★ 为什么必须单独拦：第 8 步只保证“钱够”，不保证“开完不会立刻爆”。
+    #   高杠杆 + 接近满仓时，**开仓手续费本身**就能把钱花到强平线以下：
+    #     fee = 保证金 × 杠杆 × 0.01%，而维持保证金门槛 = 保证金 × 0.5%
+    #     → 100 倍时 fee ≈ 保证金的 1%，已超过门槛
+    #   不拦的后果：下单成功（201）、余额扣对、持仓建对 ——
+    #   然后**500ms 后下一个 tick 就被强平**，玩家白交两次手续费。
+    #   全程没有任何报错，玩家只会觉得“这游戏莫名其妙吃我钱”。
+    #
+    # ★ 为什么只拦**市价单**（限价单在成交时再拦）：
+    #   限价单挂单时**不扣款**（决策 #2：不预扣、不冻结），
+    #   真实资金状态要到成交那一刻才确定 —— 在挂单时校验反而会误伤。
+    #   因此限价单的同一校验放在 fill_limit_order() 里（成交前）。
+    if order_type_value == OrderType.MARKET:
+        _assert_not_instantly_liquidated(
+            user=user,
+            positions=positions,
+            side=order_side,
+            quantity=qty,
+            price=exec_price,
+            leverage=leverage_value,
+            margin=margin,
+            required=required,
+            symbol=symbol,
+            channel_id=channel_id,
+        )
+
     # ---- 9. 创建订单 ----
     is_market = order_type_value == OrderType.MARKET
     order = Order(
@@ -493,6 +529,17 @@ async def place_order(
         #     · users 表没有冻结金额字段，设计文档也未定义冻结规则
         #     · 真正扣款与建仓在成交时执行
         #   成交逻辑见同文件下方的 fill_limit_order()（由 tick 任务的撮合环节调用）。
+        # 风险快照日志（挂单不扣款，所以四个数与下面前完全一致 —— 但仍有价值：
+        # 它能证明“挂单不会改变风险”这个约定确实成立）。
+        logger.info(
+            "限价挂单 symbol=%s side=%s qty=%s lev=%s 委托价=%s | %s",
+            symbol,
+            order_side.value,
+            qty,
+            leverage_value,
+            exec_price,
+            risk_snapshot(user, positions),
+        )
         return OrderResult(
             order=order,
             trade=None,
@@ -540,6 +587,30 @@ async def place_order(
 
     await session.flush()  # 取到 trade.id / position.id
 
+    # ---- 11.5 风险快照日志（下单后）----
+    #
+    # ★ 为什么要在“下单后”打而不是下单前：
+    #   本轮的 P0（开仓后秒爆）是在**扣完保证金之后**才发生的，
+    #   而下单前 balance 还没扣，四个数都“看起来正常”。
+    #   押在下单后打，日志里的 balance / equity / total_margin
+    #   就是强平判定真正看到的那个状态。
+    #
+    # ★ 必须把新建的持仓也算进去：
+    #   `positions` 是第 5 步查的**开仓前**列表，不含刚建的这一笔。
+    #   不补进去的话 total_margin 少一笔，日志里会显示“没持仓却扣了保证金”
+    #   —— 那正是最容易把人带偏的那种日志。
+    logger.info(
+        "下单成交 symbol=%s side=%s qty=%s lev=%s(有效 %s) margin=%s fee=%s | %s",
+        symbol,
+        order_side.value,
+        qty,
+        leverage_value,
+        effective_leverage(leverage_value),
+        margin,
+        fee,
+        risk_snapshot(user, list(positions) + [position]),
+    )
+
     # ---- 12. 成就判定（杠杆类：小赌怡情 10倍 / 大赌伤身 100倍 / 梭哈 1000倍）----
     # 用**有效杠杆**（0 倍按 1 倍处理，见 ZERO_LEVERAGE_EFFECTIVE）而不是原始入参：
     # 玩家提交 0 倍时实际就是全额保证金（无杠杆），不应因原始值而误判。
@@ -571,6 +642,175 @@ async def place_order(
         required=required,
         is_filled=True,
     )
+
+
+# ===========================================================================
+# 开仓即爆拦截
+# ===========================================================================
+def _assert_not_instantly_liquidated(
+    *,
+    user: User,
+    positions: Sequence[Position],
+    side: OrderSide,
+    quantity: Any,
+    price: Any,
+    leverage: int,
+    margin: Any,
+    required: Any,
+    symbol: str,
+    channel_id: Optional[int],
+) -> None:
+    """拦住「开仓后保证金率就已低于强平线」的单（一开仓必被强平）。
+
+    ★ 为什么这是一笔**必然的亏损**，而不是“玩家自己选的风险”：
+      正常的高杠杆是“价格反向波动 X% 才爆”——玩家承担的是市场风险。
+      而这里的情况是**开仓那一刻就已经跌破门槛**（手续费自己就超过门槛）：
+      下单/建仓/扣款全部成功，500ms 后被强平，玩家白交开+平两次手续费。
+      没有任何行情能救它，所以它不是风险，而是**确定的损失**。
+
+    ★ 为什么用 `maintenance_margin()` 做阈值而不是加一档缓冲：
+      规则就是“≤ 门槛则强平”。加缓冲会变成一条**新规则**（例如“必须保留 2%”），
+      那超出了修正缺陷的范围。这里是“不允许开完就在门槛以下”，
+      与 `is_liquidation_triggered` 用同一个门槛，不改任何交易规则。
+
+    :raises LiquidationImminentError: 预估保证金率 ≤ 维持保证金门槛
+    """
+    # 构造一个**未入库**的持仓对象：只为复用与真实持仓完全相同的盈亏公式。
+    # （tests 里的 make_position() 也是这么做的，不需要 session）
+    new_position = Position(
+        user_id=user.id,
+        channel_id=channel_id,
+        symbol=symbol,
+        side=order_side_to_position_side(side),
+        quantity=money(quantity),
+        entry_price=money(price),
+        leverage=leverage,
+        margin=money(margin),
+        status=PositionStatus.OPEN,
+    )
+
+    ratio_after = projected_margin_ratio(
+        user=user,
+        positions=positions,
+        new_position=new_position,
+        new_balance=money(user.balance - money(required)),
+    )
+
+    if ratio_after > maintenance_margin():
+        return
+
+    # ---- 拦截：给出一句能直接照做的提示 ----
+    # 顺手算一个“大概多少手不会立即被强平”，避免玩家只能靠猜。
+    # ⚠️ 声明为“估算”：下一格 tick 价格就会变，精确上限应由前端
+    #    （带 5% 缓冲的 computeMaxQuantity）或重新尝试来定。
+    suffix = ""
+    suggested = _estimate_safe_quantity(
+        user=user,
+        positions=positions,
+        symbol=symbol,
+        price=price,
+        leverage=leverage,
+    )
+    if suggested is not None and suggested >= MIN_QUANTITY:
+        suffix = f"；按当前价估算，约 {suggested} 手以内不会一开仓就被强平"
+
+    raise LiquidationImminentError(
+        f"开仓后保证金率仅 {ratio_after * 100:.2f}%（强平线 {maintenance_margin() * 100:.1f}%），"
+        f"该单会被立即强平 —— 请减少数量或降低杠杆{suffix}",
+        margin_ratio_after=float(ratio_after),
+        maintenance_margin=float(maintenance_margin()),
+        max_quantity=float(suggested) if suggested is not None else None,
+    )
+
+
+def _estimate_safe_quantity(
+    *,
+    user: User,
+    positions: Sequence[Position],
+    symbol: str,
+    price: Any,
+    leverage: int,
+) -> Optional[Decimal]:
+    """估算「不会一开仓就被强平」的最大手数（**仅用于报错文案**，不参与任何校验）。
+
+    推导（设 q 为手数、eff 为有效杠杆、r 为费率、mm 为维持保证金门槛）：
+        开仓后余额 = B − m − f，其中 m = 价×q/eff、f = 价×q×r
+        总保证金 = M0 + m，净值 = (B − m − f) + (M0 + m) + P0 = B − f + M0 + P0
+        ratio = (净值 − 总保证金) ÷ 总保证金 = (B + P0 − f − m) ÷ (M0 + m)
+    令 ratio > mm 解得：
+        q < (B + P0 − mm×M0) ÷ [价 × (r + (1+mm)/eff)]
+    于是“每手成本”与“可用预算”各只需算一次，无需二分（下单热路径要快）。
+
+    ⚠️ 估算值只保证“按**此刻**价格不会立即爆”，下一格 tick 价格就变了，
+       所以文案里写的是“约 … 以内”。精确上限由前端 computeMaxQuantity（带 5% 缓冲）负责。
+
+    ★★ 两个必须注意的实现细节（都是实测踩到的）：
+      1) **不能把“每手成本”量化到 4 位小数** —— 它是 0.0823165 这种量级，
+         `money()` 会把它变成 0.0823（**变小**）→ 手数被高估。
+         实测：量化后建议 1,215,066 手，而那个手数算出来 ratio=0.4797% ——
+         **仍然会被强平**（建议值是错的，比没建议更糟）。
+      2) **给出建议前必须用真实公式验证一次**：本函数最后用
+         `projected_margin_ratio` 复核，不通过就返回 None（宁可不给建议）。
+         同时留 **5% 缓冲** —— 与前端「最大」按钮同一约定（避免贴着边界）。
+    """
+    try:
+        eff = effective_leverage(leverage)
+        price_value = money(price)
+        if price_value <= 0:
+            return None
+
+        existing_margin = money(total_margin(positions))
+        existing_pnl = money(total_unrealized_pnl(positions))
+        threshold = maintenance_margin()
+
+        # 每手成本 = 手续费 + 保证金 + 必须留出的维持保证金
+        # ⚠️ **不**量化这个值（见上方说明 1）
+        per_unit_cost = price_value * (
+            fee_rate() + (Decimal(1) + threshold) / Decimal(eff)
+        )
+        if per_unit_cost <= 0:
+            return None
+
+        # 可用预算 = 余额 + 现有浮盈 − 现有持仓已占用的门槛部分
+        budget = user.balance + existing_pnl - existing_margin * threshold
+        if budget <= 0:
+            return None
+
+        # 留 5% 缓冲（与前端「最大」同一约定）
+        estimate = budget * Decimal("0.95") / per_unit_cost
+        # 向下取到 0.1 手（保守）
+        candidate = Decimal(int(estimate * 10)) / Decimal(10)
+        if candidate < MIN_QUANTITY:
+            return None
+
+        # ---- 用真实公式复核（见上方说明 2）----
+        candidate_margin = compute_margin(price_value, candidate, leverage)
+        candidate_fee = compute_fee(price_value, candidate)
+        check_position = Position(
+            user_id=user.id,
+            channel_id=None,
+            # ⚠️ 必须传**真实 symbol**：复核路径会调 unrealized_pnl → get_current_price(symbol)，
+            #    传空串会抛 SymbolNotFoundError，而它会被本函数的 except 吞掉 ——
+            #    表现为“建议值永远是 None”（实测踩过，不会报错，只是静默失效）。
+            symbol=symbol,
+            side=PositionSide.LONG,
+            quantity=candidate,
+            entry_price=price_value,
+            leverage=leverage,
+            margin=candidate_margin,
+            status=PositionStatus.OPEN,
+        )
+        check_ratio = projected_margin_ratio(
+            user=user,
+            positions=positions,
+            new_position=check_position,
+            new_balance=money(user.balance - candidate_margin - candidate_fee),
+        )
+        if check_ratio <= threshold:
+            return None  # 验不过就不给建议（宁可不说，也不说错的）
+        return candidate
+    except Exception:  # noqa: BLE001 - 估算失败不应影响主流程
+        return None
 
 
 # ===========================================================================
@@ -630,6 +870,52 @@ async def fill_limit_order(
         order.status = OrderStatus.CANCELLED
         order.cancelled_at = now_utc()
         await session.flush()
+        return None
+
+    # ---- 3.5 开仓即爆校验（与 place_order 第 8.5 步同一规则） ----
+    # ★ 为什么限价单要在这里拦而不是在挂单时：
+    #   挂单**不扣款**（决策 #2），真实资金状态要到成交这一刻才确定。
+    #   在挂单时校验会误伤（当时钱可能不够，但成交时够了）。
+    #
+    # ★★ 为什么这里**不能抛异常**（与 place_order 的关键差别）：
+    #   本函数由 tick 任务的撮合循环调用（`_match_limit_orders_job`），
+    #   若抛异常会**中断整批撮合** —— 一个玩家的一笔坏单会让所有其他人的
+    #   限价单这一 tick 全部不成交（且异常被 run_db_task 吞掉，只返回 (0,0,0)，
+    #   日志里看不出是“谁把它搞砸了”）。
+    #   因此采用与 P4（余额不足）**同型**的处理：不成交、不扣款、置 cancelled。
+    #
+    # ★ 为什么撤单而不是留在 pending：
+    #   它达价了却不能安全开仓，留着只会每 tick 重建一次又失败，直到 3 分钟过期；
+    #   而 P4 已经确立了“成交不了就撤”的先例，行为一致才可预测。
+    positions = await fetch_open_positions(session, user.id)
+    try:
+        _assert_not_instantly_liquidated(
+            user=user,
+            # 限价单在成交前**尚未建仓**，因此现有持仓里不可能包含它，无需排除任何一笔
+            positions=positions,
+            side=order.side,
+            quantity=order.quantity,
+            price=exec_price,
+            leverage=order.leverage,
+            margin=margin,
+            required=required,
+            symbol=order.symbol,
+            channel_id=order.channel_id,
+        )
+    except LiquidationImminentError as exc:
+        order.status = OrderStatus.CANCELLED
+        order.cancelled_at = now_utc()
+        await session.flush()
+        logger.warning(
+            "限价单因「开仓即爆」被撤: order_id=%s user_id=%s %s %s 手 "
+            "（开仓后保证金率 %s，门槛 %s）",
+            order.id,
+            user.id,
+            order.symbol,
+            order.quantity,
+            exc.detail.get("margin_ratio_after") if exc.detail else None,
+            exc.detail.get("maintenance_margin") if exc.detail else None,
+        )
         return None
 
     # ---- 4. 成交：写成交记录 ----

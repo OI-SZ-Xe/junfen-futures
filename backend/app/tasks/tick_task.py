@@ -265,8 +265,19 @@ async def run_tick() -> TickStats:
         if not liquidated and not db_available_now():
             stats.db_skipped.append("liquidation")
         # 强平通知只发给**当事玩家**（别人的爆仓不该出现在你的屏幕上）
+        #
+        # ★★ 单笔隔离（本轮审计新增）：以前这里没有 per-item 的 try/except ——
+        #   若给玩家 A 发通知时抛异常，循环会**直接中断**，
+        #   于是玩家 B / C **永远不知道自己被强平了** ——
+        #   他们只会看到持仓突然消失，而没有任何解释（最难排查的那类事故）。
+        #   现在每笔独立，一笔失败不影响其他人（与巡检内部“单个用户失败不影响别人”同原则）。
         for notice in liquidated:
-            await _notify_liquidation(notice)
+            try:
+                await _notify_liquidation(notice)
+            except Exception as exc:  # noqa: BLE001 - 单笔通知失败不影响其他玩家
+                logger.error(
+                    "强平通知发送失败（已跳过该玩家）user=%s: %s", notice.user_id, exc
+                )
     except Exception as exc:  # noqa: BLE001
         logger.exception("爆仓巡检失败: %s", exc)
         stats.errors.append("liquidation")
@@ -325,12 +336,22 @@ async def _notify_liquidation(notice: "LiquidationNotice") -> None:
 
     await broadcast.broadcast_liquidation(
         notice.user_id,
-        total_loss=notice.total_pnl,
+        # ★ 净盈亏（含手续费）= 平仓盈亏 − 手续费。
+        #   场上是这样算的：平仓时 balance += pnl − fee + released_margin，
+        #   所以“本次真正亏了多少”必须把 fee 减掉。
+        total_loss=money(notice.total_pnl - notice.total_fee),
         reason="liquidation_insufficient",
         detail={
             "balance_after": float(notice.balance_after),
             "frozen": info.get("frozen", False),
             "message": "保证金率低于 0.5%，已被强制平仓",
+            # ---- 盈亏拆分（弹窗展示“净盈亏（含手续费）”用）----
+            # 三个都给出：前端可以只显示净额，也可以展开看拆分。
+            # ⚠️ 不要把拆分值也四舍五入后自行相减当作净额 —— 那与 total_loss
+            #    可能差 0.01（各自四舍五入）。以 total_loss 为准。
+            "pnl": float(notice.total_pnl),
+            "fee": float(notice.total_fee),
+            "net_pnl": float(money(notice.total_pnl - notice.total_fee)),
             # ---- 去向（前端据此决定弹窗按钮文案 / 是否显示上天台）----
             "action_code": notice.action_code,
             "action_label": notice.action_label,
@@ -465,15 +486,34 @@ async def _match_limit_orders_job() -> tuple[int, int, int]:
                 cancelled += 1
                 continue
 
-            result = await fill_limit_order(session, user, order)
-            if result is None:
-                # P4：余额不足 → 已在 fill_limit_order 内置为 cancelled
-                cancelled += 1
-                logger.info(
-                    "限价单因余额不足被撤: order_id=%s user_id=%s 需要 %s 余额 %s",
+            # ★★ 单笔隔离（本轮新增）：以前这里**没有** try/except ——
+            #   任何一笔单在成交过程中抛异常（业务校验、行情缺失、脏数据……）
+            #   都会直接中断**整批撮合**，让其他所有人的限价单这一 tick 全部不成交。
+            #   更糟的是异常会被外层的 run_db_task 吞掉、只返回 (0,0,0)，
+            #   日志里看不出是谁搞砸的。
+            #   现在单笔失败只影响该笔（并显式记录），其余继续撮合 ——
+            #   与强平巡检的“单个用户失败不影响其他人”是同一原则。
+            try:
+                result = await fill_limit_order(session, user, order)
+            except Exception as exc:  # noqa: BLE001 - 单笔失败不影响其它限价单
+                logger.error(
+                    "限价单成交异常（已跳过该笔）: order_id=%s user_id=%s: %s",
                     order.id,
                     order.user_id,
-                    limit_price * order.quantity,
+                    exc,
+                )
+                continue
+
+            if result is None:
+                # 返回 None 有两种情形（都已在 fill_limit_order 内置为 cancelled）：
+                #   · P4：余额不足
+                #   · 本轮新增：开仓后保证金率会低于强平线（开仓即爆）
+                # 因此文案不再写死“余额不足”（那样会把后一种情况说错）。
+                cancelled += 1
+                logger.info(
+                    "限价单未成交被撤（余额不足或开仓即爆）: order_id=%s user_id=%s 余额 %s",
+                    order.id,
+                    order.user_id,
                     user.balance,
                 )
             else:
@@ -512,9 +552,14 @@ class LiquidationNotice:
     action_label: Optional[str] = None
     #: 被平掉的持仓笔数
     closed_count: int = 0
-    #: 本次强平的已实现盈亏（亏损时为**负数**）
+    #: 本次强平的**平仓盈亏**（不含手续费；亏损时为负数）
     total_pnl: Decimal = Decimal("0")
-    #: 强平后余额（可能为负 = 资不抵债）
+    #: 本次强平产生的**手续费合计**（平仓各收一次）
+    #: ★ 为什么必须单独带出来：弹窗要显示「净盈亏（含手续费）」，
+    #:   而 net = total_pnl − total_fee。没有它就只能显示毛盈亏，
+    #:   玩家会觉得“我明明只亏了 2.95，怎么余额少了更多”。
+    total_fee: Decimal = Decimal("0")
+    #: 强平后余额（结算后的值，可能为负 = 资不抵债）
     balance_after: Decimal = Decimal("0")
     #: 强平后是否资不抵债（余额 < 0）
     is_insolvent: bool = False
@@ -615,6 +660,7 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
                     action_label=action.label if action is not None else None,
                     closed_count=len(result.closed),
                     total_pnl=money(result.total_pnl),
+                    total_fee=money(result.total_fee),
                     balance_after=money(result.balance_after),
                     is_insolvent=bool(result.is_insolvent),
                     closed=_compact_closed(result),

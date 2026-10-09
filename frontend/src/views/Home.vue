@@ -144,7 +144,7 @@ function onMobileSelect(code: string): void {
 /** 账户余额（可能为负 = 资不抵债，即「上天台」的状态） */
 const balance = computed(() => positionStore.balance)
 
-/** 账户权益 = 余额 + 全部持仓浮盈（后端 account_equity） */
+/** 账户权益（净值）= 可用余额 + 占用保证金 + 全部持仓浮盈（后端 account_equity） */
 const accountEquity = computed(() => positionStore.accountEquity)
 
 /** 合计占用保证金（后端 total_margin） */
@@ -265,7 +265,10 @@ onMounted(() => {
             </div>
           </div>
           <div class="bg-bg-secondary px-3 py-2">
-            <div class="text-[11px] text-text-secondary" title="余额 + 全部持仓浮盈；爆仓看的是权益而不是余额">
+            <div
+              class="text-[11px] text-text-secondary"
+              title="净值 = 可用余额 + 占用保证金 + 全部持仓浮盈；爆仓看的是权益而不是余额"
+            >
               账户权益
             </div>
             <div class="num-mono text-num-md text-text-primary">

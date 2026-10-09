@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from app.core.database import session_scope
 from app.core.db_guard import run_db_task
+from app.services.broadcast import notify_dividend
 from app.services.dividend import (
     SCOPE_CLASS,
     SCOPE_PE,
@@ -38,6 +40,7 @@ from app.services.dividend import (
     dividend_interval_s,
 )
 from app.services.engine import now_ms
+from app.services.position import money
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +223,7 @@ async def run_dividend_task() -> DividendTaskStats:
             else:
                 stats.results.append(result)
                 _log_result(result)
+                await _notify_participants(result)
 
     # ---- 2) 体育分红（默认每 10 分钟）----
     if now - _state.last_pe_ms >= pe_interval * 1000:
@@ -241,8 +245,106 @@ async def run_dividend_task() -> DividendTaskStats:
             else:
                 stats.results.append(result)
                 _log_result(result)
+                await _notify_participants(result)
 
     return stats
+
+
+# ===========================================================================
+# 分红通知（补完「已设计但永远不会触发」的功能）
+# ===========================================================================
+async def _notify_participants(result: DividendResult) -> None:
+    """推送一轮分红的**全部个人通知**：到账（受益者）+ 分摊（纯出资者）。
+
+    ★ 为什么放在任务里而不是 `services/dividend.distribute_dividend` 里：
+      · 推送是**副作用**，而 distribute_dividend 只负责算钱 + 改余额（且只 flush）；
+      · 本函数在 `session_scope()` **退出之后**调用 —— 那时事务已提交，
+        不会出现“推送了却回滚了”的假通知（玩家看到 +100 但余额没变）。
+
+    ★ 频率（已核实）：
+      班级每 **5 分钟**、体育每 **10 分钟** → 每人每轮**最多 1 条**
+      （同一个人的多个班级持仓已在 distribute_dividend 里按 user_id 合并）。
+
+    ★★ A118（本轮补）：**只被扣钱、没拿到分红的玩家以前收不到任何通知**。
+      分红资金池的规则是「先扣亏损者，不够系统补」—— 于是浮亏者的余额会
+      **静默变少**。它与 P0（保证金率）是同一类问题，但更隐蔽：
+        · 没有报错、没有日志（对玩家而言）、界面上也没有任何东西动；
+        · 玩家只会发现“余额对不上”，然后怀疑自己算错了。
+      现在这类玩家会收到一条 `event_type='dividend_deducted'`（标题「分红分摊」）
+      的 Toast，金额为**负数**。
+
+    ★ 两类通知**互斥不重复**：
+      每个玩家每轮**最多一条**通知（按 user_id 合并后遍历），
+      否则同一个人的余额变化会被说两遍，反而像是系统扣了两次。
+
+    ★★ `event_type` 与 `amount` 都跟 **净额**（received − deducted）走：
+
+      | 情形 | event_type | amount | 文案 |
+      |:--|:--|:--|:--|
+      | 只收 | `dividend` | +received | 分红到账 +50.00 |
+      | 收 + 扣，净入 | `dividend` | **+net** | 到账 +50.00（分摊 -20.00，净 +30.00） |
+      | 收 + 扣，净出 | `dividend_deducted` | **-net** | 同上，标题为「分红分摊」 |
+      | 只扣 | `dividend_deducted` | -deducted | 分红分摊 -50.00（…） |
+
+      ★ 为什么不用“收到就一律算 dividend”：
+        否则“既收又扣且净出”的人会看到 **标题写着「到账」、金额写着 +50，
+        而余额实际减少了 50** —— 同一个屏幕上的三个信号互相矛盾，
+        玩家只会认为系统坏了。
+      ★ 因此本函数的契约是：**`amount` 永远等于该玩家本轮真实的余额变化**，
+        `event_type` 永远与 `amount` 的正负一致。前端不用自己做减法。
+    """
+    scope_label = "班级" if result.scope == "class" else ("体育" if result.scope == "pe" else "")
+    deductions = result.plan.deductions if result.plan is not None else {}
+
+    # 按 user_id 合并成一个集合：保证每人每轮**最多一条**通知
+    involved = sorted(set(result.recipients) | set(deductions))
+
+    for user_id in involved:
+        received = result.recipients.get(user_id, Decimal("0"))
+        deducted = deductions.get(user_id, Decimal("0"))
+        if received <= 0 and deducted <= 0:
+            continue
+
+        net = money(received - deducted)
+
+        # ---- 文案：把两个数都写出来（玩家要能自己对上余额）----
+        if received > 0 and deducted > 0:
+            content = (
+                f"{scope_label}分红到账 +{received:.2f}"
+                f"（同轮分摊亏损 -{deducted:.2f}，净 {net:+.2f}）"
+            )
+        elif received > 0:
+            content = f"{scope_label}分红到账 +{received:.2f}"
+        else:
+            content = (
+                f"{scope_label}分红分摊 -{deducted:.2f}"
+                f"（本期持仓浮亏，按规则由亏损者承担）"
+            )
+
+        # ---- 分类与符号都跟净额走（见 docstring 的契约表）----
+        if net >= 0:
+            event_type = "dividend"
+        else:
+            event_type = "dividend_deducted"
+
+        try:
+            delivered = await notify_dividend(
+                user_id,
+                content=content,
+                # ★ 符号即现金流方向：正=钱进、负=钱出（且永远等于余额变化）
+                amount=net,
+                scope=result.scope,
+                # 两个明细都附上（可供“分红明细”页结构化展示，不用解析文案）
+                received=received if received > 0 else None,
+                deducted=deducted if deducted > 0 else None,
+                ts=result.ts,
+                event_type=event_type,
+            )
+            if delivered == 0:
+                # 推送 0 条是**正常**的：玩家此刻可能没开着页面（没连接）
+                logger.debug("分红通知未送达（玩家离线？）: user=%s", user_id)
+        except Exception as exc:  # noqa: BLE001 - 推送失败绝不影响分红已入账的事实
+            logger.warning("分红通知发送失败（已忽略）user=%s: %s", user_id, exc)
 
 
 def _log_result(result: DividendResult) -> None:

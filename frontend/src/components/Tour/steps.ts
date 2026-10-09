@@ -83,7 +83,7 @@ export const TOUR_STEPS: TourStep[] = [
     key: 'summary',
     target: '[data-tour="account-summary"]',
     title: '账户摘要',
-    body: '余额是口袋里剩的钱；权益要算上浮动盈亏；保证金率跌破 0.5% 就会被强平。',
+    body: '余额是能继续下单的可用资金；权益还要算上被冻结的保证金和浮动盈亏；保证金率跌破 0.5% 就会被强平。',
     placement: 'top',
   },
   {

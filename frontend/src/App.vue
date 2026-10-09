@@ -29,6 +29,7 @@ import AchievementToast from '@/components/Achievement/AchievementToast.vue'
 import EndingModal from '@/components/Ending/EndingModal.vue'
 import LiquidationModal from '@/components/Liquidation/LiquidationModal.vue'
 import RooftopScreen from '@/components/Rooftop/RooftopScreen.vue'
+import { SignalModal, SignalToast } from '@/components/Signal'
 import AppTour from '@/components/Tour/AppTour.vue'
 import { setSessionExpiredHandler } from '@/utils/request'
 import { useGameStore, useSymbolStore, useThemeStore, useTourStore, useUserStore } from '@/stores'
@@ -232,15 +233,24 @@ onBeforeUnmount(() => {
           若放进 default 布局里，blank 布局（登录页）下就永远收不到强平通知。
         · 上天台画面尤其如此：它出现时往往伴随一次重定向，
           放在布局里很容易恰好落在切换的空隙里。
-      层级（由下到上）：成就 toast 2000 < 强平弹窗 3000 < 上天台 3100
-                        < 结局画面 3200 < 新手引导 4000。
-      顺序刻意如此：爆仓时最该看到的是损失，不是成就；
-      而新手引导永远在最上层（它就是要盖住一切把界面讲一遍）。
+
+      层级（由下到上）：
+        成就 toast 2000 < 信号 Toast 2400 < 强平弹窗 3000 < 上天台 3100
+        < 结局画面 3200 < 信号弹窗 3300 < 新手引导 4000。
+
+      ★ 顺序说明（都是有意排的，不是随手写的）：
+        · 爆仓时最该看到的是损失，不是成就也不是快讯 → 强平在信号之上；
+        · **信号弹窗（期末/黑天鹅）压在强平之上**：黑天鹅往往**就是**导致
+          爆仓的原因，先让玩家知道“发生了什么事”，再让他看清“亏了多少”——
+          反过来会让人一头雾水（先看到巨额亏损却不知道为什么）。
+        · 新手引导永远在最上层（它就是要盖住一切把界面讲一遍）。
     -->
     <AchievementToast />
+    <SignalToast />
     <LiquidationModal />
     <RooftopScreen />
     <EndingModal />
+    <SignalModal />
     <AppTour />
   </div>
 </template>

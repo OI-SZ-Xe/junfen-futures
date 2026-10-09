@@ -27,6 +27,7 @@ from app.core.exceptions import (
     InvalidPriceError,
     InvalidQuantityError,
     LeverageExceededError,
+    LiquidationImminentError,
     PermissionDeniedError,
     PositionNotFoundError,
     SymbolNotFoundError,
@@ -59,6 +60,7 @@ from app.services.position import (
     fee_rate,
     get_current_price,
     is_liquidation_triggered,
+    maintenance_margin,
     margin_ratio,
     money,
     pnl_for_quantity,
@@ -72,6 +74,7 @@ from app.services.trade import (
     compute_fee,
     compute_margin,
     effective_leverage,
+    fill_limit_order,
     get_leverage_max,
     get_leverage_range,
     get_pure_capital,
@@ -296,30 +299,46 @@ class TestEquityAndMarginRatio:
         assert total_margin([open_position, closed_position]) == Decimal("100.00")
 
     def test_account_equity(self):
-        """权益 = 余额 + 浮盈 = 1000 + 50 = 1050。"""
+        """权益（净值）= 可用余额 + 占用保证金 + 浮盈 = 1000 + 100 + 50 = 1150。
+
+        ⚠️ 注意不是「余额 + 浮盈」！开仓时保证金已从余额里扣掉（冻结）：
+           place_order → `balance -= margin + fee`、close_position → 再解冻加回。
+           所以 balance 是**可用资金**，而净值必须把冻结的保证金加回去。
+           少加这一项 → 保证金率多减一次保证金 → 一开仓就爆（历史 P0）。
+        """
         set_current_price("MAT", "8.50")
         player = User(username=None, balance=Decimal("1000"))
         position = make_position(quantity="100", entry_price="8.00", margin="100")
-        assert account_equity(player, [position]) == Decimal("1050.00")
+        assert account_equity(player, [position]) == Decimal("1150.00")
 
     def test_margin_ratio_formula(self):
-        """(1050 − 100) ÷ 100 = 9.5。"""
-        assert margin_ratio("1050", "100") == Decimal("9.5")
+        """(1150 − 100) ÷ 100 = 10.5（纯公式，不接 user/positions）。"""
+        assert margin_ratio("1150", "100") == Decimal("10.5")
 
     def test_margin_ratio_infinite_without_position(self):
         """无持仓时保证金率为无穷大（与设计文档 9.1 返回 inf 一致）。"""
         assert margin_ratio("1000", "0").is_infinite()
 
     def test_liquidation_thresholds(self):
-        """爆仓门槛：权益 ≤ 保证金 × 1.005 时触发。"""
+        """爆仓门槛：**可用资金 + 浮盈 ≤ 保证金 × 0.5%** 时触发。
+
+        ★ 这个等价形式（可用+浮盈）比写「权益 ≤ 保证金 × 1.005」直观得多，
+          也直接说明了为什么保证金率在 0.5% 附近才算危险 ——
+          那是“几乎没剩下任何缓冲”的量级。
+        """
         set_current_price("MAT", "8.00")
-        player = User(username=None, balance=Decimal("100"))
 
-        # 权益 100，保证金 100 → ratio = 0.0 ≤ 0.005 → 触发
-        triggered = make_position(quantity="100", entry_price="8.00", margin="100")
-        assert is_liquidation_triggered(player, [triggered]) is True
+        # 恰好落在门槛上：可用 0.5，保证金 100 → (0.5 + 0) ÷ 100 = 0.5% → 触发
+        # （判定用的是 <=，所以“等于”也算触发）
+        player = User(username=None, balance=Decimal("0.5"))
+        on_edge = make_position(quantity="100", entry_price="8.00", margin="100")
+        assert is_liquidation_triggered(player, [on_edge]) is True
 
-        # 权益 100，保证金 10 → ratio = 9 > 0.005 → 不触发
+        # 略高于门槛：可用 1.0 → 1% > 0.5% → 不触发
+        safer = User(username=None, balance=Decimal("1.0"))
+        assert is_liquidation_triggered(safer, [on_edge]) is False
+
+        # 保证金很小、可用很多 → 绝对安全（ratio = 100 ÷ 10 = 1000%）
         healthy = make_position(quantity="100", entry_price="8.00", margin="10")
         assert is_liquidation_triggered(player, [healthy]) is False
 
@@ -327,6 +346,286 @@ class TestEquityAndMarginRatio:
         """无持仓不可能爆仓。"""
         player = User(username=None, balance=Decimal("-50000"))
         assert is_liquidation_triggered(player, []) is False
+
+
+# ===========================================================================
+# 组 3.5：★★ 保证金率 P0 回归（开仓即爆）
+# ===========================================================================
+class TestMarginRatioRegression:
+    """★★ 保证金率曾因「把保证金减了两次」而**开仓即爆**（连 1 倍杆杆也爆）。
+
+    现场证据（用户提供）：
+      Request Payload: {"symbol":"MAT","side":"buy","quantity":9704.3,"leverage":0}
+      开仓前余额 82945.36；notional = 9704.3 × 8.11 = 78701.87；fee = 7.8702
+      开仓后 balance = 82945.36 − 78701.87 − 7.87 = 4235.62
+
+      **正确**：ratio = (balance + 浮盈) ÷ margin = 4235.62 ÷ 78701.87 = **5.38%** → 不该爆
+      **错误**：equity 少算一个保证金 → (4235.62 − 78701.87) ÷ 78701.87 = **−94.6%** → 秒爆
+
+    根因：开仓时保证金已从 balance 扣掉，而 `account_equity` 又拿
+    `balance + pnl` 当权益，于是 `(equity − margin)/margin` 把保证金减了两次。
+    """
+
+    def test_equity_includes_reserved_margin(self):
+        """权益必须含已冻结的保证金（公式级回归）。"""
+        set_current_price("MAT", "8.50")
+        player = User(username=None, balance=Decimal("1000"))  # 可用资金
+        position = make_position(quantity="100", entry_price="8.00", margin="100")
+        # 净值 = 可用 1000 + 冻结 100 + 浮盈 50
+        assert account_equity(player, [position]) == Decimal("1150.00")
+
+    def test_reported_scenario_does_not_blow_up(self):
+        """现场场景：1 倍杠杆买 9704.3 手，保证金率 ≈ 5.38%，**不爆仓**。
+
+        ★ 断言值与用户手算一致（5.38%）。若有人把 account_equity 改回
+          `balance + pnl`，这里会变成负数、并连带 test_..._is_liquidation 都变红。
+        """
+        price = Decimal("8.11")
+        set_current_price("MAT", price)
+        quantity = Decimal("9704.3")
+        notional = money(price * quantity)  # 78701.87
+        fee = money(notional * fee_rate())  # 7.8702
+        player = User(username=None, balance=Decimal("82945.36") - notional - fee)
+        position = make_position(
+            quantity=str(quantity), entry_price=str(price), margin=str(notional)
+        )
+
+        ratio = calc_margin_ratio(player, [position])
+        assert abs(ratio - Decimal("0.0538")) < Decimal("0.0001"), f"ratio={ratio}"
+        assert is_liquidation_triggered(player, [position]) is False
+
+    def test_one_x_leverage_with_80_percent_position(self):
+        """★ 1 倍杠杆开 80% 仓位 → 保证金率约 25%，**不爆仓**（需求指定）。
+
+        算一算：资金 100000，名义 80000（1 倍 → 保证金 = 名义），
+        手续费 8 → 可用 19992，ratio = 19992 ÷ 80000 = **24.99%**。
+        （不是 20%：分母是**占用保证金**而不是总资金。20% 对应的是
+          “可用 ÷ 总资金”，那不是保证金率的定义 —— 设计文档 9.1 用保证金做分母。）
+        """
+        price = Decimal("8.10")
+        set_current_price("MAT", price)
+        funds = Decimal("100000")
+        notional = money(funds * Decimal("0.8"))  # 80000
+        fee = money(notional * fee_rate())  # 8.00
+        quantity = notional / price
+        player = User(username=None, balance=funds - notional - fee)
+        position = make_position(
+            quantity=str(quantity), entry_price=str(price), leverage=1, margin=str(notional)
+        )
+
+        ratio = calc_margin_ratio(player, [position])
+        assert ratio == Decimal("0.2499"), f"ratio={ratio}"
+        assert is_liquidation_triggered(player, [position]) is False
+
+    @pytest.mark.parametrize("leverage", [0, 1, 5, 10, 100, 500, 1000])
+    def test_not_instantly_liquidated_after_open(self, leverage: int):
+        """★ 按前端「最大」按钮的口径开仓（占用 95% 资金）→ 任何杠杆下都不该开仓即爆。
+
+        这是本 P0 最直接的回归：修复前，只要持仓占用大部分资金，
+        ratio 就是负数，**下一个 tick 必被强平**。
+
+        ★ 为什么是 95%：前端 `computeMaxQuantity` 预留 5% 缓冲，
+          它已经把手续费算进 per_unit（price × (1/eff + 费率)），
+          所以这里用同一口径构造，才能保证“前端能下的单手，后端不会秒爆”。
+        """
+        price = Decimal("8.10")
+        set_current_price("MAT", price)
+        funds = Decimal("100000")
+        eff = leverage if leverage > 0 else 1
+
+        per_unit = price * (Decimal(1) / eff + fee_rate())
+        quantity = money(funds * Decimal("0.95") / per_unit)
+        notional = money(price * quantity)
+        margin = money(notional / eff)
+        fee = money(notional * fee_rate())
+        player = User(username=None, balance=funds - margin - fee)
+        position = make_position(
+            quantity=str(quantity),
+            entry_price=str(price),
+            leverage=leverage,
+            margin=str(margin),
+        )
+
+        ratio = calc_margin_ratio(player, [position])
+        assert ratio > maintenance_margin(), f"杠杆 {leverage} 开仓即处于爆仓区：ratio={ratio}"
+        assert is_liquidation_triggered(player, [position]) is False, f"杠杆 {leverage} 开仓即爆"
+
+    def test_near_full_margin_at_high_leverage_is_immediately_liquidated(self):
+        """⚠️ 已知边界（**行为特征测试**，不是“期望行为”）：
+
+        手填接近满仓 + 高杠杆时，**手续费本身就会超过维持保证金门槛**：
+        高杠杆下 fee = 名义 × 0.01% = 保证金 × 杠杆 × 0.01%，
+        而门槛只有 保证金 × 0.5%。例如 100 倍时 fee ≈ 保证金的 1%，
+        已超过 0.5% —— 只要玩家把 99% 的资金都当保证金，开仓即处于爆仓区。
+
+        这不是公式错，而是“把缓冲用到零”的必然结果（前端「最大」预留 5% 就不会碰到）。
+        把它写成测试是为了：① 明确这是**已知且可解释**的；
+                          ② 将来若要禁止（下单时要求初始 ratio > 门槛），改动会有红测试提醒。
+        """
+        price = Decimal("8.11")
+        set_current_price("MAT", price)
+        funds = Decimal("100000")
+        leverage = 100
+        margin = money(funds * Decimal("0.99"))  # 99000
+        notional = money(margin * leverage)
+        quantity = money(notional / price)
+        margin = money(notional / leverage)
+        fee = money(notional * fee_rate())
+        player = User(username=None, balance=funds - margin - fee)
+        position = make_position(
+            quantity=str(quantity),
+            entry_price=str(price),
+            leverage=leverage,
+            margin=str(margin),
+        )
+
+        # 缓冲（可用资金）只剩 10，而门槛要求 495 → 确实处于爆仓区
+        assert calc_margin_ratio(player, [position]) < maintenance_margin()
+        assert is_liquidation_triggered(player, [position]) is True
+
+
+# ===========================================================================
+# 组 3.6：★★ 开仓即爆拦截（本轮新增规则）
+# ===========================================================================
+class TestLiquidationImminentGuard:
+    """验证目标：「开仓后保证金率就已低于强平线」的单必须被拒。
+
+    ★ 它防的是一笔**必然的亏损**（不是“玩家自己选的风险”）：
+      高杆杆 + 手填接近满仓时，**开仓手续费本身**就超过维持保证金门槛
+      （fee = 保证金 × 杆杆 × 0.01%，而门槛 = 保证金 × 0.5%）。
+      修复前：下单成功（201）→ 余额扣对 → 持仓建对 →
+      **500ms 后下一个 tick 被强平** → 玩家白交开+平两次手续费，
+      全程无报错，只会觉得“这游戏莫名其妙吃我钱”。
+
+    ⚠️ 本拦截**不改任何交易规则**：门槛仍是 `maintenance_margin()`
+       （与 is_liquidation_triggered 同一个值），只是不允许“开完就在门槛以下”。
+    """
+
+    @staticmethod
+    def _quantity_for_margin(price: str, leverage: int, margin_target: Decimal) -> Decimal:
+        """反推“保证金恰为目标”所需的手数。"""
+        eff = leverage if leverage > 0 else 1
+        return money(margin_target * eff / Decimal(price))
+
+    async def test_market_order_that_would_be_instantly_liquidated_is_rejected(
+        self, session, user
+    ):
+        """100 倍 + 保证金占 99% 资金 → 被拒（修复前会下单成功然后马上被强平）。"""
+        set_current_price("MAT", "8.10")
+        quantity = self._quantity_for_margin("8.10", 100, money(Decimal("100000") * Decimal("0.99")))
+
+        with pytest.raises(LiquidationImminentError) as excinfo:
+            await place_order(session, user, "MAT", "buy", quantity, 100)
+
+        detail = excinfo.value.detail
+        assert detail is not None
+        # 开仓后保证金率应确实 <= 门槛（证明拦得对，而不是误拦）
+        assert Decimal(str(detail["margin_ratio_after"])) <= Decimal(str(detail["maintenance_margin"]))
+        # 错误码独立（不能复用 INSUFFICIENT_MARGIN，否则前端会提示“再充点钱”）
+        assert excinfo.value.code == ErrorCode.LIQUIDATION_IMMINENT
+        # 文案给出可操作的建议
+        assert "减少数量" in str(excinfo.value) or "降低杠杆" in str(excinfo.value)
+
+    async def test_error_includes_a_verified_safe_quantity(self, session, user):
+        """建议手数必须**经过验证**（用它开仓不会被拦）。
+
+        ⚠️ 这里防的是一个真实踩过的坑：估算的“每手成本”若被量化到 4 位小数，
+           会把 0.0823165 变成 0.0823（**变小**）→ 手数被高估 →
+           建议值本身仍会秒爆（比不给建议更糟）。
+           因此生产代码最后会用 projected_margin_ratio 复核。
+        """
+        set_current_price("MAT", "8.10")
+        quantity = self._quantity_for_margin("8.10", 100, money(Decimal("100000") * Decimal("0.99")))
+
+        with pytest.raises(LiquidationImminentError) as excinfo:
+            await place_order(session, user, "MAT", "buy", quantity, 100)
+
+        suggested = excinfo.value.detail.get("max_quantity")
+        if suggested is None:
+            pytest.skip("本次未给出建议（估算失败时宁可不给）")
+
+        # 用建议手数下单必须**放行**（证明确实验过）
+        result = await place_order(session, user, "MAT", "buy", str(suggested), 100)
+        assert result.is_filled is True
+
+    @pytest.mark.parametrize("leverage", [0, 1, 5, 10, 100, 500])
+    async def test_normal_orders_are_not_blocked(self, session, user, leverage: int):
+        """★ 按前端「最大」口径（占 95% 资金）下单 → 任何杆杆下都不该被拦。
+
+        这条是防止“为了修 P0 而误伤正常玩家”的回归。
+        （杆杆上限 500 是因为纯资金 100000 只能到 500 倍。）
+        """
+        set_current_price("MAT", "8.10")
+        eff = leverage if leverage > 0 else 1
+        per_unit = Decimal("8.10") * (Decimal(1) / eff + fee_rate())
+        quantity = money(Decimal("100000") * Decimal("0.95") / per_unit)
+
+        result = await place_order(session, user, "MAT", "buy", quantity, leverage)
+        assert result.is_filled is True
+
+    async def test_guard_accounts_for_existing_positions(self, session, user):
+        """已有持仓必须一起算 —— 否则会把“总仓位已经很大”的账户放行。"""
+        set_current_price("MAT", "8.10")
+        # 先把资金几乎用完：10 倍 + 保证金 80000
+        first = await place_order(session, user, "MAT", "buy", "98765.4321", 10)
+        assert first.is_filled is True
+        assert first.margin == Decimal("80000.0000"), first.margin
+
+        # 再开一笔同样大的 → 应被拦（余额已不够，或开了就爆）
+        with pytest.raises((LiquidationImminentError, InsufficientMarginError)):
+            await place_order(session, user, "MAT", "buy", "98765.4321", 10)
+
+    async def test_limit_order_is_not_rejected_at_placement(self, session, user):
+        """★ 限价单**挂单时**不拦（因为挂单不扣款，真实资金状态到成交才算）。"""
+        set_current_price("MAT", "8.10")
+        quantity = self._quantity_for_margin("8.00", 100, money(Decimal("100000") * Decimal("0.99")))
+
+        result = await place_order(
+            session, user, "MAT", "buy", quantity, 100,
+            order_type="limit", price="8.00",
+        )
+        assert result.is_filled is False, "限价单应挂单等待"
+        assert result.order.status == OrderStatus.PENDING
+
+    async def test_limit_fill_is_cancelled_when_instantly_liquidated(self, session, user):
+        """★ 限价单**成交那一刻**才拦，且是**撤单**而不是抛异常。
+
+        ★★ 为什么不抛异常（与市价单的关键差别）：
+           本函数由 tick 撮合循环调用；抛异常会**中断整批撮合** ——
+           一个玩家的一笔坏单会让其他所有人的限价单这一 tick 全部不成交。
+           因此采用与 P4（余额不足）同型的处理：不成交、不扣款、置 cancelled。
+
+        另外顺带验证：余额与持仓**未被改动**（真的什么都没发生）。
+
+        ⚠️ 手数要按**委托价**反推而不是当前价：
+           本例委托 8.00、当前 8.10；若按 8.10 反推，成交时按 8.00 算保证金
+           反而**变小** → 不会触发（保证金与价格成正比）。这个坑先踩过一次。
+        ⚠️ 成交前必须把**市价也降到委托价**：
+           否则“委托 8.00 / 市价 8.10”会让新仓一开就成为 +12 万浮盈，
+           而浮盈会抬高保证金率 → 守卫就不会触发。
+           现实里买限价单也是“价格跌到 8.00 才成交”，所以降到 8.00 才是对的场景。
+        """
+        set_current_price("MAT", "8.10")
+        limit_price = "8.00"
+        quantity = self._quantity_for_margin(
+            limit_price, 100, money(Decimal("100000") * Decimal("0.99"))
+        )
+        placed = await place_order(
+            session, user, "MAT", "buy", quantity, 100,
+            order_type="limit", price=limit_price,
+        )
+        order = placed.order
+        balance_before = user.balance
+
+        # 价格跌到委托价 → 达价
+        set_current_price("MAT", limit_price)
+        result = await fill_limit_order(session, user, order, fill_price=limit_price)
+
+        assert result is None, "应不成交"
+        assert order.status == OrderStatus.CANCELLED
+        assert user.balance == balance_before, "撤单不得扣款"
+        rows = (await session.execute(select(Position).where(Position.user_id == user.id))).scalars().all()
+        assert rows == [], "撤单不得建仓"
 
 
 # ===========================================================================
@@ -628,12 +927,20 @@ class TestClosePosition:
 async def _build_two_position_risk(session, player) -> None:
     """构造一个「一触即爆」的两持仓账户。
 
-    MAT：600000 手 × 8.10 ÷ 100 倍 = 保证金 48600，手续费 486 → 余额 50914
-    PHY：1000 手   × 5.50 ÷ 10 倍  = 保证金 550，  手续费 0.55 → 余额 50363.45
+    ★ 本辅助函数的仓位数在保证金率修好后**被改过**：
+      旧场景（保证金只占资金一半）在正确公式下永远不可能爆（ratio ≈ 90%），
+      因为“爆仓”意味着**可用资金几乎耗尽**，而不是“浮亏很多”。
+      所以必须把保证金推到 ≈ 99% 资金的位置。
+
+    MAT：100000 手 × 8.10 ÷ 10 倍 = 保证金 81000，手续费 81 → 余额 18919
+    PHY：1000 手   × 5.50 ÷ 10 倍 = 保证金 550，  手续费 0.55 → 余额 18368.45
+    总保证金 81550，可用 18368.45
+    爆仓门槛：可用 + 浮盈 ≤ 81550 × 0.5% = 407.75，即浮盈 ≤ −17960.7
+      MAT 每 0.01 元亏 1000 元 → 8.10 → 7.92 亏 18000 即触发
     """
     set_current_price("MAT", "8.10")
     set_current_price("PHY", "5.50")
-    await place_order(session, player, "MAT", "buy", "600000", 100)
+    await place_order(session, player, "MAT", "buy", "100000", 10)
     await place_order(session, player, "PHY", "buy", "1000", 10)
 
 
@@ -651,25 +958,31 @@ class TestLiquidation:
         assert await check_liquidation(session, user) is None
 
     async def test_small_adverse_move_triggers(self, session, user):
-        """重仓账户小幅不利波动即触发强平，且只平亏损最大的一笔。"""
+        """重仓账户小幅不利波动即触发强平，且只平亏损最大的一笔。
+
+        ★ “小幅”是相对名义价值而言：-2.2%（8.10 → 7.92）确实很小，
+          但因为保证金占了 99% 资金，可用资金已经被亏完 → 触发。
+        """
         await _build_two_position_risk(session, user)
-        set_current_price("MAT", "8.09")  # MAT 浮亏 6000
+        set_current_price("MAT", "7.92")  # MAT 浮亏 (7.92−8.10)×100000 = −18000
 
         result = await check_liquidation(session, user)
 
         assert result is not None, "应触发强平"
         assert result.triggered is True
         assert result.closed[0].symbol == "MAT", "必须先平亏损最大的那一笔"
-        assert result.closed[0].pnl == Decimal("-6000.00")
+        assert result.closed[0].pnl == Decimal("-18000.00")
         assert result.closed[0].reason == "liquidated"
         assert len(result.closed) == 1, "平掉 MAT 后应已恢复，不再平 PHY"
         assert result.remaining_count == 1
-        assert result.balance_after == Decimal("92478.05")
+        # 平仓后：18368.45 − 18000 − 79.2（平仓手续费）+ 81000（解冻保证金）= 81289.25
+        assert result.balance_after == Decimal("81289.25")
+        assert result.total_fee == Decimal("79.20"), "强平手续费要带出来（弹窗显示净盈亏用）"
 
     async def test_stops_when_recovered(self, session, user):
         """恢复即停：强平后保证金率应回到安全区。"""
         await _build_two_position_risk(session, user)
-        set_current_price("MAT", "8.09")
+        set_current_price("MAT", "7.92")
         result = await check_liquidation(session, user)
 
         assert result.margin_ratio_after > Decimal("0.005"), str(result.margin_ratio_after)
@@ -876,5 +1189,6 @@ class TestPricePlaceholderAndMoney:
         set_current_price("MAT", "8.50")
         player = User(username=None, balance=Decimal("1000"))
         position = make_position(quantity="100", entry_price="8.00", margin="100")
-        # 权益 1050，保证金 100 → (1050 − 100) / 100 = 9.5
-        assert calc_margin_ratio(player, [position]) == Decimal("9.5")
+        # 净值 = 1000（可用）+ 100（冻结保证金）+ 50（浮盈）= 1150
+        # ratio = (1150 − 100) / 100 = 10.5
+        assert calc_margin_ratio(player, [position]) == Decimal("10.5")

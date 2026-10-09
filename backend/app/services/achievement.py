@@ -776,10 +776,18 @@ async def _notify(user_id: int, unlocked: Sequence[UnlockedAchievement]) -> None
     try:
         from app.services.broadcast import broadcast_achievement
 
+        # ★★ 单笔隔离（本轮审计新增）：以前是 `for item in unlocked: await broadcast_achievement(...)`
+        #   外头只有一个大 try —— 于是**第一条推失败就会中断整个循环**，
+        #   同一次解锁里的后续成就永远不会出现在玩家屏幕上。
+        #   现在每题独立（每次广播内部虽然也有 `_safe_broadcast`，
+        #   但那个保险在 broadcast 模块里，不应被当成本条循环的依赖）。
         for item in unlocked:
-            await broadcast_achievement(
-                user_id, code=item.code, name=item.name, description=item.description
-            )
+            try:
+                await broadcast_achievement(
+                    user_id, code=item.code, name=item.name, description=item.description
+                )
+            except Exception as exc:  # noqa: BLE001 - 单条成就广播失败不影响其它条
+                logger.debug("成就广播失败（已跳过该条）%s: %s", item.code, exc)
     except Exception as exc:  # noqa: BLE001 - 推送失败不该影响业务
         logger.debug("成就广播失败（已忽略）：%s", exc)
 

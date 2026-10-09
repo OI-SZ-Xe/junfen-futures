@@ -57,6 +57,12 @@ class ErrorCode:
     # ---------- 交易 ----------
     INSUFFICIENT_BALANCE: Final[str] = "INSUFFICIENT_BALANCE"
     INSUFFICIENT_MARGIN: Final[str] = "INSUFFICIENT_MARGIN"
+    # 开仓后保证金率会**低于强平线**（即“一开仓就被强平”）。
+    # ★ 为什么不复用 INSUFFICIENT_MARGIN：两者语义完全不同 ——
+    #   · 保证金不足 = “钱不够，你根本下不了这一单”
+    #   · 本码         = “钱够，但这一单开完你立刻会被强平”
+    #   后者需要完全不同的提示（“减量或降杆杆”），混用会让玩家以为“再充点钱就行”。
+    LIQUIDATION_IMMINENT: Final[str] = "LIQUIDATION_IMMINENT"
     LEVERAGE_EXCEEDED: Final[str] = "LEVERAGE_EXCEEDED"
     INVALID_QUANTITY: Final[str] = "INVALID_QUANTITY"
     INVALID_PRICE: Final[str] = "INVALID_PRICE"
@@ -292,6 +298,44 @@ class InsufficientMarginError(AppException):
         available: Optional[float] = None,
     ) -> None:
         super().__init__(message, detail={"required": required, "available": available})
+
+
+class LiquidationImminentError(AppException):
+    """开仓后保证金率会低于强平线（一开仓就会被强平）。
+
+    ★ 为什么需要这条校验（它防的是一笔**必然的亏损**）：
+      高杆杆 + 手填接近满仓时，**开仓手续费本身**就能把钱花到门槛以下：
+        fee = 名义 × 0.01% = 保证金 × 杆杆 × 0.01%
+      而维持保证金门槛只有 保证金 × 0.5% —— 100 倍时 fee 已达保证金的 1%，
+      **单是手续费就超过了门槛**。
+      不拦的话：下单成功（201）→ 余额扣对 → 持仓建对 →
+      **500ms 后的下一个 tick 就被强平**，玩家白交两次手续费（开+平）。
+      全程不报错，玩家只会觉得“这游戏莫名其妙吃我钱”——
+      而现实期货里这种单也不该被接受。
+
+    ⚠️ 与 InsufficientMarginError 的区别见 ErrorCode 处的注释。
+    """
+
+    code: str = ErrorCode.LIQUIDATION_IMMINENT
+    message: str = "开仓后保证金率将低于强平线，该单会被立即强平"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        margin_ratio_after: Optional[float] = None,
+        maintenance_margin: Optional[float] = None,
+        max_quantity: Optional[float] = None,
+    ) -> None:
+        super().__init__(
+            message,
+            detail={
+                "margin_ratio_after": margin_ratio_after,
+                "maintenance_margin": maintenance_margin,
+                "max_quantity": max_quantity,
+            },
+        )
 
 
 class LeverageExceededError(AppException):

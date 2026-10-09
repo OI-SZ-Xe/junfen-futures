@@ -180,8 +180,10 @@ class TestMarketOrder:
         assert body["items"][0]["unrealized_pnl"] == 40.0
         assert body["items"][0]["current_price"] == 8.50
         assert body["total_unrealized_pnl"] == 40.0
-        # 权益 = 余额 + 浮盈
-        assert body["account_equity"] == 99918.919 + 40
+        # 权益（净值）= 可用余额 + 占用保证金 + 浮盈
+        # = 99918.919（已扣 81 保证金 + 0.081 手续费）+ 81（冻结保证金）+ 40
+        # ⚠️ 不是「余额 + 浮盈」—— 那会少一个保证金，保证金率会变成负数（历史 P0）
+        assert body["account_equity"] == 99918.919 + 81 + 40
 
     async def test_insufficient_margin(self, client, make_user):
         """保证金不足 → 400 + INSUFFICIENT_MARGIN，且带 required/available 明细。"""

@@ -88,9 +88,17 @@ class PositionListResponse(OrmModel):
     count: int = Field(description="持仓笔数")
     total_margin: Money = Field(description="合计占用保证金")
     total_unrealized_pnl: Money = Field(description="合计浮动盈亏")
-    balance: Money = Field(description="账户余额")
-    account_equity: Money = Field(description="账户权益 = 余额 + 浮动盈亏")
-    margin_ratio: Ratio = Field(default=None, description="保证金率；无持仓时为 null")
+    balance: Money = Field(description="账户余额（**可用资金**，开仓时已扣掉占用保证金）")
+    account_equity: Money = Field(
+        description=(
+            "账户权益（**净值**）= 余额 + 占用保证金 + 浮动盈亏。"
+            "⚠️ 不是「余额 + 浮盈」—— 那会少一个保证金，保证金率会变成负数"
+        )
+    )
+    margin_ratio: Ratio = Field(
+        default=None,
+        description="保证金率 =（权益 − 占用保证金）÷ 占用保证金；无持仓时为 null",
+    )
 
 
 class PositionSummary(OrmModel):

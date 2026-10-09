@@ -8,7 +8,7 @@
 #
 #   浮动盈亏   long : pnl = (当前价 − 开仓价) × 数量
 #              short: pnl = (开仓价 − 当前价) × 数量
-#   账户权益   equity = 余额 + Σ 浮动盈亏
+#   账户权益   equity = 余额 + Σ 占用保证金 + Σ 浮动盈亏（**净值**，见下）
 #   保证金率   ratio  = (权益 − Σ 占用保证金) ÷ Σ 占用保证金
 #   爆仓条件   ratio ≤ settings.MAINTENANCE_MARGIN（0.5%）
 #
@@ -74,6 +74,8 @@ __all__ = [
     "account_equity",
     "margin_ratio",
     "calc_margin_ratio",
+    "projected_margin_ratio",
+    "risk_snapshot",
     "is_liquidation_triggered",
     # 平仓
     "CloseResult",
@@ -275,16 +277,57 @@ def total_margin(positions: Iterable[Position]) -> Decimal:
 
 
 def account_equity(user: User, positions: Iterable[Position]) -> Decimal:
-    """账户权益 = 余额 + Σ 浮动盈亏（设计文档 9.1）。
+    """账户权益（**净值**）= 可用余额 + Σ 占用保证金 + Σ 浮动盈亏。
 
-    注意与「余额」的区别：余额只在成交时变动，权益随行情实时变动。
+    ★★★ 为什么必须把「占用保证金」加回来（本函数是保证金率秒爆 P0 的修复点）★
+
+      本系统的开仓会把保证金从余额里**扣掉**（即“冻结”）：
+        services/trade.place_order → `user.balance -= margin + fee`
+      平仓时再加回来：
+        services/position.close_position → `balance += pnl - fee + released_margin`
+      所以 `user.balance` 是**可用资金（free cash）**，**不是**账户总资产。
+
+      而设计文档 9.1 写的
+        `权益 = 余额 + 浮盈`
+        `保证金率 = (权益 − 占用保证金) ÷ 占用保证金`
+      隐含假设是「余额**不**扣保证金」（即余额 = 总资金）。
+
+      两者一混，公式就变成「把保证金减了两次」：
+        ratio = (free + pnl − margin) ÷ margin
+              = (free + pnl) ÷ margin − 1
+      → 只要持仓占用了大部分资金，ratio 立即 ≈ −1（负数）→**一开仓就爆仓**
+         （1 倍杠杆也一样）。现场现象正是如此。
+
+      修法：让“权益”回到它的本义 —— **账户净值**：
+        权益 = 可用资金 + 冻结保证金 + 浮动盈亏
+      （平仓时保证金会解冻回 balance；而浮盈本来就是净值的一部分）
+      于是：
+        ratio = (权益 − margin) ÷ margin = (free + pnl) ÷ margin
+      语义 = 「剩余资金能覆盖保证金的多少倍」：
+        · 刚开满仓（free≈0）→ ratio≈0 → 立即爆仓 ✓
+        · 1 倍杠杆开 95% 仓位 → free/margin ≈ 5.4% → 不会爆 ✓
+        · 100 倍杠杆 → 约 1% 反向波动即爆 ✓（杠杆越高越易爆，符合直觉）
+
+    ⚠️ **不要退回 `balance + pnl`** —— 那会让“保证金率”与“是否扣保证金”
+       互相矛盾，而错误方向是**多扣一次保证金** → 秒爆。（本轮 P0 的根因）
+
+    ⚠️ 若将来改成「开仓不扣保证金」（余额 = 总资金），本函数要改回 `balance + pnl`，
+       同时 `place_order` 的资金校验与前端 MAX 手数计算都要跟着改 —— 三处必须同改。
+
+    ⚠️ 与“余额”的区别：余额（可用资金）只在成交时变动；
+       权益随行情实时变动，且含已冻结的保证金。
     """
-    return money(user.balance + total_unrealized_pnl(positions))
+    return money(user.balance + total_margin(positions) + total_unrealized_pnl(positions))
 
 
 def margin_ratio(equity: Any, total_margin_value: Any) -> Decimal:
     """保证金率 = (权益 − 占用保证金) ÷ 占用保证金（设计文档 9.1）。
 
+    :param equity: **账户净值**（= 可用余额 + 占用保证金 + 浮动盈亏）。
+                   ⚠️ 这里必须传 `account_equity()` 的结果，不要自己拼
+                      `balance + pnl` —— 那个值比净值少一个保证金，
+                      带进来会“多减一次保证金”导致秒爆（见 account_equity 的说明）。
+    :param total_margin_value: Σ 占用保证金
     :return: 无持仓（占用保证金为 0）时返回 Decimal("Infinity")，
              表示「无穷安全」，与设计文档 9.1 伪代码返回 inf 一致。
              调用方若要做比较，Infinity <= 0.005 恒为 False，行为正确。
@@ -299,10 +342,86 @@ def margin_ratio(equity: Any, total_margin_value: Any) -> Decimal:
     return (equity_value - margin_value) / margin_value
 
 
+def risk_snapshot(user: User, positions: Iterable[Position]) -> Dict[str, Any]:
+    """风险快照（专门给**日志**用）：下单与强平时打点。
+
+    :return: `{balance, equity, total_margin, margin_ratio}`
+             · balance —— 可用资金（**已扣**保证金）
+             · equity  —— 账户净值（含保证金与浮盈）
+             · margin_ratio —— 无持仓时为 None（Infinity 不好直接进日志/JSON）
+
+    ★ 为什么值得专门抽一个函数：
+      这四个数必须**同时**看才有意义 —— 只看 `balance` 很容易误判，
+      例如“余额 4,235 ⇒ 保证金率 4,235/78,702 = 5.4%”这个推论
+      要先确认 balance 是否已扣保证金（见 account_equity 的长说明）。
+      本轮 P0 正是“只看了余额与一个拼错的权益”而没发现两者矛盾。
+      统一在一处产出，日志里永远是同一套口径。
+    """
+    position_list = list(positions)
+    margin_value = total_margin(position_list)
+    snapshot: Dict[str, Any] = {
+        "balance": float(money(user.balance)),
+        "equity": float(account_equity(user, position_list)),
+        "total_margin": float(margin_value),
+        "margin_ratio": (
+            float(calc_margin_ratio(user, position_list)) if margin_value > 0 else None
+        ),
+    }
+    return snapshot
+
+
 def calc_margin_ratio(user: User, positions: Iterable[Position]) -> Decimal:
     """便捷版：直接从 user + positions 算保证金率。"""
     position_list = list(positions)
     return margin_ratio(account_equity(user, position_list), total_margin(position_list))
+
+
+def projected_margin_ratio(
+    user: User,
+    positions: Iterable[Position],
+    new_position: Position,
+    new_balance: Any,
+) -> Decimal:
+    """预估「在当前持仓基础上**再开一笔** `new_position`」之后的保证金率。
+
+    :param user:         下单用户（只用到余额字段，但这里用 new_balance 覆盖）
+    :param positions:    现有的未平仓持仓（不含 new_position）
+    :param new_position: 待开的新持仓（**可以是未入库的对象**）
+    :param new_balance:  开仓**之后**的余额（= 当前余额 − 保证金 − 手续费）
+    :return: 预估保证金率；开仓后无持仓时为 Infinity
+
+    ★★ 为什么需要这个函数（它防的是一笔**必然的亏损**）：
+      `place_order` 原来只校验了「余额 ≥ 保证金 + 手续费」，
+      但**没有校验开仓后的保证金率**。而在高杆杆 + 接近满仓时，
+      开仓手续费本身就能把钱花到强平线以下：
+        fee = 名义 × 0.01% = 保证金 × 杆杆 × 0.01%，门槛 = 保证金 × 0.5%
+        → 100 倍时 fee 已达保证金的 1%，**单是手续费就超门槛**
+      结果：下单成功 → 500ms 后被强平 → 白交两次手续费（开+平）。
+
+    ★ 公式与 account_equity / margin_ratio **逐项对应**（改一处必须同时改这里）：
+        总保证金 = 现有保证金 + 新保证金
+        净值     = 开仓后余额 + 总保证金 + 现有浮盈 + 新仓浮盈
+        ratio    = (净值 − 总保证金) ÷ 总保证金
+
+    ★ 新仓的浮盈为什么不能直接假定为 0：
+      市价单确实为 0（成交价就是当前价），但**限价单**不是 ——
+      成交价是委托价，而挂单成交那一刻市场价未必与之相等。
+      直接用 0 会在限价单上算错一个方向的钱。
+      因此这里复用 `unrealized_pnl(new_position)`（它自己取当前价），
+      与真实持仓走的是**同一条公式**。
+    """
+    position_list = list(positions)
+    total_m = money(total_margin(position_list) + new_position.margin)
+    if total_m <= 0:
+        return Decimal("Infinity")
+
+    equity = money(
+        money(new_balance)
+        + total_m
+        + total_unrealized_pnl(position_list)
+        + unrealized_pnl(new_position)
+    )
+    return (equity - total_m) / total_m
 
 
 def is_liquidation_triggered(user: User, positions: Iterable[Position]) -> bool:

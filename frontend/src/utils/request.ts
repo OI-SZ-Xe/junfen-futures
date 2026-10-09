@@ -84,6 +84,15 @@ export const ERROR_CODES = {
   INSUFFICIENT_BALANCE: 'INSUFFICIENT_BALANCE',
   INSUFFICIENT_MARGIN: 'INSUFFICIENT_MARGIN',
   LEVERAGE_EXCEEDED: 'LEVERAGE_EXCEEDED',
+  /**
+   * 开仓后保证金率会低于强平线（一开仓就会被强平）。
+   *
+   * ⚠️ 与 `INSUFFICIENT_MARGIN` 是两回事：
+   *   · 保证金不足 = “钱不够，你根本下不了这一单”
+   *   · 本码         = “钱够，但这一单开完你立刻会被强平” → 再多钱也不该开
+   *   混用会让玩家以为“再充点钱/借点款就行了”。
+   */
+  LIQUIDATION_IMMINENT: 'LIQUIDATION_IMMINENT',
   INVALID_QUANTITY: 'INVALID_QUANTITY',
   INVALID_PRICE: 'INVALID_PRICE',
   LIMIT_ORDER_EXPIRED: 'LIMIT_ORDER_EXPIRED',

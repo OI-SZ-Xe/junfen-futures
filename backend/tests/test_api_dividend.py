@@ -499,3 +499,355 @@ class TestPrecision:
         recent = (await client.get("/api/dividend/status", headers=headers)).json()["mine"]["recent"]
         values = sorted(item["received"] for item in recent)
         assert values == [pytest.approx(0.1), pytest.approx(0.2)]
+
+
+# ===========================================================================
+# 组 6：分红推送（本轮补的缺口 —— “功能已设计但永远不会触发”）
+# ===========================================================================
+class TestDividendNotification:
+    """验证目标：分红**到账后确实会推一条消息**（之前完全不推）。
+
+    ★ 为什么要单开一组：
+      前端的 `SIGNAL_SPECS.dividend`（Toast 3 秒）**早就配好了**，
+      但后端 `distribute_dividend` 只改余额 + 写审计日志，**零推送** ——
+      属于“功能已设计但永远不会触发”，不报错、只是没有。
+
+    ★ 频率（已核实）：班级每 5 分钟、体育每 10 分钟，
+      每人每轮**最多 1 条**（同一人的多个班级持仓已在服务层按 user_id 合并）。
+
+    ★ 推送位置：在 `session_scope()` **退出之后**（事务已提交）——
+      否则可能出现“推送了却回滚了”的假通知（玩家看到 +100 但余额没变）。
+    """
+
+    @staticmethod
+    def _scope_over(session_factory):
+        """把 dividend_task 的 session_scope 换成**测试库**的作用域。
+
+        ⚠️ 必须换：`app.core.database.session_scope()` 用的是**生产引擎**
+           （测试只覆盖了 `get_db` 依赖），不换会去连真实数据库。
+        """
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _scope():
+            async with session_factory() as s:
+                try:
+                    yield s
+                    await s.commit()
+                except Exception:
+                    await s.rollback()
+                    raise
+
+        return _scope
+
+    @staticmethod
+    def _spy(monkeypatch, tasks_module):
+        """拦住 notify_dividend，记录调用参数而不是真的发 WebSocket。
+
+        ⚠️ 签名必须与 `broadcast.notify_dividend` **逐字对应**（含默认值）。
+           本轮加 `received` 参数时，“间谍”没跟上，导致推送全部抛异常
+           并被 `except` 吞掉 —— 表现是「一条都没推」，而日志里只有一行 WARNING。
+           若将来再改签名，请同时改这里（否则测试会以“推 0 条”的形式失败）。
+        """
+        sent: list[dict] = []
+
+        async def _fake(
+            user_id,
+            *,
+            content,
+            amount,
+            scope,
+            deducted=None,
+            received=None,
+            ts=None,
+            event_type="dividend",
+        ):
+            sent.append(
+                {
+                    "user_id": user_id,
+                    "content": content,
+                    "amount": amount,
+                    "scope": scope,
+                    "deducted": deducted,
+                    "received": received,
+                    "event_type": event_type,
+                }
+            )
+            return 1
+
+        monkeypatch.setattr(tasks_module, "notify_dividend", _fake)
+        return sent
+
+    @staticmethod
+    async def _run_distribution(tasks_module):
+        """跑一轮真正的发钱（首轮只初始化计时基准，故需跑两次）。"""
+        tasks_module.reset_dividend_state()
+        await tasks_module.run_dividend_task()  # 首轮：仅初始化
+        # 回拨计时基准 → 下一轮立即发放
+        tasks_module._state.last_class_ms -= (tasks_module.class_interval_s() + 5) * 1000
+        return await tasks_module.run_dividend_task()
+
+    async def test_recipient_gets_a_notification_with_amount(
+        self, session, session_factory, make_user, monkeypatch
+    ):
+        """持有班级现货 → 推一条含金额的通知。"""
+        from app.models.base import PositionSide, PositionStatus
+        from app.models.position import Position
+        from app.services.position import set_current_price
+        from app.tasks import dividend_task
+
+        sent = self._spy(monkeypatch, dividend_task)
+        monkeypatch.setattr(dividend_task, "session_scope", self._scope_over(session_factory))
+
+        user, _headers = await make_user("div_notify", PASSWORD)
+        # 素养班 5%：市值 = 10 × 100 = 1000 → 分红 50
+        set_current_price("CLS1", "10")
+        session.add(
+            Position(
+                user_id=user["id"],
+                channel_id=None,
+                symbol="CLS1",
+                side=PositionSide.LONG,
+                quantity=Decimal("100"),
+                entry_price=Decimal("10"),
+                leverage=10,
+                margin=Decimal("100"),
+                status=PositionStatus.OPEN,
+            )
+        )
+        await session.commit()
+
+        stats = await self._run_distribution(dividend_task)
+
+        assert stats.ran_class is True
+        assert [r.scope for r in stats.results] == ["class"]
+        assert len(sent) == 1, f"应恰好推一条，实际 {len(sent)}：{sent}"
+
+        item = sent[0]
+        assert item["user_id"] == user["id"]
+        assert item["scope"] == "class"
+        assert item["event_type"] == "dividend", item
+        assert Decimal(str(item["amount"])) == Decimal("50")
+        assert Decimal(str(item["received"])) == Decimal("50")
+        # 文案里要能看到金额（玩家自己的钱，不写清楚反而会怀疑“钱怎么多了”）
+        assert "50.00" in item["content"]
+        assert "班级" in item["content"]
+        # 只收不扣 → 不应带扣款说明
+        assert item["deducted"] is None
+
+    async def test_no_notification_when_nobody_holds(
+        self, session_factory, make_user, monkeypatch
+    ):
+        """★ 无人持有 → 不发钱、也不推送（不能推一条“+0.00”的垃圾通知）。"""
+        from app.tasks import dividend_task
+
+        sent = self._spy(monkeypatch, dividend_task)
+        monkeypatch.setattr(dividend_task, "session_scope", self._scope_over(session_factory))
+        await make_user("div_nobody", PASSWORD)
+
+        stats = await self._run_distribution(dividend_task)
+
+        assert stats.ran_class is True
+        assert all(r.recipients == {} for r in stats.results)
+        assert sent == [], f"无人持有时不应推送，实际 {sent}"
+
+    async def test_all_four_notice_kinds_and_amount_equals_balance_delta(
+        self, session, session_factory, make_user, monkeypatch
+    ):
+        """★★ A118 核心：四种情形各推一条，且 **amount 永远等于余额真实变化**。
+
+        场景（一轮班级分红，3 个玩家）：
+
+        | 玩家 | 持仓 | 收到分红 | 被扣分摊 | 净额 |
+        |:--|:--|--:|--:|--:|
+        | A | 素养班 100 手（市值 1000）+ 数学浮亏 3000 | +50 | -75 | **-25** |
+        | B | 素养班 100 手（市值 1000） | +50 | 0 | **+50** |
+        | C | 只有数学浮亏 1000 | 0 | -25 | **-25** |
+
+        分红总额 = 100（A 50 + B 50），亏损池 = 4000 → 按亏损占比分摊：
+        A 得 75、C 得 25，合计正好 100，系统不补。
+
+        ★ 本用例测的是**最容易做错、也最难发现**的一点：
+          A 既收了钱又被扣了更多钱 —— 他的余额是**减少**的。
+          若不管净额、一律发 `event_type='dividend'`（标题「分红到账」）
+          且 amount 传 +50，玩家会看到**标题说「到账」、数字说 +50，
+          而余额少了 25** —— 同一个屏幕三个信号互相矛盾。
+          因此本函数的契约是：`amount` 等于真实余额变化，
+          `event_type` 的正负与它一致。下面直接对比余额来钉死这个契约。
+
+        ★ C 是本轮之前**完全收不到任何通知**的那类玩家（A118）。
+        """
+        from sqlalchemy import select
+
+        from app.models.base import PositionSide, PositionStatus
+        from app.models.position import Position
+        from app.models.user import User
+        from app.services.position import set_current_price
+        from app.tasks import dividend_task
+
+        sent = self._spy(monkeypatch, dividend_task)
+        monkeypatch.setattr(dividend_task, "session_scope", self._scope_over(session_factory))
+
+        a, _ = await make_user("div_mix_a", PASSWORD)
+        b, _ = await make_user("div_mix_b", PASSWORD)
+        c, _ = await make_user("div_mix_c", PASSWORD)
+
+        set_current_price("CLS1", "10")   # 素养班 5%
+        set_current_price("MAT", "10")    # 数学现价；开仓价 20 → 浮亏
+
+        def add(user_id, symbol, qty, entry, margin):
+            session.add(
+                Position(
+                    user_id=user_id, channel_id=None, symbol=symbol, side=PositionSide.LONG,
+                    quantity=Decimal(qty), entry_price=Decimal(entry), leverage=10,
+                    margin=Decimal(margin), status=PositionStatus.OPEN,
+                )
+            )
+
+        add(a["id"], "CLS1", "100", "10", "100")
+        add(a["id"], "MAT", "300", "20", "600")   # 亏 (10-20)*300 = -3000
+        add(b["id"], "CLS1", "100", "10", "100")
+        add(c["id"], "MAT", "100", "20", "200")   # 亏 -1000
+        await session.commit()
+
+        # 记录分红前的余额（expire_all 保证读到的是库里的最新值，而不是会话缓存）
+        # ⚠️ `expire_all()` 是**同步**方法 —— 加 `await` 会得到
+        #    “object NoneType can't be used in 'await' expression”。
+        async def balance_of(user_id: int) -> Decimal:
+            session.expire_all()
+            row = (await session.execute(select(User).where(User.id == user_id))).scalars().one()
+            return Decimal(str(row.balance))
+
+        before = {a["id"]: await balance_of(a["id"]),
+                  b["id"]: await balance_of(b["id"]),
+                  c["id"]: await balance_of(c["id"])}
+
+        await self._run_distribution(dividend_task)
+
+        after = {a["id"]: await balance_of(a["id"]),
+                 b["id"]: await balance_of(b["id"]),
+                 c["id"]: await balance_of(c["id"])}
+
+        # ---- 每人恰好一条（不能因为“既收又扣”就发两条）----
+        assert len(sent) == 3, f"应每个人恰好一条，实际 {len(sent)}：{sent}"
+        by_uid = {item["user_id"]: item for item in sent}
+        assert set(by_uid) == {a["id"], b["id"], c["id"]}
+
+        # ---- A：既收又扣、净出 → 标题必须是「分摊」而不是「到账」----
+        item_a = by_uid[a["id"]]
+        assert item_a["event_type"] == "dividend_deducted", item_a
+        assert Decimal(str(item_a["amount"])) == Decimal("-25"), item_a
+        assert Decimal(str(item_a["received"])) == Decimal("50"), item_a
+        assert Decimal(str(item_a["deducted"])) == Decimal("75"), item_a
+        assert "到账" in item_a["content"] and "分摊" in item_a["content"], item_a["content"]
+
+        # ---- B：只收 → 到账，金额为正 ----
+        item_b = by_uid[b["id"]]
+        assert item_b["event_type"] == "dividend", item_b
+        assert Decimal(str(item_b["amount"])) == Decimal("50"), item_b
+        assert Decimal(str(item_b["received"])) == Decimal("50"), item_b
+        assert item_b["deducted"] is None, item_b
+
+        # ---- C：只被扣（A118 之前完全收不到通知的那类）----
+        item_c = by_uid[c["id"]]
+        assert item_c["event_type"] == "dividend_deducted", item_c
+        assert Decimal(str(item_c["amount"])) == Decimal("-25"), item_c
+        assert item_c["received"] is None, item_c
+        assert Decimal(str(item_c["deducted"])) == Decimal("25"), item_c
+        assert "分摊" in item_c["content"], item_c["content"]
+
+        # ---- ★★ 契约断言：amount 就是真实余额变化（三个玩家逐个对帐）----
+        for uid, item in by_uid.items():
+            delta = after[uid] - before[uid]
+            assert delta == Decimal(str(item["amount"])), (
+                f"user {uid} 的通知金额与余额变化不符："
+                f"amount={item['amount']} 实际余额变化={delta}"
+            )
+        # 顺便把三个数字本身也钉住（防止上面的循环因两边同时算错而“假通过”）
+        assert after[a["id"]] - before[a["id"]] == Decimal("-25")
+        assert after[b["id"]] - before[b["id"]] == Decimal("50")
+        assert after[c["id"]] - before[c["id"]] == Decimal("-25")
+
+    async def test_zero_net_still_reports_both_numbers(
+        self, session, session_factory, make_user, monkeypatch
+    ):
+        """★ 净额恰好为 0（收到的全是自己出的）→ 仍要通知，且说清两个数。
+
+        单用户场景下净额**必然为 0**：
+        分红总额 = 他自己收到的 50；亏损池 ≥ 50 → 扣款被 `min(理论份额, 自身亏损, 剩余)` 封顶到 50。
+        所以“持有素养班 + 有浮亏”的独苗玩家，余额其实没变 ——
+        但**仍然要告诉他**（否则他无法理解为什么“到账 50”而余额不动）。
+
+        ⚠️ 净额为 0 时归到 `dividend`（标题「到账」）还是 `dividend_deducted`？
+           按契约 `amount >= 0 → dividend`，而 0 是非负 —— 归到「到账」，
+           正文里写明「净 +0.00」。两种标题都不能单独表意，正文才是关键。
+        """
+        from app.models.base import PositionSide, PositionStatus
+        from app.models.position import Position
+        from app.services.position import set_current_price
+        from app.tasks import dividend_task
+
+        sent = self._spy(monkeypatch, dividend_task)
+        monkeypatch.setattr(dividend_task, "session_scope", self._scope_over(session_factory))
+
+        user, _ = await make_user("div_zero_net", PASSWORD)
+        set_current_price("CLS1", "10")
+        set_current_price("MAT", "10")
+        session.add(
+            Position(
+                user_id=user["id"], channel_id=None, symbol="CLS1", side=PositionSide.LONG,
+                quantity=Decimal("100"), entry_price=Decimal("10"), leverage=10,
+                margin=Decimal("100"), status=PositionStatus.OPEN,
+            )
+        )
+        session.add(
+            Position(
+                user_id=user["id"], channel_id=None, symbol="MAT", side=PositionSide.LONG,
+                quantity=Decimal("200"), entry_price=Decimal("20"), leverage=10,
+                margin=Decimal("400"), status=PositionStatus.OPEN,
+            )
+        )
+        await session.commit()
+
+        await self._run_distribution(dividend_task)
+
+        assert len(sent) == 1, sent
+        item = sent[0]
+        assert Decimal(str(item["amount"])) == Decimal("0"), item
+        assert Decimal(str(item["received"])) == Decimal("50"), item
+        assert Decimal(str(item["deducted"])) == Decimal("50"), item
+        assert "分摊" in item["content"] and "净" in item["content"], item["content"]
+
+    async def test_offline_recipient_does_not_break_the_dividend(
+        self, session, session_factory, make_user, monkeypatch
+    ):
+        """★ 推送 0 条（玩家没开着页面）是**正常**的，绝不能让分红失败。
+
+        钱已经入账，推送只是通知 —— 推送失败不应影响入账（任务返回 stats 而不是抛异常）。
+        """
+        from app.models.base import PositionSide, PositionStatus
+        from app.models.position import Position
+        from app.services.position import set_current_price
+        from app.tasks import dividend_task
+
+        async def _deliver_nothing(user_id, **kwargs):  # noqa: ANN001, ANN003
+            return 0  # 玩家离线：没有任何连接
+
+        monkeypatch.setattr(dividend_task, "notify_dividend", _deliver_nothing)
+        monkeypatch.setattr(dividend_task, "session_scope", self._scope_over(session_factory))
+
+        user, _headers = await make_user("div_offline", PASSWORD)
+        set_current_price("CLS1", "10")
+        session.add(
+            Position(
+                user_id=user["id"], channel_id=None, symbol="CLS1", side=PositionSide.LONG,
+                quantity=Decimal("100"), entry_price=Decimal("10"), leverage=10,
+                margin=Decimal("100"), status=PositionStatus.OPEN,
+            )
+        )
+        await session.commit()
+
+        stats = await self._run_distribution(dividend_task)
+
+        assert stats.errors == [], f"推送失败不应记为错误：{stats.errors}"
+        assert stats.results and stats.results[0].recipients, "分红本身应照常完成"

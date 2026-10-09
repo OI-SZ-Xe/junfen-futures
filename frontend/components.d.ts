@@ -49,6 +49,8 @@ declare module 'vue' {
     RouterView: typeof import('vue-router')['RouterView']
     SensitiveActionDialog: typeof import('./src/components/Director/SensitiveActionDialog.vue')['default']
     SettlementList: typeof import('./src/components/Settlement/SettlementList.vue')['default']
+    SignalModal: typeof import('./src/components/Signal/SignalModal.vue')['default']
+    SignalToast: typeof import('./src/components/Signal/SignalToast.vue')['default']
     StatusControl: typeof import('./src/components/Director/StatusControl.vue')['default']
     ThemeToggle: typeof import('./src/components/common/ThemeToggle.vue')['default']
   }

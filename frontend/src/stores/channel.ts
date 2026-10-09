@@ -47,6 +47,9 @@ import {
 } from '@/api/channel'
 import { useGameStore } from '@/stores/game'
 import { useMarketStore } from '@/stores/market'
+// kindOrDefault：频道新闻同样要按 kind 分流（signal → 全局弹窗/Toast）
+import { kindOrDefault } from '@/types/ws'
+import { useSignalStore } from '@/stores/signal'
 import { useUserStore } from '@/stores/user'
 import { WSClient, type WsState } from '@/utils/websocket'
 import { nowMs } from '@/utils/format'
@@ -358,6 +361,21 @@ export const useChannelStore = defineStore('channel', () => {
         // ⚠️ WS 载荷里新闻带 ts（毫秒），优先用它 —— 本地时间只作兜底
         ts: typeof payload.ts === 'number' ? payload.ts : nowMs(),
       })
+
+      // ★ 频道内的事件新闻也必须走**全局分级推送**（Toast / 弹窗）。
+      //
+      //   为什么不能只进频道新闻列表：
+      //     频道里的期末/黑天鹅同样会改行情、影响持仓，
+      //     而频道新闻列表是「点进去才看」的页面 ——
+      //     玩家在交易面板上根本看不到它。结果是「价格突然跳了、毫无提示」，
+      //     这比全局模式还危险（频道里导演动作更猛）。
+      //
+      //   ★ 幅度的取值：频道事件没有全局的 activeEvent（那是 Mode A 的），
+      //     因此传 null —— 弹窗会显示「幅度未知」并**只给方向不编数字**。
+      //     频道价格的变动玩家自己在 K 线上看得到，不需要弹窗替他算。
+      if (kindOrDefault(payload.kind) === 'signal') {
+        useSignalStore().pushSignalNews(payload, null)
+      }
     })
 
     // ---- 玩家状态：余额变化立即反映到顶栏 ----
@@ -398,7 +416,13 @@ export const useChannelStore = defineStore('channel', () => {
 
   /** 断开频道 WS，并把行情源交还给全局（离开频道 / 页面卸载时调用） */
   function disconnect(): void {
-    client.value?.close('离开频道')
+    // ★ 用 dispose() 而不是 close()：dispose 额外移除 window 上的
+    //   'online'/'offline' 监听。只 close() 会让监听泄漏 ——
+    //   被弃用的频道客户端在浏览器“网络恢复”时会自己去 connect()，
+    //   而此时已经回到 Mode A（或换了另一个频道）→
+    //   同一令牌/同一频道出现两条连接 → **4009**。
+    //   （游戏大厅的全局连接同理，已在 stores/game.ts 收敛为 teardownClient。）
+    client.value?.dispose('离开频道')
     client.value = null
     connectedChannelId = null
     connectionState.value = 'idle'

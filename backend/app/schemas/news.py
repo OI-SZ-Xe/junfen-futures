@@ -25,13 +25,19 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import Field
 
 from app.schemas.common import OrmModel
 
-__all__ = ["NewsOut", "NewsListResponse"]
+__all__ = ["NewsKind", "NewsOut", "NewsListResponse"]
+
+#: 新闻分级（与后端 models.news.NEWS_KINDS、前端 `NewsKind` 一致）
+#: ⚠️ 用 Literal：这是**封闭集合**（目前只有两种），写错应在文档里就暴露，
+#:    而不是让前端默默走到一个不存在的分支。
+#:    注意与 source（自由文本）区分：source 故意不校验，因为它会持续增加。
+NewsKind = Literal["signal", "flavor"]
 
 
 class NewsOut(OrmModel):
@@ -49,6 +55,13 @@ class NewsOut(OrmModel):
     source: Optional[str] = Field(
         default=None,
         description="来源：system / event / director 等（自由文本，前端按需着色）",
+    )
+    kind: NewsKind = Field(
+        default="signal",
+        description=(
+            "分级：signal（影响判断 → 弹窗/Toast）/ flavor（纯氛围 → 滚动条）。"
+            "⚠️ 缺省与未知值一律按 signal 处理（安全侧，见 models/news.py 说明）"
+        ),
     )
     ts: int = Field(description="时间戳（epoch **毫秒**）")
 

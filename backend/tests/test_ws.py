@@ -838,6 +838,153 @@ class TestGameEndpoint:
             assert message["data"]["user_id"] == user_id
             assert message["data"]["balance"] == 123.45
 
+    def test_dividend_notice_is_private(self, ws_env):
+        """★★ 分红通知必须**只发给本人**（本轮新增缺口修复的回归）。
+
+        为什么这条很重要：分红金额按每个人**自己的持仓市值**算，人人不同。
+        若误用广播（broadcast_all / broadcast），
+        ①别人的金额会出现在你屏幕上（你是不是把别人的钱当成自己的了？）
+        ②每个人的屏幕会刷满全服的分红流水。
+
+        验证方式：A、B 都登着，只向 A 推送；向 B 发 ping
+        —— 若下一条是 pong，说明 B 队列里没被夹带。
+        """
+        a = ws_env.register("div_priv_a")
+        b = ws_env.register("div_priv_b")
+        token_a = ws_env.token_for("div_priv_a")
+        token_b = ws_env.token_for("div_priv_b")
+
+        with ws_env.client.websocket_connect(f"/ws/game?token={token_a}") as ws_a, \
+                ws_env.client.websocket_connect(f"/ws/game?token={token_b}") as ws_b:
+            for ws in (ws_a, ws_b):
+                ws.receive_json()  # connected
+                ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import notify_dividend
+
+                return await notify_dividend(
+                    a["user"]["id"],
+                    content="班级分红到账 +50.00",
+                    amount=Decimal("50"),
+                    scope="class",
+                    ts=FIXED_TS,
+                )
+
+            delivered = ws_env.client.portal.call(_push)
+            assert delivered >= 1, "受益玩家的连接应匹配到 user_id"
+
+            # ---- A 收到 ----
+            message = ws_a.receive_json()
+            assert message["type"] == "news", message
+            assert message["data"]["amount"] == 50.0
+
+            # ---- B 没收到（用 ping 探测队列）----
+            ws_b.send_json({"type": "ping"})
+            probe = ws_b.receive_json()
+            assert probe["type"] == "pong", (
+                f"分红通知泄露给了其他玩家：{probe['type']}（应只发给本人）"
+            )
+            assert b["user"]["id"] != a["user"]["id"]
+
+    def test_dividend_notice_payload_is_classified_for_frontend(self, ws_env):
+        """★ 分流字段必须齐全：前端靠 kind + event_type 决定用 Toast 还是弹窗。
+
+        修这个缺口之前，前端的 `SIGNAL_SPECS.dividend`（Toast 3 秒）**已经配好**，
+        但后端从不推送 ——“功能已设计但永远不会触发”，不报错、只是没有。
+        现在补上后端，两侧字段名必须对得上（否则前端会落到“未知类型”分支）。
+
+        ⚠️ **本例的 amount 必须是净额**（= received − deducted）：
+           契约是“amount 永远等于余额真实变化”。若这里传毛额 12.34
+           而 deducted=5，就是在构造一个**不可能出现**的组合，
+           会误导后来者（“到底该传毛额还是净额？”）。
+        """
+        user = ws_env.register("div_payload")
+        token = ws_env.token_for("div_payload")
+
+        with ws_env.client.websocket_connect(f"/ws/game?token={token}") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import notify_dividend
+
+                return await notify_dividend(
+                    user["user"]["id"],
+                    content="班级分红到账 +12.34（同轮分摊亏损 -5.00，净 +7.34）",
+                    # ★ 净额（12.34 − 5 = 7.34）—— 与余额真实变化一致
+                    amount=Decimal("7.34"),
+                    scope="class",
+                    received=Decimal("12.34"),
+                    deducted=Decimal("5"),
+                    ts=FIXED_TS,
+                )
+
+            ws_env.client.portal.call(_push)
+            data = ws.receive_json()["data"]
+
+        # ---- 前端分级所依赖的字段 ----
+        assert data["kind"] == "signal", "未知/缺失 kind 会被前端当成 signal，但这里必须明确给"
+        assert data["event_type"] == "dividend", data
+        assert data["symbol"] is None, "分红可能命中多个班级品种，不填单个 symbol"
+        assert data["ts"] == FIXED_TS, "ts 是毫秒（与全系统一致）"
+        # ---- 金额与拆分（前端将来做「分红明细」页可直接用，不用解析文案）----
+        assert data["amount"] == 7.34, "amount 必须是净额（= 余额真实变化）"
+        assert data["received"] == 12.34
+        assert data["deducted"] == 5.0
+        assert data["scope"] == "class"
+
+    def test_dividend_deducted_notice_is_private_and_signed_negative(self, ws_env):
+        """★★ A118：只被扣钱的玩家会收到 `dividend_deducted`，且**只发给他**。
+
+        这条缺口与 P0（保证金率）同类但更隐蔽：分红资金池会从**浮亏玩家**
+        的余额扣款，而这类玩家以前**一条通知都没有** —— 余额静默变少，
+        玩家只会发现“对不上帐”然后怀疑自己算错了。
+
+        两个断言缺一不可：
+          · 金额为**负**且类型是 `dividend_deducted`（标题不能写“到账”）；
+          · **只有本人能收到**（若误用广播，全服都会看到别人的扣款金额）。
+        """
+        a = ws_env.register("div_ded_a")
+        b = ws_env.register("div_ded_b")
+        token_a = ws_env.token_for("div_ded_a")
+        token_b = ws_env.token_for("div_ded_b")
+
+        with ws_env.client.websocket_connect(f"/ws/game?token={token_a}") as ws_a, \
+                ws_env.client.websocket_connect(f"/ws/game?token={token_b}") as ws_b:
+            for ws in (ws_a, ws_b):
+                ws.receive_json()  # connected
+                ws.receive_json()  # snapshot
+
+            async def _push() -> int:
+                from app.services.broadcast import notify_dividend
+
+                return await notify_dividend(
+                    a["user"]["id"],
+                    content="班级分红分摊 -25.00（本期持仓浮亏，按规则由亏损者承担）",
+                    amount=Decimal("-25"),
+                    scope="class",
+                    deducted=Decimal("25"),
+                    ts=FIXED_TS,
+                    event_type="dividend_deducted",
+                )
+
+            delivered = ws_env.client.portal.call(_push)
+            assert delivered >= 1, "被扣款玩家的连接应匹配到 user_id"
+
+            data = ws_a.receive_json()["data"]
+            assert data["event_type"] == "dividend_deducted", data
+            assert data["amount"] == -25.0, "amount 为负 = 钱出"
+            assert data["deducted"] == 25.0
+
+            # ---- B 不应收到（用 ping 探测队列）----
+            ws_b.send_json({"type": "ping"})
+            probe = ws_b.receive_json()
+            assert probe["type"] == "pong", (
+                f"分摊通知泄露给了其他玩家：{probe['type']}（金额应只发给本人）"
+            )
+            assert b["user"]["id"] != a["user"]["id"]
+
     def test_two_anonymous_connections_do_not_kick_each_other(self, ws_env):
         """两个匿名访客可同时在线。
 

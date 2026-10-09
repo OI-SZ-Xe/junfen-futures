@@ -51,7 +51,7 @@ const props = withDefaults(
   defineProps<{
     /** 持仓数据（后端 PositionOut） */
     position: Position
-    /** 账户余额（算强平价需要；不是权益） */
+    /** 账户**可用**余额（算强平价需要；不是权益 —— 开仓时保证金已被冻结扣走） */
     balance?: number | null
     /** 账户里的未平仓持仓总数（决定能否显示单笔强平价，见文件头说明） */
     openCount?: number

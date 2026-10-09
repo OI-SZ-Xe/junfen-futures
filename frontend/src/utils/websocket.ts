@@ -315,7 +315,30 @@ export class WSClient {
 
     this.ws = socket
 
+    // ---------------------------------------------------------------------
+    // ★ 陈旧 socket 守卫（本轮修复 4009 的核心）
+    //
+    //   背景：本类的 socket 会被**主动替换**（reconnectNow / close），
+    //   而 `ws.close()` 是**异步**的 —— 旧 socket 的 onopen/onmessage/onclose
+    //   可能在“它已经被换掉”之后才到达。
+    //
+    //   不加守卫时会出两个真问题（都会导致**重复建连 → 后端 4009 互踢**）：
+    //     ① 旧 socket 的 onclose 里写了 `this.ws = null` ——
+    //        而此刻 this.ws 已经是**新 socket**，于是新连接被“抹掉引用”，
+    //        后续 ping / 看门狗全部失效，状态机跟着错乱；
+    //     ② 旧 socket 的 onclose 会走到 scheduleReconnect() →
+    //        定时器到点又建**第三条**连接。
+    //        而此刻第一条（新）已经携带着同样的令牌连上了 ——
+    //        后端按 (channel_id, user_id) 去重 → 4009。
+    //
+    //   ⚠️ 为什么必须比较**实例**而不是 readyState：
+    //     旧 socket 被 close 后 readyState 会经历 CLOSING → CLOSED，
+    //     与“当前 socket 是否正常”没有对应关系，判定不了“这是谁的事件”。
+    //   ⚠️ 早退里**不能**只 return 而不清理定时器：
+    //     旧 socket 的句柄在替换时已由 reconnectNow() 显式停掉（见那里）。
+    // ---------------------------------------------------------------------
     socket.onopen = () => {
+      if (this.ws !== socket) return // 陈旧事件：该 socket 已被替换
       this.retryCount = 0
       this.lastTickAt = Date.now()
       this.setState('open')
@@ -325,6 +348,7 @@ export class WSClient {
     }
 
     socket.onmessage = (event: MessageEvent<string>) => {
+      if (this.ws !== socket) return // 陈旧事件：旧连接的消息一律丢弃
       this.handleMessage(event.data)
     }
 
@@ -335,6 +359,13 @@ export class WSClient {
     }
 
     socket.onclose = (event: CloseEvent) => {
+      // ★ 关键：陈旧 socket 的 close 事件直接丢弃。
+      //   否则会 null 掉新 socket 的引用、并多建一条连接（见上方长说明）。
+      if (this.ws !== socket) {
+        this.log('忽略陈旧连接的 close 事件', event.code)
+        return
+      }
+
       this.stopHeartbeat()
       this.stopWatchdog()
       this.ws = null
@@ -374,7 +405,19 @@ export class WSClient {
   reconnectNow(): void {
     this.retryCount = 0
     this.clearReconnectTimer()
+
     if (this.ws) {
+      // ★ 顺序与清理都很重要（本轮修复 4009 相关）：
+      //   1) 先把旧 socket 的**所有定时器**停掉 ——
+      //      旧 socket 的 onclose 现在会被“陈旧守卫”丢弃，
+      //      它不会再帮忙 stopHeartbeat / stopWatchdog，
+      //      但心跳定时器仍活着，会拿**新** socket 发 ping（无害但脏）。
+      //   2) 置 manualClosed = true 之后再 close —— 保证即便某些实现
+      //      提前同步触发 onclose，也不会被当成“意外断开”去重连。
+      //   3) this.ws = null 必须在 close() 之后 —— 先置 null 会让
+      //      onclose 里的“陈旧守卫”提前命中，从而跳过必要的清理（幸好上一步已手动清了）。
+      this.stopHeartbeat()
+      this.stopWatchdog()
       this.manualClosed = true // 先让旧连接的 onclose 不要触发重连
       this.ws.close(1000, '手动重连')
       this.ws = null
@@ -382,9 +425,22 @@ export class WSClient {
     this.connect()
   }
 
-  /** 释放资源（移除全局事件监听）——组件/应用卸载时调用 */
-  dispose(): void {
-    this.close('客户端销毁')
+  /**
+   * 释放资源（移除全局事件监听）——组件/应用卸载、切换客户端时调用。
+   *
+   * ★ **必须用 dispose() 而不是只 close()**（本轮修复 4009 的第二个根因）：
+   *   构造函数里 `window.addEventListener('online'|'offline')` 注册了两个监听，
+   *   而 close() **不会**移除它们。旧客户端被丢弃后监听仍在，
+   *   于是浏览器一次「网络恢复」就会让**已被弃用**的客户端自己去 connect() ——
+   *   此时新客户端早已用**同一令牌**连上了 → 后端按 (channel_id, user_id)
+   *   去重 → 4009「该账号已在其它位置登录」。
+   *   表现就是：只开了一个页面、什么都没做，却收到互踢提示。
+   *
+   * ⚠️ 这是“监听器泄漏”的典型形态：泄漏本身不报错，
+   *    要等到某个全局事件触发时才以完全无关的报错形式暴露出来。
+   */
+  dispose(reason = '客户端销毁'): void {
+    this.close(reason)
     this.handlers.clear()
     this.globalHandlers.clear()
     this.stateListeners.clear()

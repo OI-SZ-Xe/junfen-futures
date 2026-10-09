@@ -61,7 +61,7 @@ from app.models.base import (
 )
 from app.models.channel import Channel, ChannelMember
 from app.models.director_log import DirectorLog
-from app.models.news import News
+from app.models.news import NEWS_KIND_SIGNAL, News
 from app.models.position import Position
 from app.models.user import User
 from app.schemas.director import (
@@ -484,6 +484,8 @@ async def trigger_event(
     delivered_news = await broadcast_news(news_items, ts=ts, channel_id=channel.id)
 
     # ---- 新闻落库（设计文档 5.2.10）----
+    # ⚠️ 必须把 kind 一并落库：否则“广播等级”与“库里记录”会不一致，
+    #    事后查库看不出哪条当时弹了窗（读接口也是按 kind 分流的）。
     for item in news_items:
         session.add(
             News(
@@ -491,6 +493,7 @@ async def trigger_event(
                 content=str(item.get("content", "")),
                 symbol=item.get("symbol"),
                 source=item.get("source"),
+                kind=str(item.get("kind") or NEWS_KIND_SIGNAL),
                 ts=ts,
             )
         )
@@ -587,6 +590,8 @@ async def manual_pin(
                 content=str(pin_news.get("content", "")),
                 symbol=payload.symbol,
                 source=pin_news.get("source"),
+                # 插针是导演干预，玩家必须知道 → signal
+                kind=str(pin_news.get("kind") or NEWS_KIND_SIGNAL),
                 ts=ts,
             )
         )
@@ -673,10 +678,20 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
         try:
             await broadcast_liquidation(
                 user_id,
-                total_loss=result.total_pnl,
+                # ★ 净盈亏（含手续费）：与巡检路径保持一致（见 tick_task._notify_liquidation）
+                total_loss=money(result.total_pnl - result.total_fee),
                 reason="insert_pin",
                 detail={
                     "closed_count": len(result.closed),
+                    # ★ 强平后的余额（结算后的值）。
+                    #   ⚠️ 本条以前漏了这个字段 —— 而前端弹窗用 `balance_after`
+                    #   显示「强平后余额」。只走导演强平时，那一格永远是空，
+                    #   玩家看不到结算后的余额（只能看到余额被扣了）。
+                    "balance_after": float(result.balance_after),
+                    # ---- 盈亏拆分（与巡检路径同形状）----
+                    "pnl": float(money(result.total_pnl)),
+                    "fee": float(money(result.total_fee)),
+                    "net_pnl": float(money(result.total_pnl - result.total_fee)),
                     "action": result.action.as_dict() if result.action else None,
                     # ★ 同时给扁平字段：WS 载荷里 `action` 是嵌套对象（含 total_assets
                     #   / total_debt 等详情），而前端的通知类型读的是顶层
@@ -809,10 +824,20 @@ async def force_liquidate(
     try:
         await broadcast_liquidation(
             target.id,
-            total_loss=result.total_pnl,
+            # ★ 净盈亏（含手续费）：三条强平路径（巡检 / 插针 / 导演强平）口径必须一致。
+            #   ⚠️ 导演强平是**现场最常用的一条**（弹窗标题显示“导演强平”）。
+            total_loss=money(result.total_pnl - result.total_fee),
             reason=payload.reason,
             detail={
                 "closed_count": closed_count,
+                # ★ 强平后的余额（结算后的值）。前端弹窗用它显示「强平后余额」。
+                #   ⚠️ 以前这一格只在巡检路径给，导演强平时前端拿不到 ——
+                #   现场看到的就是“强平后余额”显示不出来。
+                "balance_after": float(result.balance_after),
+                # ---- 盈亏拆分 ----
+                "pnl": float(money(result.total_pnl)),
+                "fee": float(money(result.total_fee)),
+                "net_pnl": float(money(result.total_pnl - result.total_fee)),
                 "action": result.action.as_dict() if result.action else None,
                 "by_director": True,
                 # 同 insert_pin：扁平字段供前端直接使用（见那里的说明）

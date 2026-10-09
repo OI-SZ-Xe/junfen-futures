@@ -281,7 +281,7 @@ export interface PositionList {
   total_margin: number
   total_unrealized_pnl: number
   balance: number
-  /** 账户权益 = 余额 + 浮动盈亏 */
+  /** 账户权益（净值）= 可用余额 + 占用保证金 + 浮动盈亏 */
   account_equity: number
   /** 保证金率；无持仓时为 null（后端把 Infinity 转成了 null） */
   margin_ratio?: number | null
@@ -431,7 +431,7 @@ export interface ChannelPlayer {
   username?: string | null
   role: ChannelMemberRole
   balance: number
-  /** 账户权益 = 余额 + 浮动盈亏 */
+  /** 账户权益（净值）= 可用余额 + 占用保证金 + 浮动盈亏 */
   equity: number
   unrealized_pnl: number
   margin_used: number

@@ -41,7 +41,7 @@ from app.core.database import session_scope
 from app.core.db_guard import run_db_task
 from app.models.base import EventType
 from app.models.event import ChannelEvent
-from app.models.news import News
+from app.models.news import NEWS_KIND_SIGNAL, News
 from app.services import broadcast, market
 from app.services.engine import (
     EVENT_INTERVALS_S,
@@ -390,6 +390,9 @@ async def _persist_event(
                         content=str(item.get("content", "")),
                         symbol=item.get("symbol"),
                         source=item.get("source", "event"),
+                        # 分级由 generate_news 按事件类型给出（本轮新增）；
+                        # 缺失时跟广播层一样补 'signal'（安全侧，见 news_kind 说明）
+                        kind=str(item.get("kind") or NEWS_KIND_SIGNAL),
                         ts=int(item.get("ts") or ts),
                     )
                 )

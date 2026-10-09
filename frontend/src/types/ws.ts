@@ -109,12 +109,75 @@ export interface WsEventData {
   description: string
 }
 
-/** news：新闻滚动条的一条 */
+/**
+ * news：新闻/公告一条。
+ *
+ * ★ 本轮新增 kind / event_type / direction / sentiment ——
+ *   在此之前后端**只推送 content/symbol/source/ts**，
+ *   前端无法分辨「小测」与「期末」，分级推送（Toast / 弹窗 / 滚动条）做不出来。
+ *   详见 backend/app/services/broadcast.py::broadcast_news 的说明。
+ */
 export interface WsNewsData {
   content: string
   symbol?: string | null
   source?: string | null
   ts?: number | null
+  /**
+   * 分级：signal（影响判断）/ flavor（纯氛围）。
+   *
+   * ⚠️ **缺失或未知一律按 signal 处理**（与后端 models/news.py 的
+   *    server_default 及 engine.news.news_kind 同一取呉）。
+   *    把信号误当氛围会让玩家**不知情地持仓**；反向只是多看一个弹窗。
+   *    因此本字段声明为可选，但消费方必须用 `kindOrDefault()` 取默认值。
+   */
+  kind?: NewsKind
+  /**
+   * 事件类型（quiz / monthly / final / adaptive / black_swan / pin /
+   * announcement / dividend / dividend_deducted）—— 决定 Toast 还是弹窗
+   *
+   * ⚠️ 新增取值时**必须同时**在 `stores/signal.ts` 的 `SIGNAL_SPECS` 里注册，
+   *    否则会落进「未知类型」默认规格（DEV 下只警告一次，不报错）——
+   *    而表现是“能用但用错了方式”，属于 docs/09 那类静默失效。
+   */
+  event_type?: string | null
+  /** 方向：up / down / neutral（后端故意用字符串，避免前端当数字渲染） */
+  direction?: string | null
+  /** 情绪词（从正文里命中），前端可据此上色 */
+  sentiment?: string | null
+
+  // =========================================================================
+  // 分红专用字段（后端 `notify_dividend` 单发，**只有本人能收到**）
+  // =========================================================================
+  /**
+   * 本轮该玩家的**净现金流**：正数 = 钱进，负数 = 钱出。
+   *
+   * ★ 契约：它**永远等于余额的真实变化**（= 收到分红 − 被扣分摊）。
+   *   因此 `event_type` 的正负永远与它一致：
+   *     `amount >= 0` → `dividend`（标题：分红到账）
+   *     `amount < 0`  → `dividend_deducted`（标题：分红分摊）
+   *   前端**不需要自己做减法**就能忠实展示。
+   */
+  amount?: number
+  /** 本轮收到的分红（可能为 0；与 amount 不同，它永远是正数） */
+  received?: number
+  /** 本轮被扣的分摊（仅当确实有扣款时出现） */
+  deducted?: number
+  /** class / pe */
+  scope?: string | null
+}
+
+/** 新闻分级（与后端 schemas/news.py 的 NewsKind 一致） */
+export type NewsKind = 'signal' | 'flavor'
+
+/**
+ * 取 kind，缺失/未知时回退 'signal'。
+ *
+ * ★ 单独抽成函数而不是 `data.kind ?? 'signal'`：
+ *   还要挡住“后端将来加了第三种值”的情况 —— `??` 挡不住它，
+ *   而未知值落到哪个分支必须显式决定（选安全侧）。
+ */
+export function kindOrDefault(kind?: string | null): NewsKind {
+  return kind === 'flavor' ? 'flavor' : 'signal'
 }
 
 /** player_update：本人余额与持仓变化 */
@@ -143,6 +206,18 @@ export interface WsLiquidationData {
   message?: string
   /** 平仓笔数 */
   closed_count?: number
+  /**
+   * 平仓**毛盈亏**（不含手续费）。
+   *
+   * ⚠️ `total_loss` 已是**含手续费的净额**；这两个字段只用于展示拆分。
+   *    不要把 `pnl - fee` 自行相减后当作净额 —— 三个值各自四舍五入后
+   *    可能与 `total_loss` 差 0.01。**净额一律以 total_loss 为准**。
+   */
+  pnl?: number
+  /** 本次强平的手续费合计（平仓那次；开仓时已收过一次） */
+  fee?: number
+  /** 净盈亏（含手续费）= pnl − fee；与 total_loss 同值 */
+  net_pnl?: number
   /**
    * 被强平的持仓明细（含**强平价格**，弹窗要显示）。
    *

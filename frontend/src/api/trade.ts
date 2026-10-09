@@ -177,6 +177,22 @@ export function describeTradeError(error: unknown): string {
       return '杠杆倍数超出允许范围'
     }
 
+    case ERROR_CODES.LIQUIDATION_IMMINENT: {
+      // 「开仓即爆」：钱够，但开完就跌破强平线 —— 属于**确定的亏损**，必须拦住。
+      // 提示里给出具体数字与可行手数，否则玩家只能靠猜。
+      const ratio = num('margin_ratio_after')
+      const threshold = num('maintenance_margin')
+      const maxQty = num('max_quantity')
+      const head =
+        ratio !== null && threshold !== null
+          ? `开仓后保证金率只有 ${(ratio * 100).toFixed(2)}%（强平线 ${(threshold * 100).toFixed(1)}%），该单会被立即强平`
+          : '这一单开仓后会被立即强平'
+      if (maxQty !== null && maxQty >= 1) {
+        return `${head}；按当前价约 ${maxQty} 手以内才安全`
+      }
+      return `${head}；请减少数量或降低杠杆`
+    }
+
     case ERROR_CODES.INVALID_QUANTITY:
       return '数量不合法：最小 1 手，超过 1 手可带小数'
 

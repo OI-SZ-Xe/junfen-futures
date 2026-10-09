@@ -102,11 +102,31 @@ const actionLabel = computed<string | null>(() => {
 /** 是否上天台（true 时本组件只管展示，关闭后由 RooftopScreen 接手） */
 const isRooftop = computed(() => actionCode.value === 'rooftop')
 
-/** 亏损金额（正数展示；后端 total_loss 为负表示亏损） */
+/**
+ * 亏损金额（正数展示；后端 total_loss 为负表示亏损）。
+ *
+ * ★ 后端现在传的是**净盈亏（含手续费）** = 平仓盈亏 − 手续费。
+ *   以前传的是毛盈亏，玩家会疑惑“我明明只亏了 2.95，怎么余额少了更多”。
+ */
 const lossAmount = computed(() => {
   const value = notice.value?.total_loss
   if (typeof value !== 'number' || !Number.isFinite(value)) return null
   return Math.abs(value)
+})
+
+/**
+ * 亏损拆分文本（如「平仓盈亏 −2.16，手续费 0.79」）。
+ *
+ * 两个值都有且至少一个非零时才显示 —— 数据缺失时不编数字（宁可不显示）。
+ */
+const lossBreakdown = computed<string | null>(() => {
+  const data = notice.value
+  if (!data) return null
+  const pnl = data.pnl
+  const fee = data.fee
+  if (typeof pnl !== 'number' || typeof fee !== 'number') return null
+  if (pnl === 0 && fee === 0) return null
+  return `平仓盈亏 ${formatMoney(pnl)}，手续费 ${formatMoney(fee)}`
 })
 
 /** 被强平的持仓明细（含强平价） */
@@ -267,11 +287,15 @@ onBeforeUnmount(() => {
             {{ notice && notice.by_director ? '导演强平' : '强制平仓' }}
           </div>
 
-          <!-- ---------- 大字：亏损金额 ---------- -->
+          <!-- ---------- 大字：亏损金额（净额，含手续费）---------- -->
           <div class="flex flex-col items-baseline gap-1">
-            <div class="text-caption text-white/80">本次亏损</div>
+            <div class="text-caption text-white/80">本次亏损（含手续费）</div>
             <div class="num-mono text-[56px] font-bold leading-none text-white drop-shadow-lg">
               {{ lossAmount === null ? '—' : formatMoney(lossAmount) }}
+            </div>
+            <!-- 拆分：让玩家能自己对上帐（毛盈亏 + 手续费） -->
+            <div v-if="lossBreakdown" class="num-mono text-[11px] text-white/70">
+              {{ lossBreakdown }}
             </div>
           </div>
 

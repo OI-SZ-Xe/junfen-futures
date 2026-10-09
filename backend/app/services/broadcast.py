@@ -41,6 +41,7 @@ __all__ = [
     "broadcast_achievement",
     "notify_trade_result",
     "notify_player_update",
+    "notify_dividend",
     "channels_for_user",
 ]
 
@@ -161,10 +162,24 @@ async def broadcast_news(
     ts: int,
     channel_id: int = GLOBAL_CHANNEL_ID,
 ) -> int:
-    """逐条推送新闻（type=news）。载荷：{content, symbol, source}。
+    """逐条推送新闻（type=news）。
+
+    载荷：`{content, symbol, source, ts, kind, event_type, direction}`。
 
     逐条推而不是打包成一条：前端新闻滚动条是「一条一条往上滚」，
     打包会逼前端自己拆，且滚动动画不好做。
+
+    ★ 本轮新增 kind / event_type / direction 三个字段 ——
+      在此之前**只转发 content/symbol/source/ts**，于是：
+        · `generate_news()` 已经算好的 `kind`、`event_type`、`direction`、`sentiment`
+          在广播环节被静默丢掉；
+        · 前端拿不到 event_type，就无法分辨「小测」（Toast）与「期末」（弹窗），
+          分级推送根本做不出来。
+      这类“中间层不转发上游已经算好的字段”很难发现：
+      上游有、前端要、但中间那层没写 —— 两端各自的单测都是绿的。
+
+    ⚠️ 缺失 kind 时**补 'signal'**，不补 'flavor'：与 models/news.py 的
+       server_default 及 engine.news.news_kind 保持同一个安全取向（见那两处说明）。
     """
     total = 0
     for item in news_items:
@@ -175,6 +190,11 @@ async def broadcast_news(
                 "symbol": item.get("symbol"),
                 "source": item.get("source"),
                 "ts": to_jsonable(item.get("ts", ts)),
+                # ---- 分级与分类（前端据此决定弹窗 / Toast / 滚动条）----
+                "kind": str(item.get("kind") or "signal"),
+                "event_type": item.get("event_type"),
+                "direction": item.get("direction"),
+                "sentiment": item.get("sentiment"),
             },
             channel_id=channel_id,
             timestamp=ts,
@@ -295,6 +315,82 @@ async def notify_trade_result(
         payload.update(to_jsonable(dict(extra)))
     message = build_message(WsMessageType.TRADE_RESULT, payload, channel_id=GLOBAL_CHANNEL_ID)
     return await _safe_broadcast("trade_result", manager.send_to_user(user_id, message))
+
+
+async def notify_dividend(
+    user_id: int,
+    *,
+    content: str,
+    amount: Any,
+    scope: str,
+    deducted: Any = None,
+    received: Any = None,
+    ts: Optional[int] = None,
+    event_type: str = "dividend",
+) -> int:
+    """把一条「分红相关的个人通知」推给**单个玩家**（type=news，kind=signal）。
+
+    :param user_id:  接收人
+    :param content:  面向玩家的一行文案（**含金额**）
+    :param amount:   本条通知对应的**现金流方向**：正数=收到，负数=被扣（见下）
+    :param scope:    class / pe（便于前端/日志区分）
+    :param deducted: 同一轮里从该玩家扣走的金额（无则 None）
+    :param received: 同一轮里该玩家收到的分红（无则 None）
+                     ★ 与 `deducted` 一起给出，是为了让「收到 / 被扣 / 净额」
+                       三个数都能**结构化**拿到 —— 否则将来做“分红明细”页的人
+                       只能去**正则解析中文文案**（一改文案就静默失效）。
+    :param ts:       epoch 毫秒
+    :param event_type: 分级用的分类。默认 `dividend`（到账）；
+                      **分红分摊（被扣款）用 `dividend_deducted`**（见下）
+    :return: 入队成功的连接数
+
+    ★★ 为什么必须**单发**（`send_to_user`）而不能用 `broadcast_news`：
+      分红金额按**每个人自己的持仓市值**算，人人不同。
+      广播会让所有人看到别人的金额（既泄露隐私，也会让人以为那是自己的）。
+
+    ★ 为什么复用 `news` 类型而不新增一个消息类型：
+      前端已经按 `kind` / `event_type` 做了分级（`stores/signal.ts` 的
+      `SIGNAL_SPECS.dividend` → Toast 3 秒）。新增类型要同时改协议文档、
+      后端、前端、契约测试四处，而收益为零。
+
+    ★★ 两个 `event_type` 的区别（**不能合并成一个**，A118）：
+      | event_type | 谁收到 | 标题 | amount |
+      |:--|:--|:--|:--|
+      | `dividend` | 拿到分红的持仓者 | 分红到账 | **正数** |
+      | `dividend_deducted` | **只被扣钱、没拿分红**的浮亏者 | 分红分摊 | **负数** |
+      为什么不能合成一个：若被扣款的玩家也收到标题写着「分红到账」的 Toast，
+      而 amount 是负的，那是**自相矛盾的提示**（他会以为系统出 bug 了）。
+
+    ★ `amount` 的**符号就是现金流方向**（正=钱进、负=钱出）：
+      这样前端不用管 `event_type` 就能直接着色/判断方向。
+
+    ⚠️ `content` 里**可以**出现数字（金额）—— 与 `engine/news.py` 的
+      「新闻不得含数字」不矛盾：那条规则是为了不泄露**导演的暗牌幅度**，
+      而这里是玩家**自己的钱**，不说清楚反而会让人怀疑“钱怎么变了”。
+    """
+    payload: Dict[str, Any] = {
+        "content": str(content),
+        # 分红可能命中多个班级品种，故不填单个 symbol；
+        # 前端 Toast 会把 content 整体展示，不会因缺 symbol 而显示空白。
+        "symbol": None,
+        "source": "system",
+        "ts": to_jsonable(ts if ts is not None else now_ms()),
+        # ---- 分级与分类（前端据此决定用 Toast 还是弹窗）----
+        "kind": "signal",
+        "event_type": str(event_type),
+        "direction": None,
+        "sentiment": None,
+        # ---- 结构化字段（便于前端将来做“分红明细”页，不用解析文案）----
+        "amount": to_jsonable(amount),
+        "scope": str(scope),
+    }
+    if deducted is not None:
+        payload["deducted"] = to_jsonable(deducted)
+    if received is not None:
+        payload["received"] = to_jsonable(received)
+
+    message = build_message(WsMessageType.NEWS, payload, channel_id=GLOBAL_CHANNEL_ID)
+    return await _safe_broadcast(str(event_type), manager.send_to_user(user_id, message))
 
 
 async def notify_player_update(

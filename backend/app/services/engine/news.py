@@ -33,11 +33,63 @@ from app.services.engine.symbols import SYMBOLS, get_name
 __all__ = [
     "NEWS_SOURCES",
     "SENTIMENT_WORDS",
+    "SIGNAL_EVENT_TYPES",
+    "FLAVOR_EVENT_TYPES",
+    "news_kind",
     "generate_news",
     "generate_pin_news",
     "render_template",
     "assert_templates_clean",
 ]
+
+
+# ===========================================================================
+# 信号分级（kind）
+# ---------------------------------------------------------------------------
+# 【为什么要分级】
+#   并不是每一条新闻都值得打断玩家。影响判断的消息（事件/插针/公告）
+#   必须让玩家看到 —— 否则他会在毫不知情的情况下继续持仓；
+#   而“食堂菜价”“门卫室煎饼摊”这类纯氛围内容只要滚过去就行。
+#   把两者混在一起要么“弹窗满天飞”，要么“重要事件被淹没在花边里”。
+#
+# 【关键取向：未知一律当 signal】
+#   下方的 news_kind() 对**任何不认识的 event_type 都返回 signal**。
+#   因为两种误判的代价不对称：
+#     · 把信号当氛围 → 玩家没看到事件，弹窗没了，**不知情地持仓**（危险）
+#     · 把氛围当信号 → 多看一个 Toast（只是烦，不影响判断）
+#   所以默认值选安全的那一侧（与 models/news.py 的 server_default 一致）。
+#
+# 【当前实际取值】
+#   引擎生成的新闻全部来自事件/插针 → 目前**全是 signal**。
+#   flavor 留给“环境新闻”（现由前端本地循环生成，不经过后端）。
+#   保留 FLAVOR_EVENT_TYPES 而不是直接返回常量，是为了：
+#     · 让“以后导演可以发一条氛围新闻”有一个明确的接入点；
+#     · 让测试可以断言“未知 type → signal”这个取舍本身。
+# ===========================================================================
+
+#: 这些事件类型的新闻属于「信号」：影响判断，前端必须弹出来
+SIGNAL_EVENT_TYPES: frozenset = frozenset(
+    {"quiz", "monthly", "final", "adaptive", "black_swan", "pin", "dividend"}
+)
+
+#: 这些事件类型的新闻属于「氛围」：只需滚动播报
+FLAVOR_EVENT_TYPES: frozenset = frozenset({"flavor", "ambient"})
+
+
+def news_kind(event_type: Optional[str]) -> str:
+    """把事件类型映射为新闻分级（signal / flavor）。
+
+    ★ **未知或缺失的 event_type 一律返回 'signal'** —— 见上方【关键取向】。
+      不要改成“未知则 flavor”：那会让后端将来新增一种事件时，
+      玩家默认看不到它，而且**不会报任何错**。
+
+    :param event_type: 事件类型（quiz / monthly / final / adaptive / black_swan /
+                       pin / dividend / flavor …），可为 None
+    :return: 'signal' 或 'flavor'
+    """
+    if event_type is not None and event_type in FLAVOR_EVENT_TYPES:
+        return "flavor"
+    return "signal"
 
 # ===========================================================================
 # 来源词库（文字版 5.3 明确点名的五个）
@@ -202,6 +254,8 @@ def generate_news(
             "symbol": symbol,
             "source": source,
             "event_type": event_type,
+            # 信号分级：由事件类型决定（见 news_kind 的说明）
+            "kind": news_kind(event_type),
             # 方向用字符串表达，避免前端把它当数字渲染
             "direction": "up" if (direction or 0) > 0 else ("down" if (direction or 0) < 0 else "neutral"),
             # 情绪词：从正文中命中的情绪词里取一个，前端可据此上色
@@ -248,6 +302,8 @@ def generate_pin_news(
         "symbol": symbol,
         "source": used_source,
         "event_type": "pin",
+        # 插针是导演手动干预，玩家必须知道 → 固定为 signal
+        "kind": news_kind("pin"),
         "direction": "up" if direction > 0 else ("down" if direction < 0 else "neutral"),
         "sentiment": _detect_sentiment(content),
     }

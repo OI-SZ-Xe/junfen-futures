@@ -39,8 +39,13 @@ import { getAccessToken } from '@/utils/storage'
 import { useMarketStore } from '@/stores/market'
 import { usePositionStore } from '@/stores/position'
 import { useAchievementStore } from '@/stores/achievement'
+import { useSignalStore } from '@/stores/signal'
 import { useUserStore } from '@/stores/user'
+// kindOrDefault：把「缺失/未知的 kind」统一成安全侧取值（signal）——
+// 不直接用 ?? 是为了挡住后端将来新增第三种值的情况（见其定义处说明）。
+import { kindOrDefault } from '@/types/ws'
 import type {
+  NewsKind,
   WsAchievementData,
   WsAnnouncementData,
   WsEventData,
@@ -59,8 +64,15 @@ export interface NewsItem extends WsNewsData {
   id: number
   /** 收到时间（毫秒） */
   receivedAt: number
-  /** 来源：news 或 announcement（导演公告也走滚动条） */
-  kind: 'news' | 'announcement'
+  /**
+   * 分级（来自后端）。
+   *
+   * ⚠️ 本字段以前是本地造的 `'news' | 'announcement'`（不看后端）——
+   *    那种写法在本轮失效：后端现在下发的就是 signal / flavor，
+   *    必须与契约同名；且未提供时按 signal 处理（见 kindOrDefault）。
+   *    继续写 'news' 会与 WsNewsData 的 kind 类型冲突（TS 会报错，属好事）。
+   */
+  kind: NewsKind
 }
 
 /** 最近一次事件（用于顶部短暂高亮） */
@@ -96,6 +108,21 @@ export const useGameStore = defineStore('game', () => {
    * 我们只关心它的「引用」与手动维护的 state，不关心其内部字段。
    */
   const client = shallowRef<WSClient | null>(null)
+
+/**
+ * 客户端「代号」：每次新建/拆除客户端时自增。
+ *
+ * 作用：识别**陈旧客户端的晚到回调**。
+ *   socket 的关闭是异步的，被替换掉的客户端仍可能吐出状态事件；
+ *   若不加区分地写入 store，就会出现「已经连上了却显示未连接」。
+ *   回调里比对 `epoch !== clientEpoch` 即可丢弁。
+ *
+ * ⚠️ 与 WSClient 内部的「陈旧 socket 守卫」是**两层不同的防护**：
+ *   内层管「一条 socket 被替换」（防止多建连接、防止 null 掉新 socket）；
+ *   外层（本变量）管「一个 WSClient 实例被替换」（防止旧实例污染 store 状态）。
+ *   两者缺一不可：内层保连接数正确，外层保界面状态正确。
+ */
+let clientEpoch = 0
 
   /** 连接状态（供 UI 显示「行情中断」等） */
   const connectionState = ref<WsState>('idle')
@@ -258,13 +285,60 @@ export const useGameStore = defineStore('game', () => {
     news.value = [entry, ...news.value].slice(0, MAX_NEWS_ITEMS)
   }
 
+  /**
+   * 处理一条 news 消息（**分流点**）。
+   *
+   * ★ 本轮改成按 `kind` 分流（需求：按信号强度分级推送）：
+   *     · flavor → 进底部滚动条（氛围，错过也无所谓）
+   *     · signal → 交给 signal store（Toast / 全屏弹窗），**不进滚动条**
+   *
+   *   为什么 signal 不能也进滚动条：若重要事件同时“弹窗 + 滚过一条”，
+   *   玩家关掉弹窗后会在滚动条里再看到一次，像是又发生了一次。
+   *   两个渠道只应有一个负责「通知」，另一个负责「气氛」。
+   *
+   * ⚠️ kind 缺失/未知时按 **signal**（安全侧，见 types/ws.ts 的 kindOrDefault）。
+   */
   function handleNews(data: WsNewsData): void {
-    pushNews({ ...data, kind: 'news' })
+    if (kindOrDefault(data.kind) === 'flavor') {
+      pushNews({ ...data, kind: 'flavor' })
+      return
+    }
+
+    // signal：交给 signal store —— 它是**唯一消费者**（避免同一条弹两次）
+    useSignalStore().pushSignalNews(data, activeEventMagnitudeFor(data.event_type))
   }
 
+  /**
+   * 取当前事件幅度（%）供弹窗展示。
+   *
+   * ★ 为什么要从 `event` 消息里拿而不是从 news 里拿：
+   *   news 载荷里**本来就没有**幅度 —— 这是刻意的
+   *   （设计文档 5.3：新闻不得暴露具体数字，否则玩家能算出该不该加仓）。
+   *   而 `event` 消息（broadcast_event）确实带着 magnitude，且早已在推送 ——
+   *   所以弹窗展示它**没有泄露任何新信息**。
+   *
+   * ⚠️ 必须校验 event_type 匹配且足够新：
+   *   若拿的是上一个事件的幅度，玩家会看到一个**完全错误**的百分比。
+   *   宁可不显示（返回 null，弹窗隐藏该行），也不要显示错的。
+   */
+  function activeEventMagnitudeFor(eventType?: string | null): number | null {
+    const event = activeEvent.value
+    if (!event || !eventType) return null
+    if (event.event_type !== eventType) return null
+    // 事件高亮的存活窗口即时效窗口（见 EVENT_HIGHLIGHT_MS）
+    if (nowMs() - event.at > EVENT_HIGHLIGHT_MS) return null
+    return typeof event.magnitude === 'number' ? event.magnitude : null
+  }
+
+  /**
+   * 处理导演公告（`announcement`）。
+   *
+   * ★ 本轮变更：不再进滚动条，改走 **signal store 的全屏弹窗**。
+   *   理由：公告是导演主动要对所有人说的话（“这轮要搞事了”），
+   *   滚过去没看见就等于没说 —— 它的意图与“氛围新闻”完全不同。
+   */
   function handleAnnouncement(data: WsAnnouncementData): void {
-    // 导演公告也进滚动条（它本质上就是一条「重要新闻」），但标注来源以便区别样式
-    pushNews({ content: data.content, symbol: null, source: '导演公告', ts: null, kind: 'announcement' })
+    useSignalStore().pushAnnouncement(data.content)
   }
 
   function handlePlayerUpdate(data: WsPlayerUpdateData): void {
@@ -342,6 +416,18 @@ export const useGameStore = defineStore('game', () => {
     //   无条件调 connect()，不拦的话它们会把连接又建回来）。
     if (suspended.value) return
 
+    // ★ 幂等守卫（两层）：
+    //   ① client 已存在 → 只调它的 connect()（WSClient 内部还有
+    //      “已有 OPEN/CONNECTING 的 socket 就直接返回”的守卫）——
+    //      因此**多次调用不会多建连接**。
+    //   ② client 不存在 → 下面才新建。
+    //
+    //   ⚠️ 这里之所以**不需要**额外的“模块级 connecting 标志”：
+    //     本函数与新建过程全是同步的（赋值 client.value 在同一次调用里完成），
+    //     JS 单线程下不存在“两次调用交错到赋值之前”的窗口。
+    //     真正会造成重复建连的是**异步的旧 socket 回调**（已在本轮修复：
+    //     WSClient 的陈旧 socket 守卫 + dispose 移出 online 监听），
+    //     而不是 connect() 自身的重入 —— 那类问题加标志位也盖不住。
     if (client.value) {
       client.value.connect()
       // 幂等：已连接时 connect() 是空操作，这里同步一次身份标记也无害
@@ -357,8 +443,15 @@ export const useGameStore = defineStore('game', () => {
       debug: import.meta.env.DEV,
     })
 
+    // ★ 客户端代号守卫：状态回调只在“自己仍是最新客户端”时写入 store。
+    //   否则被替换掉的旧客户端一旦晚到一次状态回调，
+    //   就会把 store 的“已连接”改回“未连接”（界面报行情中断，实际好着呢，
+    //   而且这种错乱很难复现）。
+    const epoch = ++clientEpoch
+
     // ---- 状态订阅：统一写入 store，UI 只读 store ----
     ws.onStateChange((event) => {
+      if (epoch !== clientEpoch) return // 陈旧客户端：忽略它的状态变更
       connectionState.value = event.state
       connectionMessage.value = event.message
       lastCloseCode.value = event.code
@@ -427,14 +520,33 @@ export const useGameStore = defineStore('game', () => {
     reconnect()
   }
 
-  /** 断开（登出时调用；主动断开后不会再自动重连） */
+  /** 断开（登出/让出时调用；主动断开后不会再自动重连） */
   function disconnect(): void {
-    client.value?.close('用户登出')
-    client.value = null
+    teardownClient('用户登出')
     connectionState.value = 'idle'
     connectionMessage.value = '未连接'
     // 断开后与任何身份都无关；syncAuth() 会按当前令牌重新建立连接
     anonymous.value = !getAccessToken()
+  }
+
+  /**
+   * 拆除当前客户端（替换/登出/让出的**唯一**收敛点）。
+   *
+   * ★ 为什么必须收敛到一处：
+   *   以前 disconnect() 与 suspend() 各写一遍「close + 置 null」，
+   *   而两处都**只 close 没有 dispose** → window 上的 online/offline 监听泄漏 →
+   *   被弃用的客户端在网络恢复时自己重连 → 同一令牌两条连接 → **4009**。
+   *   收敛后只有一个地方需要保证“拆干净”，以后新增拆连接场景也不会漏。
+   *
+   * ★ 代号自增的作用：让已拆掉的客户端**立刻失效**，
+   *   即使它还有回调在路上也不会再写 store（见 connect 里的 epoch 检查）。
+   */
+  function teardownClient(reason: string): void {
+    const stale = client.value
+    client.value = null
+    clientEpoch += 1
+    // dispose（而不是 close）：额外移除 online/offline 全局监听
+    stale?.dispose(reason)
   }
 
   /** 强制重连（用户点「重新连接」或令牌刷新成功后） */
@@ -465,8 +577,8 @@ export const useGameStore = defineStore('game', () => {
     suspended.value = true
     // 断开全局连接（不再自动重连），并清掉 Mode A 的行情与 K 线缓存 ——
     // 残留的 Mode A 历史会被 K 线图当成频道历史画出来（见 market.historyEnabled）。
-    client.value?.close('进入频道，行情源切换')
-    client.value = null
+    // ⚠️ 走 teardownClient（含 dispose），不能用 close —— 否则监听泄漏。
+    teardownClient('进入频道，行情源切换')
     connectionState.value = 'idle'
     connectionMessage.value = '未连接（频道模式）'
     resetPrices()
@@ -524,6 +636,9 @@ export const useGameStore = defineStore('game', () => {
     usePositionStore().reset()
     // 成就与 toast 队列同样清（否则排队中的上一个人的成就会弹给下一个人）
     useAchievementStore().reset()
+    // 信号通知（Toast / 弹窗）也必须清 —— 否则上一个人的事件
+    // 会在新账号登录后突然弹出来（尤其是全屏弹窗，看起来像出了事）。
+    useSignalStore().reset()
   }
 
   return {

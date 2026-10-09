@@ -122,7 +122,7 @@
 | `snapshot` | `prices`（首屏完整行情） | 连接后紧跟 `connected` |
 | `tick` | `prices: {symbol: price}`、`event_tag` | tick 任务（每 500ms） |
 | `event` | `event_type` / `symbols` / `magnitude` / `description` | 事件任务 |
-| `news` | `content` / `symbol` / `source` / `ts` | 事件任务、导演公告 |
+| `news` | `content` / `symbol` / `source` / `ts` / **`kind`** / **`event_type`** / **`direction`** / **`sentiment`** | 事件任务、导演公告、**分红到账**（单发） |
 | `player_update` | `user_id` / `balance` / `positions` | 余额或持仓变化时 |
 | `liquidation` | **见下方单独说明** | 强平巡检、导演强平 |
 | `announcement` | `content` | 导演广播 |
@@ -133,6 +133,75 @@
 | `subscribed` | `channel_id` / `topics` | 订阅确认 |
 | `pong` | `server_time_ms` | 回应客户端 `ping` |
 | `error` | `code` / `message` | 非致命错误（**不关连接**） |
+
+> **`news` 的 `kind`（信号分级，本输新增）**
+> 前端据此决定呈现方式，**不靠猜事件名**：
+>
+> | kind | 含义 | 前端呈现 |
+> |:--|:--|:--|
+> | `signal` | 影响判断（事件 / 插针 / 公告 / 分红） | Toast 或全屏弹窗 |
+> | `flavor` | 纯氛围（校园花边，不影响任何数值） | 底部滚动条 |
+>
+> ⚠️ **缺省与未知值一律按 `signal` 处理**（与 `models/news.py` 的
+> `server_default`、`engine.news.news_kind` 同一取呉）：
+> 把信号误当氛围会让玩家**不知情地持仓**；反向只是多看一个弹窗。
+>
+> ★ 具体弹 Toast 还是弹窗由 **`event_type`** 决定（小测/月考核 Token，
+> 期末/适应性/黑天鹅/插针/公告弹窗）——映射在前端 `stores/signal.ts`
+> 的 `SIGNAL_SPECS` 里，未配映射的类型会走默认 Toast 并在 DEV 下打警告。
+>
+> ⚠️ `magnitude`（幅度）**不在 news 里** —— 它只在 `event` 消息中，
+> 这是刻意的（设计文档 5.3：新闻不得暴露具体数字）。
+> 弹窗要显示涨跌幅时，从 `event` 消息取并与 `event_type` 校对，
+> 取不到就**不显示**（宁可不显示，不编数字）。
+>
+> **`news` 既会广播、也会单发**（A116/A118）：
+>
+> | 来源 | 范围 | 用途 |
+> |:--|:--|:--|
+> | 事件 / 插针 / 公告 | 频道（或全局广播） | 所有人都该看到的市场消息 |
+> | **分红到账**（`event_type='dividend'`） | **`send_to_user`（只发给本人）** | 个人金额，不能给别人看到 |
+> | **分红分摊**（`event_type='dividend_deducted'`） | **`send_to_user`（只发给本人）** | 被扣钱的人也要知道钱去哪了 |
+>
+> ### ★ `event_type` 取值表
+>
+> | event_type | 含义 | 默认表现 | 金额字段 |
+> |:--|:--|:--|:--|
+> | `quiz` | 小测 | Toast 3s | — |
+> | `monthly` | 月考 | Toast 4s + 轻震 | — |
+> | `final` / `adaptive` | 期末 / 适应性 | 全屏弹窗 | — |
+> | `black_swan` | 黑天鹅 | 全屏弹窗 + 红闪 + 震动 | — |
+> | `pin` | 导演插针 | 全屏弹窗 | — |
+> | `announcement` | 导演公告 | 全屏弹窗 | — |
+> | `dividend` | 分红到账 | Toast 3s | `amount >= 0` |
+> | `dividend_deducted` | 分红分摊（净额为负） | Toast 3s | `amount < 0` |
+>
+> ⚠️ **新增取值时必须同时改三处**：后端发送处、
+> `frontend/src/stores/signal.ts` 的 `SIGNAL_SPECS`、本表。
+> 漏掉 `SIGNAL_SPECS` 不会报错 —— 前端会落到「未知类型」默认规格（DEV 下只警告一次），
+> 表现是“能用但用错了方式”（属于 `docs/09` 那类静默失效）。
+>
+> ### ★★ 分红类消息的 `amount` 契约（本节最容易做错）
+>
+> 分红类消息额外携带 `amount` / `received` / `deducted` / `scope`：
+>
+> ```
+> amount = received − deducted     ← 等于该玩家本轮**余额的真实变化**
+> ```
+>
+> · `amount > 0` → `event_type='dividend'`（标题「分红到账」）
+> · `amount < 0` → `event_type='dividend_deducted'`（标题「分红分摊」）
+>
+> ★ 为什么要跟**净额**走而不得只看“收到多少”：
+>   一个玩家可能**同时**持有班级（吃分红）与浮亏仓（被扣分摊），
+>   而扣款额可以直接超过他的分红（他的余额是**减少**的）。
+>   若这时还发「分红到账 +50」，玩家会看到**标题说到账、数字说 +50、
+>   而余额少了 25** —— 同一个屏幕三个信号互相矛盾。
+>
+> 前端**不需要自己做减法**：直接拿 `amount` 显示，符号就是方向。
+> 若要做明细页，`received` / `deducted` 也都在（不用去正则解析中文文案）。
+> 每人**每轮最多一条**（既收又扣的人不会收到两条）。
+
 
 ### 客户端 → 服务端（1）
 
@@ -145,18 +214,24 @@
 
 | 字段 | 说明 |
 |:--|:--|
-| `user_id` / `total_loss` / `reason` | 基础（文档定义） |
-| `balance_after` / `closed_count` / `is_insolvent` | 强平后状态 |
+| `user_id` / `total_loss` / `reason` | 基础（文档定义）。⭐ `total_loss` 现在是**净盈亏（含手续费）** = 平仓盈亏 − 手续费 |
+| `balance_after` / `closed_count` / `is_insolvent` | 强平后状态（`balance_after` 是**结算后**的值） |
+| `pnl` / `fee` / `net_pnl` | 盈亏拆分（毛盈亏 / 手续费 / 净额），弹窗展示用 |
 | `closed[]` | 每笔被平持仓：`symbol` / `side` / `quantity` / `close_price` / `open_price` / `pnl` |
 | `action_code` / `action_label` | **去向**：`buji` / `stay` / `rooftop` |
 | `action` | 嵌套对象形式（与上面两个字段并存，历史原因） |
 | `by_director` | 是否由导演手动强平 |
 
-> **⚠️ 这里曾经有一个缺口，值得记一笔**（`docs/08` **A47**）：
-> **自动强平**（tick 巡检）以前只传 `user_id`，把 `result.action`（去向）
-> 与 `result.closed`（**含强平价**）全丢了 —— 于是最常见的那条路径
-> 前端拿不到去向，「上天台」画面**永远出不来**，强平价**永远显示「—」**。
-> 已修（`LiquidationNotice` 把三者带出来）。若你发现某条路径缺字段，先查这里。
+> **⚠️ 这里曾经有两个缺口，值得记一笔**（`docs/08` **A47** / **A109**）：
+> 1. **自动强平**（tick 巡检）以前只传 `user_id`，把 `result.action`（去向）
+>    与 `result.closed`（**含强平价**）全丢了 —— 于是最常见的那条路径
+>    前端拿不到去向，「上天台」画面**永远出不来**，强平价**永远显示「—」**。
+> 2. **三条路径的字段不一致**：`balance_after` 与盈亏拆分只在巡检路径给，
+>    **导演强平**（现场最常用的一条）没给 —— 弹窗的「强平后余额」就一直是空的；
+>    而且 `total_loss` 当初传的是**毛盈亏**，不包含手续费。
+>    现已三条路径（巡检 / 插针 / 导演强平）**统一口径**。
+>
+> ⭐ **净额一律以 `total_loss` 为准**：`pnl − fee` 自行相减可能因各自四舍五入差 0.01。
 
 ### DROPPABLE_TYPES：只有 `tick` 可以丢
 

@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.logging import get_logger
 from app.models.base import RooftopReason, SettlementReason
 from app.models.position import Position
 from app.models.rooftop import RooftopRecord
@@ -68,9 +69,12 @@ from app.services.position import (
     maintenance_margin,
     money,
     open_only,
+    risk_snapshot,
     unrealized_pnl,
 )
 from app.services.trade import get_active_loan
+
+logger = get_logger(__name__)
 
 __all__ = [
     "AFTER_LIQUIDATION_LABELS",
@@ -213,6 +217,18 @@ async def liquidate(
     open_positions = open_only(positions)
     ratio_before = calc_margin_ratio(user, open_positions) if open_positions else Decimal("Infinity")
 
+    # ★ 强平前风险快照日志。
+    #   这是排查保证金率类问题最有用的一条 —— 它把
+    #   「强平判定当时实际看到的四个数」一次性固定下来。
+    #   没有它时只能从结果反推（本轮 P0 就是靠人工反推才定位到的）。
+    logger.warning(
+        "强平开始 user=%s 门槛(margin_ratio<=%s) 快照ratio=%s | %s",
+        user.id,
+        maintenance_margin(),
+        ratio_before,
+        risk_snapshot(user, open_positions),
+    )
+
     result = LiquidationResult(
         triggered=True,
         margin_ratio_before=ratio_before,
@@ -221,6 +237,14 @@ async def liquidate(
     )
 
     # ---- 2. 逐个强平 ----
+    #
+    # ★ 这里**故意不做单笔隔离**（与 tick 的强平**通知**循环恰好相反）：
+    #   本循环所做的修改共享**同一个事务**（本函数只 flush、不 commit）。
+    #   若某一笔平仓抛异常却又被吞掉、继续平下一笔，
+    #   就会出现「已经平了一半、但保证金率仍按全量算」的中间态 ——
+    #   那种状态下余额与持仓对不上，比直接整个操作失败更难收拾。
+    #   因此正确行为是**让异常向上抛**，由调用方回滚整笔事务。
+    #   （通知循环不存在这个问题：发通知不改任何账目，所以它就应该隔笔隔离。）
     ordered = sort_by_loss_desc(open_positions)
     for position in ordered:
         # 双重保险：前面几笔平仓有可能已经把这笔平掉（本实现一仓只平一次，防御性判断）
@@ -266,6 +290,21 @@ async def finalize_liquidation(
     )
     result.total_pnl = money(sum((item.pnl for item in result.closed), Decimal("0")))
     result.total_fee = money(sum((item.fee for item in result.closed), Decimal("0")))
+
+    # ★ 强平后风险快照日志。
+    #   注意打的是**剩余持仓**的状态 —— 若还有剩余持仓而 ratio 未回升，
+    #   说明“恢复即停”的判定可能有偏差，日志里一眼能看出来。
+    #   ⚠️ 剩余为空时 margin_ratio 会是 None（Infinity 不进日志），这是正常的。
+    logger.warning(
+        "强平完成 user=%s 平仓 %s 笔 剩余 %s 笔 已实现盈亏=%s 手续费=%s 平仓后余额=%s | %s",
+        user.id,
+        len(result.closed),
+        len(remaining),
+        result.total_pnl,
+        result.total_fee,
+        result.balance_after,
+        risk_snapshot(user, remaining),
+    )
 
     # ---- 爆仓后去向（设计文档 9.2，决策 #3 已确认以此为准）----
     action = await handle_after_liquidation(session, user)

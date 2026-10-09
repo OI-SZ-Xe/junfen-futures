@@ -8,9 +8,15 @@
 # - margin = 开仓时占用的保证金 = 价格 × 数量 ÷ 杠杆（设计文档 8.1）。
 # - 盈亏与保证金率都是**实时计算**的，不落库：
 #     pnl            = (当前价 - 开仓价) × 数量   （long）
-#     account_equity = balance + Σ 浮动盈亏
+#     account_equity = 余额 + Σ 占用保证金 + Σ 浮动盈亏   ← **净值**
 #     margin_ratio   = (account_equity - Σ margin) ÷ Σ margin
 #   爆仓条件：margin_ratio ≤ 0.5%（settings.MAINTENANCE_MARGIN）。
+#
+# ⚠️ account_equity 里的「+ Σ 占用保证金」不是多余的：开仓时保证金
+#    已被从余额里扣掉（见 services/trade.place_order），所以
+#    `balance` 是**可用资金**、不是总资产。若漏加这一项，公式就变成
+#    “减两次保证金”→ 一开仓就爆仓（本项目历史上发生过的 P0）。
+#    详见 services/position.account_equity 的长注释。
 # - 本表没有 created_at，只有 opened_at（与 DDL 一致），故不继承 CreatedAtMixin。
 
 from __future__ import annotations

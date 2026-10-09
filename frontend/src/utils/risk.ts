@@ -6,10 +6,14 @@
  *
  *   后端的爆仓判定是**账户级**的（services/position.py）：
  *
- *     equity     = 余额 + Σ 全部持仓浮盈
+ *     equity     = 可用余额 + Σ 占用保证金 + Σ 浮盈   （**净值**）
  *     total_margin = Σ 全部持仓占用保证金
  *     margin_ratio = (equity − total_margin) ÷ total_margin
  *     爆仓条件     = margin_ratio ≤ maintenance_margin（0.5%）
+ *
+ *   ⚠️ equity 里的「+ Σ 占用保证金」非常关键：开仓时保证金已从余额扣掉（冻结），
+ *      所以 `balance` 是**可用资金**。漏加这一项就会把保证金减两次，
+ *      导致保证金率变负、**一开仓就爆仓**（历史 P0）。
  *
  *   ⚠️ 注意第 3 行：**分子里减的是全部保证金**，不是单笔的。
  *      也就是说「一笔持仓自己的强平价」在后端根本不存在 ——
@@ -25,12 +29,12 @@
  *
  *   公式推导（单笔持仓）：
  *     爆仓边界：equity = margin × (1 + mm)
- *     而 equity = balance + pnl，margin 与价格无关（开仓时就定死了）
- *     ⇒ balance + pnl = margin × (1 + mm)
+ *     而 equity = balance + margin + pnl，margin 与价格无关（开仓时就定死了）
+ *     ⇒ balance + pnl = margin × mm
  *       · 做多：pnl = (P − entry) × qty
- *         ⇒ P = entry + (margin × (1 + mm) − balance) ÷ qty
+ *         ⇒ P = entry + (margin × mm − balance) ÷ qty
  *       · 做空：pnl = (entry − P) × qty
- *         ⇒ P = entry − (margin × (1 + mm) − balance) ÷ qty
+ *         ⇒ P = entry − (margin × mm − balance) ÷ qty
  *
  *   公式与后端 `unrealized_pnl` / `margin_ratio` 逐项对应，
  *   若后端改了 margin_ratio 的定义，这里必须同步改（否则显示的是错的）。
@@ -135,9 +139,9 @@ export function riskColor(level: RiskLevel): string {
  * 估算**账户强平价**（仅当账户里恰好只有一笔未平仓持仓时有意义）。
  *
  * :param positions 全部未平仓持仓
- * :param balance   账户余额（注意：不是权益）
+ * :param balance   账户**可用余额**（注意：不是权益；已扣除保证金）
  * :param maintenanceMargin 爆仓线（来自 /api/trade/rules，默认 0.005）
- * :return 强平价格；**多笔持仓 / 无持仓 / 参数不全时返回 null**
+ * :return 强平价；**多笔持仓 / 无持仓 / 参数不全时返回 null**
  *
  * ⚠️ 为什么多笔持仓返回 null 而不是「取最危险的那笔」：
  *    后端是账户整体强平，且各品种价格独立变动，
@@ -171,17 +175,17 @@ export function estimateAccountLiquidationPrice(
     return null
   }
 
-  // 爆仓边界：balance + pnl = margin × (1 + mm)
-  const threshold = margin * (1 + maintenanceMargin)
+  // 爆仓边界：balance + pnl = margin × mm（推导见文件头）
+  const thresholdPnl = margin * maintenanceMargin - balance
 
   if (position.side === 'long') {
-    // P = entry + (threshold − balance) ÷ qty
-    const price = entry + (threshold - balance) / qty
+    // P = entry + (margin×mm − balance) ÷ qty
+    const price = entry + thresholdPnl / qty
     return price > 0 ? price : null
   }
 
-  // 做空：P = entry − (threshold − balance) ÷ qty
-  const price = entry - (threshold - balance) / qty
+  // 做空：P = entry − (margin×mm − balance) ÷ qty
+  const price = entry - thresholdPnl / qty
   return price > 0 ? price : null
 }
 

@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "check:css": "node scripts/check-css-vars.mjs",
+    "test:ws": "node scripts/test-ws-4009.mjs",
     "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
     "format:check": "prettier --check \"src/**/*.{ts,vue,css}\""
   },

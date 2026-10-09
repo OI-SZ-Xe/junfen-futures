@@ -487,7 +487,24 @@ class TestPlayerList:
     async def test_equity_includes_positions_in_this_channel(
         self, client, create_channel, make_player, session
     ):
-        """★ 权益 = 余额 + 该频道持仓的浮动盈亏（只算本频道的仓）。"""
+        """★ 权益 = 可用余额 + **占用保证金** + 该频道持仓的浮动盈亏（只算本频道的仓）。
+
+        ⚠️ 本用例在本轮修保证金率 P0 时**失败过一次**（期望 100005、实际 100013，差 8.00）。
+           原因是它的 setup 与现实不一致：手工插入了一笔持仓，
+           但**没有从余额里扣掉占用的保证金** ——
+           而真实系统里 `place_order` 是 `balance -= margin + fee` 的。
+           两种做法得到的是两个不同的“权益”：
+             · 不扣保证金 → 权益 = 余额 + 保证金 + 浮盈（多算一个保证金）
+             · 扣了保证金 → 权益 = 余额 + 保证金 + 浮盈（**同一个公式**，但余额已变小）
+           修复方式选了「让 setup 变得与现实一致」而不是「改大期望值」——
+           因为后者会把一个**现实中不可能出现的账户状态**固定在测试里。
+
+        本用例的【真实】数值：
+          余额 = 100000 − 8（占用保证金）= 99992
+             （为简化忽略 0.008 的开仓手续费，它不影响本用例要验证的目标）
+          权益 = 99992 + 8（保证金）+ 5（浮盈）= **100005**
+          其中浮盈 = (8.50 − 8.00) × 10 = 5
+        """
         payload, _headers, cid = await create_channel()
         uid, headers = await make_player("equity_player")
 
@@ -496,8 +513,14 @@ class TestPlayerList:
         )
 
         # 造一个本频道的多头持仓：10 手 MAT，开仓价 8.00，现价 8.50 → 浮盈 5.00
+        # 保证金 = 8.00 × 10 ÷ 10 倍 = 8.00
         set_current_price("MAT", "8.00")
         market.set_channel_prices_local(cid, {"MAT": "8.50"})
+
+        # ★ 同步把保证金从余额里扣掉（与 place_order 的行为保持一致）
+        holder = (await session.execute(select(User).where(User.id == uid))).scalars().one()
+        holder.balance = Decimal("100000") - Decimal("8.00")
+
         session.add(
             Position(
                 user_id=uid,
@@ -518,9 +541,14 @@ class TestPlayerList:
         item = resp.json()["players"][0]
 
         assert item["position_count"] == 1
+        assert Decimal(str(item["balance"])) == Decimal("99992.00"), "余额（可用资金）已扣保证金"
         assert Decimal(str(item["unrealized_pnl"])) == Decimal("5.00")
-        assert Decimal(str(item["equity"])) == Decimal("100005.00")
         assert Decimal(str(item["margin_used"])) == Decimal("8.00")
+        # 净值 = 99992 + 8 + 5 = 100005（比余额大一个“占用保证金”）
+        assert Decimal(str(item["equity"])) == Decimal("100005.00")
+        assert Decimal(str(item["equity"])) > Decimal(str(item["balance"])), (
+            "权益必须大于可用余额 —— 它含已冻结的保证金（若相等或更小，说明保证金没被计入）"
+        )
 
     async def test_other_channel_positions_excluded(
         self, client, create_channel, make_player, session
@@ -974,11 +1002,24 @@ class TestChannelNews:
             await client.get("/api/channel/" + str(cid) + "/news", headers=headers)
         ).json()["items"][0]
 
-        assert set(item.keys()) == {"id", "channel_id", "content", "symbol", "source", "ts"}
+        assert set(item.keys()) == {
+            "id",
+            "channel_id",
+            "content",
+            "symbol",
+            "source",
+            # ★ 本轮新增：信号分级（signal / flavor）。
+            # 这条严格“字段集相等”的断言因此失效一次 —— 这正是它存在的意义：
+            # 合同变更必须显式更新，而不是默默通过。
+            "kind",
+            "ts",
+        }
         assert item["symbol"] == "MAT"
         assert item["source"] == "event"
         assert item["ts"] == ts, "ts 必须是毫秒原值（本项目唯一的秒边界在 K 线）"
         assert isinstance(item["ts"], int)
+        # 手写插入（未指定 kind）→ 默认 signal（安全侧，见 models/news.py 说明）
+        assert item["kind"] == "signal"
 
     async def test_limit_over_max_422(self, client, create_channel):
         """limit 超上限 → 422（与其它列表接口一致的 Query 校验）。"""
