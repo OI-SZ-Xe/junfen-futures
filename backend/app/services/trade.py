@@ -54,7 +54,6 @@ from app.core.exceptions import (
     InvalidQuantityError,
     LeverageExceededError,
     LiquidationImminentError,
-    PermissionDeniedError,
     SymbolNotFoundError,
     UserBannedError,
 )
@@ -406,13 +405,14 @@ async def place_order(
     :return: OrderResult
 
     校验顺序（先便宜后昂贵，先致命后次要）：
-        品种 → 账户冻结 → 数量 → 杠杆格式 → 取行情 → 杠杆档位 → 资金
+        品种 → 账号封禁 → 数量 → 杠杆格式 → 取行情 → 杠杆档位 → 资金
     说明：杠杆的「档位校验」依赖纯资金，而纯资金依赖持仓浮盈，即依赖行情，
           所以窗口价必须放在杠杆校验之前 —— 否则拿不到浮盈就算不出纯资金。
 
+    ★【A122】断线冻结（`frozen`）**不再拦住下单** —— 见第 2 步的说明。
+
     :raises SymbolNotFoundError:     品种不存在
-    :raises PermissionDeniedError:   账户被冻结（断线超 30 秒）
-    :raises UserBannedError:         账户被超级导演封禁
+    :raises UserBannedError:         账号被超级导演封禁
     :raises InvalidQuantityError:    数量非法
     :raises LeverageExceededError:   杠杆超限
     :raises InvalidPriceError:       限价单价格非法
@@ -422,14 +422,18 @@ async def place_order(
     if symbol not in SYMBOLS:
         raise SymbolNotFoundError(f"未知品种 {symbol!r}")
 
-    # ---- 2. 账户冻结 / 封禁校验 ----
-    # 两个冻结位必须分开判（都是 403，但错误码不同）：
-    #   frozen —— 断线超 30 秒（设计文档 11.6），重连即解
-    #   banned —— 运营封禁（超级导演手动），需人工解封
-    # ⚠️ 不要合并成 `if user.frozen or user.banned` 抛同一个异常，
-    #    否则前端无法区分「等一下重连就行」与「你被封号了」。
-    if user.frozen:
-        raise PermissionDeniedError("账户已被冻结（断线超 30 秒），暂时无法交易")
+    # ---- 2. 封禁校验（⚠️ 断线冻结不再在这里拦）----
+    #
+    # ★★【A122】为什么把 frozen 从交易门槛里拿掉：
+    #   `frozen` 是**会话状态**（「你刚才掉线了」），触发条件极轻：
+    #   切标签页、笔记本合盖、WiFi 抽一下 —— 而巡检还要 15 秒才轮到。
+    #   玩家什么都没做错，却会在一段时间内**无法下单**（403），
+    #   连行情都是刚重连上来的。这与 banned 拆开（A18）是同一个道理：
+    #     · frozen = 「你掉线了」→ 只是会话状态，不该损失交易机会
+    #     · banned = 「你不许玩了」→ 才该禁止交易
+    #   现在 frozen 只影响**推送与界面提示**（见 `ws/manager.thaw_on_connect`）。
+    #
+    # ⚠️ 保留下来的这条才是真正的门：
     if user.banned:
         raise UserBannedError("账号已被封禁，暂时无法交易")
 

@@ -84,11 +84,24 @@ class TestTradeAuth:
         resp = await client.get("/api/position/list")
         assert resp.status_code == 401
 
-    async def test_frozen_account_cannot_trade(self, client, session, make_user):
-        """账户被冻结（断线超 30 秒）→ 403 禁止交易（设计文档 11.6）。"""
+    async def test_frozen_account_can_still_trade(self, client, session, make_user):
+        """★★ 断线冻结（frozen）**不再阻止下单** —— 【A122】。
+
+        ⚠️ 本用例以前叫 `test_frozen_account_cannot_trade`，断言的是
+           「403 + FORBIDDEN」（设计文档 11.6 原文：断线超 30 秒禁止交易）。
+           那条规则已按产品决定改掉，原因：
+             · `frozen` 是**会话状态**（切标签页 / 笔记本合盖 / WiFi 抖一下都会触发）；
+             · 而解冻以前只发生在 15 秒一轮的巡检里，玩家重连后还要继续被拒；
+             · 玩家什么都没做错，却白担损失机会 —— 而「禁止交易」本该留给
+               `banned`（运营封禁），这正是 A18 把两个位拆开的意义。
+
+        因此现在：**frozen 只影响推送与界面提示，不影响交易**。
+        真正的门由 `banned` 把守（其 403 USER_BANNED 的用例见 test_api_admin.py）。
+        """
         user_info, headers = await make_user("frozen_user")
 
-        # 直接改库置为冻结（模拟断线超时）
+        # 直接改库置为冻结（模拟断线超时）—— 仍然要造出这个状态，
+        # 才能验证「带着 frozen=true 也能下单」
         user = await session.get(User, user_info["id"])
         user.frozen = True
         await session.commit()
@@ -99,8 +112,8 @@ class TestTradeAuth:
             json={"symbol": "MAT", "side": "buy", "quantity": 10, "leverage": 10},
             headers=headers,
         )
-        assert resp.status_code == 403, resp.text
-        assert resp.json()["code"] == "FORBIDDEN"
+        # ★ 关键断言：能成交（不是 403）
+        assert resp.status_code == 201, resp.text
 
 
 # ===========================================================================

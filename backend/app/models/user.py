@@ -95,13 +95,19 @@ class User(IdMixin, CreatedAtMixin, Base):
         comment="账户余额（虚拟币）",
     )
 
-    # 断线超过 30 秒冻结资金、禁止交易（设计文档 11.6 断线处理），重连后解冻
+    # 断线（离线 > WS_OFFLINE_FREEZE_S）由 ws/manager 的巡检查出并置位，重连即清。
+    # ★★【A122】本列现在是**纯展示/会话状态**：它**不再阻止下单与贷款**。
+    #   理由（与 A18 把 frozen/banned 拆开同源）：
+    #     · frozen = 「你掉线了」—— 切标签页、合盖、WiFi 抽一下都会触发，
+     #       而巡检还要 15 秒才轮到；让玩家因此无法交易，是在让他白担损失机会；
+    #     · banned = 「你不许玩了」—— 这才是真正该禁止交易的门。
+    #   ⚠️ 若将来又把 frozen 加回交易门槛，先读 docs/08 的 A122。
     frozen: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
         default=False,
         server_default=text("false"),
-        comment="是否冻结（断线超 30 秒冻结，禁止交易）",
+        comment="是否离线（断线超 30 秒由 WS 自动置位，重连即清；仅展示，不禁止交易）",
     )
 
     # 运营封禁（超级导演在 /api/admin/users/:id/freeze 手动设置）。
@@ -179,12 +185,15 @@ class User(IdMixin, CreatedAtMixin, Base):
 
     @property
     def can_trade(self) -> bool:
-        """当前是否可以交易。
+        """当前是否可以交易（**只**取决于 `banned`）。
 
-        同时检查两个冻结位：
-          · frozen —— 断线超 30 秒（WS 自动）
-          · banned —— 运营封禁（超级导演手动）
-        任一为真都不允许交易。新增冻结原因时**只能**加到这里，
-        不要在业务代码里各写各的判断，否则必然漏掉某一处。
+        ★★【A122】这里**不再**检查 `frozen`：
+          断线冻结是**会话状态**（切标签页/合盖/WiFi 抖动都会触发），
+          而巡检还要 15 秒才轮到 —— 让玩家因一次网络抖动就无法下单，
+          是在让他白担损失机会。`banned`（运营封禁）才是真正的门。
+
+        ⚠️ 使用方注意：本属性用于「交易类校验」。
+          `frozen` 仍值得在**界面**上体现（“你的连接断过”），
+          但它不应被写成“不能交易”的理由（会给玩家错误预期）。
         """
-        return not (self.frozen or self.banned)
+        return not self.banned

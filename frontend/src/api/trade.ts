@@ -215,8 +215,12 @@ export function describeTradeError(error: unknown): string {
       return '账号已被封禁，无法交易'
 
     case ERROR_CODES.FORBIDDEN:
-      // 断线冻结（与封禁区分，见后端 core/exceptions 的说明）
-      return '账号已冻结，请重新登录后再试'
+      // ⚠️【A122】这里以前写死「账号已冻结，请重新登录后再试」—— **已经不成立**：
+      //   断线冻结（frozen）现在**不再阻止下单**，因此下单接口不会再因它返回 403；
+      //   继续显示这句话会让玩家以为“我的账号被冻了”，然后白跑一趟重新登录。
+      //   生产代码里改为**透传后端文案**（后端总是给出能对上场景的说明），
+      //   只有后端没给文案时才用中性兜底。
+      return apiError.message || '没有下单权限'
 
     case ERROR_CODES.DATABASE_UNAVAILABLE:
       return '服务暂不可用，请稍后重试'

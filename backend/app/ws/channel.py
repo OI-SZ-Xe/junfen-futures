@@ -11,15 +11,19 @@
 #   /ws/channel/{id}  Mode B/C  ：**必须校验频道成员身份**（越权就会看到别人的频道）
 #                     广播范围也只限该频道内的连接
 #
-# 断线处理（设计文档 11.6）
+# 断线处理（设计文档 11.6，★ 语义已按 A122 修订）
 # ------------------------------------------------------------------
-#   「断线小于三十秒时自动重连恢复状态；断线大于三十秒时冻结资金、禁止交易；
-#     重连成功后解冻资金，同步最新行情。」
+#   文档原文：「断线小于三十秒时自动重连恢复状态；断线大于三十秒时冻结资金、
+#              禁止交易；重连成功后解冻资金，同步最新行情。」
+#   ★★【A122】其中「**禁止交易**」这一条**已被取消**：
+#     断线是会话状态（切标签页/合盖/WiFi 抖动都会触发），不该让玩家损失交易机会；
+#     现在 frozen 只影响推送与界面提示，真正的交易门槛是 banned（运营封禁）。
 #   实现方式：
 #     · 断线本身不动数据库（避免每次手机切后台都写库）
-#     · 由 ws/manager.sweep_offline_presence() 定期巡检：
+#     · 由 ws/manager.sweep_offline_presence() 定期巡检（默认 15s）置位：
 #         离线 > WS_OFFLINE_FREEZE_S(30) 秒 → users.frozen = True
-#         重新上线                       → users.frozen = False（只解自己冻的）
+#     · **连接一建立**就清除（manager.thaw_on_connect，不等巡检）——
+#       这是修「重连后还要等最长 15 秒」的关键；巡检查只是兼底。
 #     · 重连时本端点会重发一份「状态快照」（行情 + 余额 + 持仓），对应文档的
 #       「恢复状态、同步最新行情」
 
@@ -78,6 +82,11 @@ async def channel_ws(
     user = await authenticate_ws(websocket, token, session)
     if user is None:
         return
+
+    # ---- 1.5 立刻清除断线标记（【A122】不等 15 秒巡检）----
+    #   ★ 这一步是修「重连后前端一直显示断线冻结」的关键之一：
+    #     旧实现在巡检里才解冻，最长要等一个巡检周期（15s）。
+    await manager.thaw_on_connect(session, user)
 
     # ---- 2. 成员身份校验（导演本人 / 超级导演 / 已加入的成员）----
     channel = await require_channel_access(websocket, session, user, channel_id)

@@ -620,24 +620,86 @@ class ConnectionManager:
         return (time.monotonic() - presence.last_offline_at) >= float(seconds)
 
     # ------------------------------------------------------------------
+    # 连接建立时立刻解冻（不等巡检）
+    # ------------------------------------------------------------------
+    async def thaw_on_connect(
+        self,
+        session: AsyncSession,
+        user: Optional[User],
+    ) -> bool:
+        """连接建立时**立刻**解除断线冻结 —— 不等 15 秒的巡检。
+
+        :param session: 异步会话（本方法内部会 **commit**，见下）
+        :param user:    已鉴权的用户；匿名连接传 None（直接返回 False）
+        :return: 本次是否真的解除了冻结（供日志与测试用）
+
+        ★★ 为什么必须在连接时立即解冻，而不是等巡检：
+          巡检间隔 `WS_PRESENCE_SWEEP_INTERVAL_S` 默认 **15 秒**，
+          而玩家一重连就看到“断线冻结中”，要等最长 15 秒才消失。
+          更糟的是**进程重启后**的退化解：`_presence` 是**内存**结构，
+          重启后为空 → 那个玩家的 `frozen_by_us` 无从得知 →
+          巡检的“解冻”分支永远不会选中他 →
+          数据库里的 `frozen` 会**一直为真**（直到他再断线一次）。
+          连接时无条件清一次，就同时消掉了这两种情况。
+
+        ★ 为什么可以**无条件**清（不判断 frozen_by_us）：
+          写入 `frozen=True` 的地方只有断线巡检（以及测试/重置），
+          而“你刚刚建立了连接”本身就意味着“你不再离线” ——
+          语义上必然是过期的，不存在“应该保留”的场景。
+          （`banned` 走的是另一个列，绝不会被这里误清 ——
+           这正是 A18 把两个位拆开的价值。）
+
+        ★ 为什么这里要 `commit`（而 `enforce_offline_policy` 只 flush）：
+          `ws_db()` 这个会话依赖**只在异常时回滚、从不提交**；
+          不提交的话本次解冻会在连接结束时随会话一起被丢掉 ——
+          表现为“日志说解冻了、库里还是冻的”（典型的静默失效）。
+          `AsyncSessionLocal` 与测试夹具都是 `expire_on_commit=False`，
+          因此 commit 后继续访问 `user.username` 等属性是安全的。
+        """
+        if user is None:
+            return False  # 匿名连接没有 users 记录
+
+        # 无论当前是否冻结，都清掉「是本管理器冻的」标记：
+        # 否则巡检下一轮还会把他当成“自己冻的”再走一次解冻分支。
+        presence = self._presence.get(user.id)
+        if presence is not None:
+            presence.frozen_by_us = False
+
+        if not user.frozen:
+            return False
+
+        user.frozen = False
+        await session.commit()
+        logger.info("用户 %s 建立连接，已立即解除断线冻结（未等巡检）", user.id)
+        return True
+
+    # ------------------------------------------------------------------
     # 在线状态巡检（断线冻结资金，设计文档 11.6）
     # ------------------------------------------------------------------
     async def enforce_offline_policy(self, session: AsyncSession) -> "OfflineSweepResult":
-        """断线超过 WS_OFFLINE_FREEZE_S 的用户 → 冻结资金；重新上线的 → 解冻。
+        """断线超过 WS_OFFLINE_FREEZE_S 的用户 → 标记为离线；重新上线的 → 清除标记。
 
         :param session: 异步会话（只 flush，不 commit，事务交给调用方）
         :return: OfflineSweepResult
 
-        ⚠️ 为什么冻结一定要有「解冻」的对称逻辑：
-           冻结是写在 users.frozen 上的**持久状态**，如果只冻不解，
-           玩家重连后依然不能交易，会以为账号坏了。
-           另外只解冻「本管理器冻的」（frozen_by_us）—— 避免把
-           运营手动冻结的账号（或其它原因冻结的）误解除。
+        ★【A122】本巡检现在是**安全网**，不再是唯一的解冻入口：
+          主路径是 `thaw_on_connect()`（连接一建立就解冻，不等 15 秒）。
+          本巡检负责“冻”与兼底的“解”。
+
+        ⚠️ 为什么“冻”了就必须有对称的“解”：
+          标记（曾经是资金冻结）写在 users 上是**持久状态**，只冻不解，
+          玩家重连后依然看到“被冻结”，会以为账号坏了。
+          另外只解冻「本管理器冻的」（frozen_by_us）—— 避免把
+          其它原因置位的标记误解除。
+
+        ⚠️【A122】frozen 现在**不再阻止交易**，只是一个会话/展示状态；
+          本巡检的日志文案也随之改掉了“（禁止交易）”，
+          否则读日志的人会以为玩家真的下不了单。
         """
         result = OfflineSweepResult()
         freeze_after = float(settings.WS_OFFLINE_FREEZE_S)
 
-        # ---- 1) 冻结：只处理「已知的用户 ID」，不扫全表 ----
+        # ---- 1) 标记离线：只处理「已知的用户 ID」，不扫全表 ----
         # 只关心本进程见过连接的用户；从没连过的用户不该被我们冻结
         candidates: List[int] = []
         for user_id, presence in list(self._presence.items()):
@@ -664,10 +726,12 @@ class ConnectionManager:
                 self._presence.setdefault(user.id, _Presence()).frozen_by_us = True
                 result.frozen.append(user.id)
                 logger.info(
-                    "用户 %s 断线超过 %.0fs，已冻结资金（禁止交易）", user.id, freeze_after
+                    "用户 %s 断线超过 %.0fs，已标记为离线（不影响下单，仅影响提示）",
+                    user.id,
+                    freeze_after,
                 )
 
-        # ---- 2) 解冻：已重新上线的用户 ----
+        # ---- 2) 清除标记：已重新上线的用户 ----
         online = [user_id for user_id in self._presence if self.is_online(user_id)]
         thaw_targets = [
             user_id for user_id in online if self._presence[user_id].frozen_by_us
@@ -680,7 +744,7 @@ class ConnectionManager:
                 if user.frozen:
                     user.frozen = False
                     result.thawed.append(user.id)
-                    logger.info("用户 %s 已重新连接，解除冻结", user.id)
+                    logger.info("用户 %s 已重新上线，清除离线标记", user.id)
                 self._presence[user.id].frozen_by_us = False
 
         if result.frozen or result.thawed:
@@ -762,7 +826,11 @@ def reset_manager() -> ConnectionManager:
 # 在线状态巡检任务（由调度器每 WS_PRESENCE_SWEEP_INTERVAL_S 调用）
 # ===========================================================================
 async def sweep_offline_presence() -> Optional[OfflineSweepResult]:
-    """扫描并执行断线冻结/重连解冻（供调度器调用）。
+    """扫描并执行「断线标记 / 重连清除」（供调度器调用，每 15 秒一次）。
+
+    ★【A122】注意：**解冻的主路径已不是本巡检**，而是 `manager.thaw_on_connect()`
+      （WS 端点在连接建立时立即调）。本巡检负责“标记离线”与兼底清除。
+      因此“重连后要等最长 15 秒才能恢复”这个旧现象已经不存在了。
 
     经 run_db_task 保护：DB 不可用时 2s 内返回 None 并熔断，
     不会拖住调度器（与本轮其它 DB 任务同一套机制）。

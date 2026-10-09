@@ -164,7 +164,9 @@ export function describeLoanError(error: unknown, status?: LoanStatusResponse | 
       return '账号已被封禁，无法操作'
 
     case ERROR_CODES.FORBIDDEN:
-      return '账号已冻结，请重新登录后再试'
+      // ⚠️【A122】断线冻结不再阻止任何业务操作，因此不再写死「账号已冻结」，
+      //   改为透传后端文案（否则玩家会被引去重新登录，而问题不在登录态）。
+      return apiError.message || '没有操作权限'
 
     case ERROR_CODES.DATABASE_UNAVAILABLE:
       return '服务暂不可用，请稍后重试'

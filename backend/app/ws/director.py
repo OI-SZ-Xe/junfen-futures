@@ -92,6 +92,11 @@ async def director_ws(
     if user is None:
         return
 
+    # ---- 1.5 立刻清除断线标记（【A122】不等 15 秒巡检）----
+    #   放在这里而不是建连之后：解冻需要写库，早一点提交早一点一致；
+    #   而 /auth/me 与后台用户列表都读这个列，晚一拍就会显示“还在离线”。
+    await manager.thaw_on_connect(session, user)
+
     # ---- 2. 导演权限校验（频道导演本人或超级导演）----
     channel = await require_director_access(websocket, session, user, channel_id)
     if channel is None:

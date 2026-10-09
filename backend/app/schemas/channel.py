@@ -152,7 +152,7 @@ class ChannelPlayerOut(OrmModel):
     margin_used: Money = Field(description="占用保证金合计")
     position_count: int = Field(description="未平仓持仓数")
     is_online: bool = Field(description="当前是否有 WebSocket 连接")
-    frozen: bool = Field(description="是否被冻结（断线超 30 秒）")
+    frozen: bool = Field(description="是否离线（断线超 30 秒自动置位、重连即清；仅展示，不禁止交易）")
     joined_at: datetime
 
 

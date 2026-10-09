@@ -28,7 +28,6 @@ from app.core.exceptions import (
     InvalidQuantityError,
     LeverageExceededError,
     LiquidationImminentError,
-    PermissionDeniedError,
     PositionNotFoundError,
     SymbolNotFoundError,
 )
@@ -722,11 +721,16 @@ class TestPlaceOrder:
         with pytest.raises(SymbolNotFoundError):
             await place_order(session, user, "NOPE", "buy", "10", 10)
 
-    async def test_frozen_account_rejected(self, session, user):
-        """账户冻结（断线超 30 秒）禁止交易。"""
+    async def test_frozen_account_can_still_trade(self, session, user):
+        """★★【A122】断线冻结**不再阻止下单**（以前这里断言被拒）。
+
+        `frozen` 是会话状态（切标签页就会触发），把它当交易门槛会让玩家
+        因一次网络抖动就白担损失机会；真正的门是 `banned`。
+        对应的接口级用例见 test_api_trade.py::test_frozen_account_can_still_trade。
+        """
         user.frozen = True
-        with pytest.raises(PermissionDeniedError):
-            await place_order(session, user, "MAT", "buy", "10", 10)
+        result = await place_order(session, user, "MAT", "buy", "10", 10)
+        assert result.is_filled is True
 
     async def test_invalid_side(self, session, user):
         """非法方向 → VALIDATION_ERROR。"""

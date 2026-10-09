@@ -103,6 +103,12 @@ async def game_ws(
     user = identity.user
     is_anonymous = identity.is_anonymous
 
+    # ---- 2.5 立刻清除断线标记（【A122】不等 15 秒巡检）----
+    #   ★ 这一步是修「WS 已连上、前端却一直显示断线冻结」的关键之一。
+    #     旧实现只在巡检里解冻，重连后最长要等一个巡检周期（15s）。
+    #   匿名时 user 为 None → 方法内部直接返回（游客没有 users 记录）。
+    await manager.thaw_on_connect(session, user)
+
     # ---- 3. 建连并加入全局频道 ----
     #   匿名时传 user_id=None：由 manager 分配唯一的负数合成 ID
     #   （多个游客共用同一个键会互相顶替，见 manager.connect 的说明）。

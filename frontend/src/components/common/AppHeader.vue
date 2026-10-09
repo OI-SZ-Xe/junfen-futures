@@ -37,12 +37,28 @@ const balanceText = computed(() =>
   userStore.isLoggedIn ? formatCompact(userStore.balance) : '—',
 )
 
-/** 冻结/封禁时的提示（两者文案不同，后端也用了不同的错误码） */
+/**
+ * 异常状态提示（封禁 / 断线两条，文案必须不同 —— 后端也用了不同的错误码）。
+ *
+ * ★★【A122】`frozen` 的语义已经改了：它**不再阻止下单**，
+ *   只是「这个会话断过线」的会话状态。因此这里的文案改了：
+ *   · 旧文案「断线冻结中（重连后自动解除）」会让人以为**现在不能交易** ——
+ *     那是错的（现在断线不影响交易），玩家会因此不敢下单；
+ *   · 新文案说明「只是连接断过、不影响下单」，避免误导。
+ *
+ * ⚠️ 封禁（banned）**必须**与它区分：那条是真的不能交易，且不会自动解除。
+ *    两条混用会让玩家以为“等一会儿就好”或者“我是不是被封号了”。
+ *
+ * ⚠️ 实际运行时这条几乎不会显示：连接一建立就会清除 frozen（见 stores/game.ts 的
+ *    connected 处理 + 后端 `manager.thaw_on_connect`）。留着它是**兼底**，
+ *    应对“页面打开着、连接还没恢复”的那一小段时间。
+ */
 const frozenTip = computed(() => {
   const profile = userStore.profile
   if (!profile) return ''
   if (profile.banned) return '账号已被封禁'
-  if (profile.frozen) return '断线冻结中（重连后自动解除）'
+  // 连接中断过：只提示连接状态，**不暗示不能交易**
+  if (profile.frozen) return '连接已中断（不影响下单）'
   return ''
 })
 

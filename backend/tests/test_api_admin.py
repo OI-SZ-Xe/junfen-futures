@@ -1450,10 +1450,18 @@ class TestBanSurvivesOfflineSweep:
         finally:
             await mgr.close_all()
 
-    async def test_can_trade_property_covers_both_flags(self):
-        """User.can_trade 必须同时覆盖 frozen 与 banned 两个位。"""
+    async def test_can_trade_only_reflects_banned(self):
+        """User.can_trade **只看 banned**（【A122】：frozen 不再阻止交易）。
+
+        ⚠️ 本用例以前断言「frozen 也会让 can_trade 为 False」，随 A122 改掉。
+           理由：断线冻结是会话状态（切标签页都会触发），而解冻以前只发生在
+           15 秒一轮的巡检里 —— 让玩家因此无法下单是在让他白担损失机会。
+           `banned`（运营封禁）才是真正的门，且必须永远为真。
+        """
         assert User(username="x", password_hash="h").can_trade is True
-        assert User(username="x", password_hash="h", frozen=True).can_trade is False
+        # ★ frozen 不影响交易资格
+        assert User(username="x", password_hash="h", frozen=True).can_trade is True
+        # ★ banned 仍然拦（这条绝不能被放松）
         assert User(username="x", password_hash="h", banned=True).can_trade is False
         assert (
             User(username="x", password_hash="h", frozen=True, banned=True).can_trade is False

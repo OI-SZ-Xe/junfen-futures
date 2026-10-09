@@ -34,7 +34,7 @@ class UserPublic(OrmModel):
     role: UserRole = Field(description="角色：player / director / super_director")
     email: Optional[str] = Field(default=None, description="邮箱，可选")
     balance: Money = Field(description="账户余额（虚拟币）")
-    frozen: bool = Field(description="是否被冻结（断线超 30 秒）")
+    frozen: bool = Field(description="是否离线（断线超 30 秒由 WS 自动置位、重连即清；仅展示，不禁止交易）")
     created_at: datetime = Field(description="注册时间")
 
 

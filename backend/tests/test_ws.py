@@ -581,6 +581,93 @@ class TestPresencePolicy:
         assert user.id in first.frozen
         assert second.frozen == [], "已冻结的用户不应被重复计入"
 
+    # ------------------------------------------------------------------
+    # 【A122】连接建立时立即解冻（不必等 15 秒巡检）
+    # ------------------------------------------------------------------
+    async def test_thaw_on_connect_clears_freeze_immediately(self, session):
+        """★★ 建连即解冻 —— 这是「重连后还要等最长 15 秒」的修复点。
+
+        修复前的行为：解冻只发生在 `enforce_offline_policy`（每 15 秒一轮），
+        玩家重连后的一段时间里，`/auth/me` 与后台列表都还显示「已冻结」。
+        """
+        from app.models.user import User
+
+        user = User(username="ws_thaw_1", password_hash="x", frozen=True)
+        session.add(user)
+        await session.commit()
+        assert user.frozen is True
+
+        mgr = ConnectionManager()
+        changed = await mgr.thaw_on_connect(session, user)
+
+        assert changed is True, "应当报告“本次确实解除了冻结”"
+        assert user.frozen is False
+
+    async def test_thaw_on_connect_actually_commits(self, engine, session):
+        """★ 解冻必须**真的落库**（用另一个会话读回，排除“只改了内存对象”）。
+
+        这条防的是一个很容易犯的错：`ws_db()` 这个会话依赖只在异常时回滚、
+        **从不提交**；若 `thaw_on_connect` 只改属性不 commit，
+        就会表现为「日志说解冻了、库里还是冻的」—— 典型的静默失效。
+        """
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+        from app.models.user import User
+
+        user = User(username="ws_thaw_2", password_hash="x", frozen=True)
+        session.add(user)
+        await session.commit()
+        user_id = user.id
+
+        mgr = ConnectionManager()
+        await mgr.thaw_on_connect(session, user)
+
+        # ★ 换一个全新会话读回（不复用上面那个会话的缓存）
+        maker = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as other:
+            reloaded = await other.get(User, user_id)
+            assert reloaded is not None
+            assert reloaded.frozen is False, "必须提交：否则库里仍是冻结状态"
+
+    async def test_thaw_on_connect_never_touches_banned(self, session):
+        """★★ 解冻**绝不能**顺手解封（A18 的核心约束）。
+
+        若哪天有人把两个位合并、或在解冻时清掉 banned，
+        被封禁的玩家只要“重连一次”就自动解封了 —— 封禁形同虚设。
+        """
+        from app.models.user import User
+
+        user = User(username="ws_thaw_3", password_hash="x", frozen=True, banned=True)
+        session.add(user)
+        await session.commit()
+
+        mgr = ConnectionManager()
+        await mgr.thaw_on_connect(session, user)
+
+        assert user.frozen is False
+        assert user.banned is True, "解冻只动 frozen，banned 必须原样保留"
+
+    async def test_thaw_on_connect_is_noop_when_not_frozen(self, session):
+        """没被冻过 → 返回 False 且不改任何东西（避免无谓写库）。"""
+        from app.models.user import User
+
+        user = User(username="ws_thaw_4", password_hash="x", frozen=False)
+        session.add(user)
+        await session.commit()
+
+        mgr = ConnectionManager()
+        assert await mgr.thaw_on_connect(session, user) is False
+        assert user.frozen is False
+
+    async def test_thaw_on_connect_handles_anonymous(self, session):
+        """匿名连接（user 为 None）→ 直接返回 False，不能抛异常。
+
+        匿名连接在 manager.connect 里用的是负数合成 ID、没有 users 记录，
+        因此这一步必须是安全的空操作（否则游客一连就把端点打挂）。
+        """
+        mgr = ConnectionManager()
+        assert await mgr.thaw_on_connect(session, None) is False
+
 
 # ===========================================================================
 # 组 4：端点端到端
@@ -984,6 +1071,59 @@ class TestGameEndpoint:
                 f"分摊通知泄露给了其他玩家：{probe['type']}（金额应只发给本人）"
             )
             assert b["user"]["id"] != a["user"]["id"]
+
+    def test_connect_thaws_disconnect_freeze_end_to_end(self, ws_env):
+        """★★【A122】端到端：带着 frozen=true 连上 /ws/game → **立即**解冻。
+
+        这正是用户报告的现象：
+          「WS 101 连接成功，但前端一直显示“断线冻结中（重连后自动解除）”」。
+        根因有两半：
+          ① 后端解冻只发生在 15 秒一轮的巡检里（且进程重启后会永远不解）；
+          ② 前端只在 /auth/me 刷新本地状态，而**重连不会重新拉 profile**。
+        本用例钉住的是 ① 的端点侧接线（② 由前端 build 与手工验证覆盖）。
+
+        ⚠️ 这里**故意不调用** `enforce_offline_policy`（巡检），
+           否则测的就变成“巡检能解冻”，而不是“建连即解冻”。
+        """
+
+        def _frozen_now() -> bool:
+            """读回库里的 frozen（用独立会话，避免读到缓存）。"""
+
+            async def _read(session):  # noqa: ANN001
+                from sqlalchemy import select
+
+                from app.models.user import User
+
+                row = (
+                    await session.execute(select(User).where(User.username == "ws_thaw_e2e"))
+                ).scalars().one()
+                return bool(row.frozen)
+
+            return ws_env.seed(_read)
+
+        registered = ws_env.register("ws_thaw_e2e")
+        user_id = registered["user"]["id"]
+        token = ws_env.token_for("ws_thaw_e2e")
+
+        # ---- 造出「断线超时已被冻结」的状态 ----
+        async def _freeze(session):  # noqa: ANN001
+            from sqlalchemy import select
+
+            from app.models.user import User
+
+            row = (await session.execute(select(User).where(User.id == user_id))).scalars().one()
+            row.frozen = True
+
+        ws_env.seed(_freeze)
+        assert _frozen_now() is True, "前置条件：应当先处于冻结状态"
+
+        # ---- 连接（不跑巡检）→ 应当立刻解冻 ----
+        with ws_env.client.websocket_connect(f"/ws/game?token={token}") as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # snapshot
+            assert _frozen_now() is False, (
+                "建连后应立即解冻（不等 15 秒巡检）—— 否则玩家重连后仍会看到“冻结中”"
+            )
 
     def test_two_anonymous_connections_do_not_kick_each_other(self, ws_env):
         """两个匿名访客可同时在线。

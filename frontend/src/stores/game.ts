@@ -471,11 +471,30 @@ let clientEpoch = 0
     ws.on('liquidation', (payload) => handleLiquidation(payload))
     ws.on('achievement', (payload) => handleAchievement(payload))
 
-    // connected：用服务器时间校准本地时钟偏移
+    // connected：用服务器时间校准本地时钟偏移 + **立刻清除断线冻结标记**
     ws.on('connected', (payload) => {
       if (typeof payload?.server_time_ms === 'number') {
         serverTimeOffsetMs.value = payload.server_time_ms - nowMs()
       }
+
+      // ★★【A122】连接一建立就清掉本地的 `frozen`。
+      //
+      //   修的是这个现象：WS 明明已经 101 连上，顶栏却一直显示
+      //   「断线冻结中（重连后自动解除）」—— 因为本地的 `profile.frozen`
+      //   以前只会被 `/auth/me` 刷新（登录 / 注册 / 整页刷新 / 进个人中心），
+      //   而 **WS 重连不会重新拉 profile**，于是这条提示会一直挂到下次整页刷新。
+      //
+      //   为什么这里可以“自作主张”地清：
+      //     · 后端在同一个端点的**鉴权之后、发 connected 之前**已经调了
+      //       `manager.thaw_on_connect()`（内部会 commit），即服务端此刻已解冻；
+      //       这里只是把事实同步到本地，**不是领先于后端**。
+      //     · 语义上「我刚刚建立了连接」就等价于「我不再离线」，
+      //       `frozen` 不可能仍为真。
+      //
+      //   ⚠️ 绝不能顺手把 `banned` 一起清掉 —— 封禁与连接完全无关，
+      //      清了就等于“重连一次即解封”，这正是 A18 把两个位拆开要防的事。
+      //   ⚠️ 匿名访客没有 profile，`patchProfile` 内部会直接返回（安全）。
+      useUserStore().patchProfile({ frozen: false })
     })
 
     client.value = ws
