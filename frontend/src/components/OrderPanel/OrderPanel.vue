@@ -192,6 +192,113 @@ const insufficientFunds = computed(() => {
   return est.required > bal
 })
 
+// ===========================================================================
+// 最大可开手数（「最大」按钮 与 提交前二次校验 **共用**）
+// ===========================================================================
+/**
+ * 下单预留的资金安全缓冲（5%）。
+ *
+ * ★ 为什么必须留缓冲（本步修复的核心）
+ *   行情每 500ms 变一次。若「最大」按**精确边界**算（所需资金恰好等于余额），
+ *   从点「最大」到真正提交之间，价格只要朝不利方向动一点点，
+ *   后端就会以 `INSUFFICIENT_MARGIN` 拒绝 ——
+ *   表现为「点了最大反而下不了单」，而且玩家完全看不出是价格动了。
+ *
+ *   留 5% 后，按钮的语义从「精确最大」变成「**接近最大且下得出去**」。
+ *   这是正确的取舍：少 5% 仓位几乎无感，下不去单却是硬伤。
+ *
+ * 5% 够不够？（实测数字）
+ *   修复前（精确边界）：价格只要**涨一丁点**（实测容错 **0.0000%**）就下不去单 ——
+ *   这就是「点了最大反而报保证金不足」的根因。
+ *   修复后（留 5%）：实测容错 **5.26%**。
+ *   单 tick 的价格变动约为 `price × sigma`，sigma 最大 0.001（差班）= 0.1%，
+ *   5% 相当于 **50~100 个 tick** 的累积波动，足够覆盖「点单 → 成交」这段时间。
+ *   ⚠️ 但覆盖不了导演「插针」（幅度可达 ±100%）—— 那种情况靠缓冲没用，
+ *      只能靠下面的提交前二次校验拿到最新价后再决定。
+ */
+const FUNDS_BUFFER = 0.05
+
+/**
+ * 按当前可用资金计算「最多能开多少手」（已扣掉 5% 缓冲）。
+ *
+ * ★ 公式与后端 `services/trade.py` 完全一致（否则前端算出来的数后端不认）
+ *     notional = price × qty                    （名义价值）
+ *     margin   = notional ÷ 有效杠杆             ← **杠杆只作用在这一项**
+ *     fee      = notional × 费率
+ *     required = margin + fee = notional × (1/有效杠杆 + 费率)
+ *
+ *   要求 `required ≤ 可用资金 × (1 − 缓冲)`，反解 qty：
+ *     qty ≤ 可用资金 × (1 − 缓冲) ÷ (price × (1/有效杠杆 + 费率))
+ *
+ * ★ 杠杆如何参与（回答「公式对不对」）
+ *   杠杆**只缩放保证金**（1/eff 那一项），**手续费与杠杆无关** —— 按名义价值收。
+ *   所以杠杆越高可开手数越多，但**不是线性**的：手续费不随杠杆缩小。
+ *   而且**杠杆越高，手续费的相对拖拽越大**（因为 1/eff 变小、feeRate 不变）：
+ *     1x  → 100x    实际 99.02 倍（而非 100 倍，差 0.98%）
+ *     10x → 100x    实际  9.91 倍（而非  10 倍，差 0.89%）
+ *     100x→ 1000x   实际  9.18 倍（而非  10 倍，差 **8.18%**）
+ *   可见低杠杆时几乎无感，**到 1000 倍左右才会明显少开一大截**。
+ *   ⚠️ 杠杆 0 = 「全额」，后端用 `zero_leverage_effective`（=1）参与计算，
+ *      这里必须用**同一个值**，否则「最大」会算多一手左右。
+ *
+ * :param price    用于计算的价格。**市价单传当前价、限价单传挂单价** ——
+ *                 后端对限价单也是用挂单价算保证金（trade.py 的 exec_price）。
+ *                 两处必须一致，否则限价单的「最大」就会算错。
+ * :param balance  可用资金
+ * :param leverage 杠杆倍数（0 表示全额，内部换算）
+ * :param buffer   资金安全缓冲（默认 5%）
+ * :return 向下取整到 0.1 的手数；参数非法时返回 null
+ */
+function computeMaxQuantity(
+  price: number | null,
+  balance: number | null,
+  leverage: number,
+  buffer = FUNDS_BUFFER,
+): number | null {
+  if (price === null || balance === null) return null
+  if (!Number.isFinite(price) || price <= 0) return null
+  if (!Number.isFinite(balance) || balance <= 0) return null
+
+  // 与 store.estimateCost 用同一套「有效杠杆」换算，避免两处算出不同结果
+  const eff =
+    leverage === 0 ? (positionStore.rules?.zero_leverage_effective ?? 1) : leverage
+  if (!Number.isFinite(eff) || eff <= 0) return null
+
+  // 每 1 手所需资金 = price × (1/eff + feeRate)
+  const perUnit = price * (1 / eff + positionStore.feeRate)
+  if (perUnit <= 0) return null
+
+  // 向下取整到 0.1 手（与输入框的 step=0.1 一致；取整本身又额外留了一点余量）
+  return Math.floor(((balance * (1 - buffer)) / perUnit) * 10) / 10
+}
+
+/**
+ * 「最大」按钮：按**当前可用资金**填入接近最大的手数（留 5% 缓冲）。
+ *
+ * ⚠️ 用 `effectivePrice` 而不是 `currentPrice`：
+ *    限价单的保证金按**挂单价**算（后端 exec_price = 委托价），
+ *    若这里用当前价，就会算出一个挂上去资金不够的手数。
+ */
+function handleMaxQuantity(): void {
+  const price = effectivePrice.value
+  const maxQty = computeMaxQuantity(price, balance.value, leverage.value)
+  if (maxQty === null || price === null) return
+
+  const minQty = positionStore.minQuantity
+  if (maxQty < minQty) {
+    // 连最小手数都开不出：不能填入非法值（如 0.3），要明确说明差多少
+    const need =
+      positionStore.estimateCost(price, minQty, leverage.value)?.required ?? 0
+    ElMessage.warning(
+      `可用资金不足：开最小 ${minQty} 手需要 ${formatMoney(need)}，` +
+        `当前可用 ${formatMoney(balance.value ?? 0)}`,
+    )
+    return
+  }
+
+  quantityInput.value = String(maxQty)
+}
+
 /** 保证金率预警：高杠杆下的爆仓缓冲（仅提示，不阻止下单） */
 const riskHint = computed(() => {
   const mm = positionStore.maintenanceMargin
@@ -349,11 +456,64 @@ async function submit(side: OrderSide): Promise<void> {
   }
 
   const price = effectivePrice.value
-  const qty = quantity.value
+  let qty = quantity.value
   if (price === null || qty === null) return
 
-  // 余额不足时先确认：直接失败会让玩家白填一次表单，
-  // 但静默允许提交则是浪费一次往返。这里用确认框给玩家决定权。
+  // -------------------------------------------------------------------------
+  // ★★ 提交前二次校验（保底）：用**最新价**重算所需保证金
+  //
+  //  为什么「最大」已经留了 5% 缓冲还需要这一步：
+  //    ① 玩家可能是**手输**手数，根本没走过「最大」；
+  //    ② 从点「最大」到点「买入」中间可能隔了很久（去倒了杯水再回来点），
+  //       这时价格早就走远了，5% 也盖不住；
+  //    ③ 导演「插针」可以在一次 tick 内把价格拉 ±100%，任何缓冲都没用。
+  //
+  //  为什么是「自动降手数」而不是「直接报错」：
+  //    直接报错会让玩家白填一次表单，而且他并不知道「那到底能下多少手」。
+  //    自动降到可行手数能保留玩家的全部意图（品种 / 方向 / 杠杆），
+  //    只把数量修正到能成交的规模。
+  //
+  //  ⚠️ **必须把改动手数告知玩家，并同步回输入框**：
+  //     否则玩家看到的是「10 手」，实际成交的是「8.5 手」——
+  //     界面与事实不符，比直接报错更糟（属 docs/09 那类静默失效）。
+  // -------------------------------------------------------------------------
+  const latestPrice = effectivePrice.value
+  const availableFunds = balance.value
+  if (latestPrice !== null && availableFunds !== null) {
+    const maxQty = computeMaxQuantity(latestPrice, availableFunds, leverage.value)
+
+    // 只在「确实超出」时才动 — 玩家手填的小手数不应被无故修改
+    if (maxQty !== null && qty > maxQty) {
+      const originalQty = qty
+      const minQty = positionStore.minQuantity
+
+      if (maxQty < minQty) {
+        // 降无可降：连最小手数都开不出，必须明确拒绝并说明差多少
+        const need =
+          positionStore.estimateCost(latestPrice, minQty, leverage.value)?.required ?? 0
+        ElMessage.error(
+          `可用资金不足：开最小 ${minQty} 手需要 ${formatMoney(need)}，` +
+            `当前可用 ${formatMoney(availableFunds)}`,
+        )
+        return
+      }
+
+      qty = maxQty
+      // 同步回输入框：让界面与实际下单量一致
+      quantityInput.value = String(maxQty)
+      ElMessage.warning(
+        `行情已变动，数量由 ${originalQty} 手自动调整为 ${maxQty} 手` +
+          `（已预留 ${Math.round(FUNDS_BUFFER * 100)}% 资金缓冲，避免保证金不足）`,
+      )
+    }
+  }
+
+  // 资金不足时先确认。
+  //
+  // ★ 本步变更：上面的二次校验会自动降手数，所以走到这里的只剩两种残余情况：
+  //    ① 可用资金 ≤ 0（穿仓状态）—— computeMaxQuantity 直接返回 null，降无可降；
+  //    ② 「所需资金」与「可用资金」极度接近（价格又动了一下）。
+  //    保留它作为**兜底**：宁可多问一句，也不要静默提交后吃一个 400。
   if (insufficientFunds.value) {
     try {
       await ElMessageBox.confirm(
@@ -592,23 +752,17 @@ onBeforeUnmount(() => {
             class="num-mono min-w-0 flex-1 rounded-btn border bg-bg-primary px-2 py-1.5 text-body text-text-primary outline-none focus:border-accent"
             :class="quantityInput && !quantityValid ? 'border-danger' : 'border-border'"
           />
-          <!-- 快捷比例：按当前可用资金能买的最大手数（校园场景常用「梭哈」） -->
+          <!--
+            快捷按钮：「最大」= 按可用资金能开的**接近最大**手数。
+            ⚠️ 按 FUNDS_BUFFER 预留 5%：精确边界在价格跳动时会直接下不了单，
+               详见 computeMaxQuantity 的说明。
+          -->
           <button
             type="button"
             class="shrink-0 rounded-btn border border-border px-2 py-1.5 text-[11px] text-text-secondary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
-            title="按当前可用资金与杠杆，填入可下最大手数"
+            :title="`按当前可用资金与杠杆，填入接近最大的手数（预留 ${Math.round(FUNDS_BUFFER * 100)}% 缓冲，避免行情跳动导致保证金不足）`"
             :disabled="submitting || effectivePrice === null"
-            @click="
-              () => {
-                const price = effectivePrice
-                const bal = balance
-                if (price === null || bal === null) return
-                const eff = leverage === 0 ? positionStore.rules?.zero_leverage_effective ?? 1 : leverage
-                // 预留手续费：名义价值 × (1/eff + fee_rate) 不应超过余额
-                const maxQty = bal / (price * (1 / eff + positionStore.feeRate))
-                quantityInput = String(Math.max(0, Math.floor(maxQty * 10) / 10))
-              }
-            "
+            @click="handleMaxQuantity"
           >
             最大
           </button>
