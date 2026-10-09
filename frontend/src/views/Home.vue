@@ -286,7 +286,13 @@ onMounted(() => {
               保证金率
             </div>
             <div class="num-mono text-num-md" :class="riskTextClass(accountRisk.level)">
-              {{ marginRatio === null ? '无持仓' : formatPercent(marginRatio * 100) }}
+              <!--
+                ⚠️ 口径：marginRatio 是**小数比率**（0.5 = 50%），
+                   而 formatPercent 内部已 ×100 —— **这里不能再乘**。
+                   旧代码写的是 `formatPercent(marginRatio * 100)`，
+                   结果大 100 倍（历史 P0，共 11 处）。
+              -->
+              {{ marginRatio === null ? '无持仓' : formatPercent(marginRatio) }}
             </div>
           </div>
         </div>
@@ -350,7 +356,8 @@ onMounted(() => {
           <div class="flex min-w-0 items-baseline gap-1.5">
             <span class="shrink-0 text-[10px] text-text-secondary">保证金率</span>
             <span class="num-mono truncate-1 text-num-sm" :class="riskTextClass(accountRisk.level)">
-              {{ marginRatio === null ? '无持仓' : formatPercent(marginRatio * 100) }}
+              <!-- 同上：比率进、formatPercent 内部 ×100 —— 不要再乘 100 -->
+              {{ marginRatio === null ? '无持仓' : formatPercent(marginRatio) }}
             </span>
           </div>
         </div>

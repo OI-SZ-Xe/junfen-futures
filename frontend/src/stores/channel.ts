@@ -312,6 +312,12 @@ export const useChannelStore = defineStore('channel', () => {
 
     // ---- 1) 让出全局行情源（见文件头说明）----
     gameStore.suspend()
+    // 1b) 声明「接下来的行情属于这个频道」——
+    //     持仓 store 靠它区分「这一帧价该算到哪些仓上」：
+    //     只有 channel_id 等于本频道（或 null = Mode A）的仓才重算，
+    //     否则频道价会把 Mode A 的仓算出一个假的浮盈亏。
+    //     ⚠️ 必须在建立连接**之前**设好：第一帧 snapshot 到达时就要是对的。
+    gameStore.setPriceScope(channelId)
 
     // ---- 2) 关闭 Mode A 历史（频道没有 K 线历史，见文件头说明）----
     marketStore.setHistoryEnabled(false)
@@ -430,6 +436,7 @@ export const useChannelStore = defineStore('channel', () => {
 
     // ---- 交还全局行情源 ----
     // 顺序：先开回历史拉取（否则回 Mode A 后 K 线还是空的历史），再 resume。
+    // resume() 内部会把行情域置回 null（Mode A），因此不必在这里重复设置。
     marketStore.setHistoryEnabled(true)
     gameStore.resume()
   }

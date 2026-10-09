@@ -8,6 +8,16 @@
 #   是**同步**读取。因此本文件在构造响应时批量取价（11 个品种一次取完），
 #   而不是每个持仓读一次 —— 后者在持仓多时会产生大量重复字典查找。
 #
+#   ★ 必须**按持仓所属频道**取价（本轮 P0 修复）：
+#     Mode B/C 的行情是每个频道独立的（导演控自己频道的价）。
+#     旧实现调用的是 `market.get_all_prices()`（不传 channel_id）→ 拿到的是
+#     **Mode A 的全局价**，于是频道玩家的持仓行会显示 Mode A 的价格与浮盈；
+#     而同一次响应里的汇总（total_unrealized_pnl / account_equity）却走了
+#     `services.position.unrealized_pnl`（它**传了** channel_id）——
+#     于是**同一个响应里两处口径不一致**：明细是全局价、合计是频道价。
+#     这类不一致不会报错，只会“看起来不太对”，最难排查。
+#     现在两边都用「按频道取价」，与单笔计算完全同源。
+#
 # 【结算记录为什么单独一个子路径】
 #   设计文档 16.5 把结算单归在持仓域下（/api/position/settlements），
 #   语义上也确实属于「持仓的历史」。因此这里用 /settlements，
@@ -18,7 +28,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated, List, Optional
+from decimal import Decimal
+from typing import Annotated, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Query
 from sqlalchemy import case, func, select
@@ -47,9 +58,61 @@ DEFAULT_LIMIT: int = 50
 MAX_LIMIT: int = 200
 
 
-def _price_map() -> dict:
-    """一次性取出全部品种的最新价（见文件头说明 1）。"""
-    return market.get_all_prices()
+def _price_maps(positions: Sequence[Position]) -> Dict[Optional[int], Dict[str, Decimal]]:
+    """按「行情域」批量取价（见文件头说明 1）。
+
+    :param positions: 本轮要展示的持仓
+    :return: {channel_id: {symbol: price}}；channel_id 为 None 表示 Mode A 全局行情。
+
+    ★ 为什么按域分组，而不是每笔持仓各调一次 get_current_price：
+      11 个品种一次取完，同一个域只取一次；
+      一个账户在同一域下通常有多笔仓（不同科目/班级），分组可以让
+      “取价次数 = 域的个数”而不是“持仓笔数”。
+
+    ★ 为什么 Mode A（None）也要显式入表：
+      不传 channel_id 与传 None 在 market 里等价，但显式记录可以让
+      “这笔仓用哪张价表”变成一个**查表动作**，而不是调用方每次自己想。
+    """
+    maps: Dict[Optional[int], Dict[str, Decimal]] = {}
+    for position in positions:
+        scope = position.channel_id  # None = Mode A；数字 = Mode B/C 频道
+        if scope not in maps:
+            # get_all_prices 会用初始价补齐缺失品种，因此返回的字典总是完整的
+            maps[scope] = market.get_all_prices(scope)
+    return maps
+
+
+def _price_for(
+    position: Position,
+    price_maps: Dict[Optional[int], Dict[str, Decimal]],
+) -> Decimal:
+    """取某笔持仓的当前价（按它自己的行情域）。
+
+    ★ 三级回退的顺序与 services.position.get_current_price 完全一致：
+      本域价 → 该品种的当前价（内部会回退全局）→ 开仓价兜底。
+      开仓价兜底只防脏数据（例如品种被下线），有它就不会因为一笔脏仓
+      把整个持仓列表接口打成 500。
+
+    ⚠️ 本函数**不向外抛** SymbolNotFoundError（品种被下线时宁愿显示开仓价，
+       也不要用一笔脏仓把整个列表打成 500）；这与 services.market 的严格行为
+       不同，是**接口层**刻意做的宽化 —— 读写路径的要求不一样。
+    """
+    scope = position.channel_id
+    prices = price_maps.get(scope)
+    price = prices.get(position.symbol) if prices else None
+    if price is not None:
+        return price
+    # 兜底：该域没有这个品种的价（理论上不会发生，get_all_prices 会补齐）
+    try:
+        return market.get_current_price(position.symbol, scope)
+    except Exception:  # noqa: BLE001 —— 脏数据不该让整个列表 500
+        logger.warning(
+            "持仓取价失败，回退开仓价 position=%s symbol=%s channel=%s",
+            position.id,
+            position.symbol,
+            scope,
+        )
+        return Decimal(str(position.entry_price))
 
 
 # ===========================================================================
@@ -86,9 +149,11 @@ async def list_positions(
         ).scalars().all()
     )
 
-    prices = _price_map()
+    prices = _price_maps(rows)
     items = [
-        PositionOut.from_position(position, prices.get(position.symbol, position.entry_price))
+        # ★ 每笔持仓用**它自己那个域**的价（Mode A 全局 / 各频道独立），
+        #   与同一响应里的汇总（account_equity / total_unrealized_pnl）同源。
+        PositionOut.from_position(position, _price_for(position, prices))
         for position in rows
     ]
 
@@ -214,7 +279,6 @@ async def get_position(
     if position is None:
         raise PositionNotFoundError(f"持仓 {position_id} 不存在或不属于当前用户")
 
-    prices = _price_map()
-    return PositionOut.from_position(
-        position, prices.get(position.symbol, position.entry_price)
-    )
+    # ★ 单笔详情同样按持仓所属频道取价（与列表、与盈亏公式同一口径）
+    price = market.get_current_price(position.symbol, position.channel_id)
+    return PositionOut.from_position(position, price)

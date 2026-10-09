@@ -347,10 +347,11 @@ defineExpose({ refresh: () => load(), exportCsv })
           <span class="text-[11px] text-text-disabled">
             胜率
             <span class="num-mono text-text-secondary">
+              <!-- winRate 是后端下发的**小数比率**（0.5 = 50%）；formatPercent 内部已 ×100 -->
               {{
                 stats.winRate === null || stats.winRate === undefined
                   ? '—'
-                  : formatPercent(stats.winRate * 100, 0)
+                  : formatPercent(stats.winRate, 0)
               }}
             </span>
             （<span class="num-mono text-up">{{ stats.winCount }}</span>

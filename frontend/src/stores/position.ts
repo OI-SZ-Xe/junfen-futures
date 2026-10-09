@@ -401,6 +401,158 @@ export const usePositionStore = defineStore('position', () => {
     void fetchPositions()
   }
 
+  // =========================================================================
+  // actions：实时行情 → 持仓（本地重算，不发请求）
+  // =========================================================================
+  /**
+   * 金额量化到 4 位小数（与后端 MONEY_QUANT = Numeric(18,4) 对齐）。
+   *
+   * 为什么要量化：浮盈是每 500ms 重算一次的数，若不收敛，
+   * 界面会出现 39.99999999999999 这种尾巴（且与后端对不上）。
+   */
+  function round4(value: number): number {
+    return Math.round(value * 10000) / 10000
+  }
+
+  /**
+   * 取一笔持仓所属的「行情域」：null = Mode A 全局；数字 = 频道 id。
+   *
+   * ⚠️ 用 `?? null` 把 `undefined`（较早的接口/缓存数据）与 null 归一，
+   *    否则同一个 Mode A 会因为 undefined ≠ null 而永远匹配不上。
+   */
+  function scopeOf(position: Position): number | null {
+    return position.channel_id ?? null
+  }
+
+  /**
+   * 【P0 修复】把一帧行情应用到持仓：本地重算当前价、浮动盈亏、收益率、名义价值，
+   * 并重算账户汇总（合计保证金、合计浮盈、权益、保证金率）。
+   *
+   * 由 `stores/game.ts` 在每帧 tick/snapshot 之后调用
+   * （Mode A 与频道 tick 都会经过同一条管道，见 game.handlePrices）。
+   *
+   * ★★ 修的是什么 ★★
+   *   修复前：`current_price` / `unrealized_pnl` 只在 `fetchPositions()` 时赋值，
+   *   而前端**没有任何轮询** —— 挂载、下单、平仓、强平、侧边栏导航才拉一次。
+   *   于是 K 线在跳、持仓的「当前价」却永远停在开仓价，浮动盈亏恒为 0.00。
+   *
+   * ★ 公式与后端 services/position **逐项一致**（否则界面与后端会对不上）：
+   *      做多 pnl = (当前价 − 开仓价) × 数量
+   *      做空 pnl = (开仓价 − 当前价) × 数量
+   *      roe      = pnl ÷ 保证金（保证金为 0 时为 null）
+   *      名义价值 = 当前价 × 数量
+   *      权益     = 可用余额 + Σ保证金 + Σ浮盈     （**净值**，不是“余额 + 浮盈”）
+   *      保证金率 = (权益 − Σ保证金) ÷ Σ保证金     （无持仓时 null，与后端的 Infinity → null 一致）
+   *
+   * ★ 为什么权益要把「占用保证金」加回来：
+   *   开仓时保证金已从余额里扣掉（冻结），所以 balance 是**可用资金**。
+   *   漏加这一项会把保证金减两次 → 保证金率变负 → 一开仓就爆仓（历史 P0）。
+   *   详见 services/position.account_equity 的长说明（后端同一条推导）。
+   *
+   * ★ 为什么按「行情域」过滤（channelId 参数）：
+   *   同一账户可能同时持有 Mode A（channel_id = null）与频道仓。
+   *   而 prices 里只有**当前这一路**的价 —— 把它套到另一域的仓上，
+   *   会算出一个看似正常、实则完全错的浮盈亏。因此只重算同域的仓，
+   *   不同域的仓保持上一次的已知值（诚实：它是旧值，不是错的模拟值）。
+   *
+   * ★ 性能：只在**某个格子的价真的变了**时才替换数组（shallowRef →
+   *   整组替换会触发重渲染，而重渲染是有代价的），
+   *   价格没动时直接 return，一次分配都不做。
+   *
+   * ⚠️ 本函数**不碰** userStore.balance（余额的变动只发生在成交/结算/分红/贷款，
+   *    由后端推送与接口返回）。它只是用当前余额把权益重算一次。
+   *
+   * @param prices    品种代码 → 最新价（缺的品种跳过）
+   * @param channelId 这一路行情所属的域：null = Mode A；数字 = 频道 id
+   */
+  function applyMarketPrices(prices: Record<string, number>, channelId: number | null): void {
+    const list = positions.value
+    if (list.length === 0) return
+
+    let changed = false
+    const next: Position[] = list.map((position) => {
+      // 已平仓的仓不参与（后端也不把它算进权益/保证金），也不该跟行情
+      if (position.status !== 'open') return position
+      // 只重算与这一路行情**同域**的仓（见上方说明）
+      if (scopeOf(position) !== channelId) return position
+
+      const price = prices[position.symbol]
+      if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return position
+      // 价格没变 → 保留**同一个对象引用**（既不重渲染，也不重建对象）
+      if (price === position.current_price) return position
+
+      changed = true
+      const qty = position.quantity
+      const pnl = round4(
+        position.side === 'long'
+          ? (price - position.entry_price) * qty
+          : (position.entry_price - price) * qty,
+      )
+      const margin = position.margin
+
+      return {
+        ...position,
+        current_price: price,
+        unrealized_pnl: pnl,
+        // 收益率：保证金为 0 只可能出现在脏数据里，直接相除会得到 Infinity → 显式判零
+        roe: margin === 0 ? null : pnl / margin,
+        notional: round4(price * qty),
+      }
+    })
+
+    if (!changed) return
+
+    // shallowRef 数组：必须**整组替换**才会触发视图更新（改字段不会）
+    positions.value = next
+    recomputeSummary()
+  }
+
+  /**
+   * 用本地最新的持仓重算账户汇总（保持「汇总 = 明细之和」这一不变式）。
+   *
+   * ★ 为什么必须重算汇总而不能只改明细：
+   *   若浮盈随 tick 跳、而权益/保证金率仍是上一次接口的快照，
+   *   界面上会出现「浮亏在涨、保证金率却不动」的矛盾 ——
+   *   而保证金率是玩家判断“离爆仓还有多远”的唯一依据，
+   *   一个停滞的保证金率比没有还危险（它会让人以为还安全）。
+   *
+   * ★ 余额取 `balance` getter（优先用户档案里的实时值）：
+   *   分红/结算/贷款会改余额，且由 player_update 直接推进 profile，
+   *   比 summary.balance（上一次列表请求时的值）更新。
+   *
+   * ⚠️ 无持仓时保证金率给 null（与后端把 Infinity 转成 null 一致），
+   *    界面据此显示「无持仓」而不是 0%（0% 会被误读为已爆仓）。
+   */
+  function recomputeSummary(): void {
+    const current = summary.value
+    if (!current) return
+
+    const open = positions.value.filter((item) => item.status === 'open')
+
+    let marginSum = 0
+    let pnlSum = 0
+    for (const item of open) {
+      marginSum += item.margin
+      pnlSum += item.unrealized_pnl
+    }
+    const totalMarginValue = round4(marginSum)
+    const totalPnlValue = round4(pnlSum)
+
+    // 可用余额：优先用档案里的实时值（见上方说明）
+    const available = balance.value ?? current.balance
+    const equity = round4(available + totalMarginValue + totalPnlValue)
+
+    summary.value = {
+      ...current,
+      items: positions.value,
+      count: positions.value.length,
+      total_margin: totalMarginValue,
+      total_unrealized_pnl: totalPnlValue,
+      account_equity: equity,
+      margin_ratio: totalMarginValue > 0 ? (equity - totalMarginValue) / totalMarginValue : null,
+    }
+  }
+
   /** 消费强平通知（弹窗展示完调用，避免重复弹） */
   function consumeLiquidation(): LiquidationEvent | null {
     const event = pendingLiquidation.value
@@ -585,6 +737,7 @@ export const usePositionStore = defineStore('position', () => {
     closePosition,
     closeAll,
     handleLiquidation,
+    applyMarketPrices,
     consumeLiquidation,
     handoffRooftop,
     consumeRooftop,

@@ -180,10 +180,16 @@ async function handleCloseAll(): Promise<void> {
           :class="riskTextClass(risk.level)"
           :style="{ borderColor: riskColor(risk.level) }"
           :title="`账户保证金率（账户整体判定）；爆仓线 ${formatPercent(
-            positionStore.maintenanceMargin * 100,
+            positionStore.maintenanceMargin,
           )}`"
         >
-          保证金率 {{ formatPercent((summaryText.ratio ?? 0) * 100) }}
+          <!--
+            ⚠️ 口径（本轮修复的 P0）：`margin_ratio` / `maintenance_margin` 都是
+               **小数比率**（0.005 = 0.5%），而 formatPercent 内部已 ×100。
+               旧代码在这里写了 `* 100`，于是保证金率显示成 ×10000
+               （现场：1,041,776.32%）、爆仓线显示成 50%。
+          -->
+          保证金率 {{ formatPercent(summaryText.ratio ?? 0) }}
         </span>
       </div>
 

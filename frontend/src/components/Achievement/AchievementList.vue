@@ -126,8 +126,13 @@ const visibleItems = computed<Achievement[]>(() => {
 /** 未解锁的隐藏成就数量（后端给的数量，前端只展示） */
 const lockedHiddenCount = computed(() => achievementStore.lockedHiddenCount)
 
-/** 进度百分比文本 */
-const progressText = computed(() => formatPercent(achievementStore.progressRatio * 100, 0))
+/**
+ * 进度百分比文本。
+ *
+ * ⚠️ progressRatio 是 0~1 的小数比率，formatPercent 内部已 ×100 ——
+ *    旧代码 `formatPercent(progressRatio * 100, 0)` 会显示成 5000%（历史 P0 同源）。
+ */
+const progressText = computed(() => formatPercent(achievementStore.progressRatio, 0))
 
 /** 筛选按钮配置 */
 const filterOptions = computed(() => [

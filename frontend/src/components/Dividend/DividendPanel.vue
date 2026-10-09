@@ -373,7 +373,8 @@ onBeforeUnmount(() => {
             <div class="num-mono text-[10px] text-text-disabled">
               {{ position.quantity }} 手 · 每 {{ intervalText(position.symbol) }}
               <template v-if="rateOf(position.symbol) !== null">
-                · {{ formatPercent(rateOf(position.symbol)! * 100) }}
+                <!-- 分红比例是小数比率（0.05 = 5%）；formatPercent 内部已 ×100（不要再乘） -->
+                · {{ formatPercent(rateOf(position.symbol)!) }}
               </template>
             </div>
           </div>
@@ -440,7 +441,8 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between">
             <span class="text-[11px] text-text-primary">{{ rule.name }}</span>
             <span class="num-mono text-[11px] text-accent">
-              {{ formatPercent(rule.rate * 100) }}
+              <!-- rule.rate 是后端下发的小数比率（0.05 = 5%，0.025 = 2.5%，0.01 = 1%） -->
+              {{ formatPercent(rule.rate) }}
             </span>
           </div>
           <div class="num-mono text-[10px] text-text-disabled">

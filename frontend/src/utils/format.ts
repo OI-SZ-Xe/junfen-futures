@@ -75,11 +75,33 @@ export function formatSigned(value: number | null | undefined, digits = 2): stri
 }
 
 /**
- * 百分比格式化（输入是小数比率）。
+ * 百分比格式化（**输入是小数比率**，本函数内部 ×100）。
  *
  * @example formatPercent(0.0123)        → "1.23%"
+ * @example formatPercent(0.005)         → "0.50%"    ← 保证金率/爆仓线就是这个量级
  * @example formatSignedPercent(0.0123)  → "+1.23%"
  * @example formatSignedPercent(-0.005)  → "-0.50%"
+ *
+ * ★★ 调用方**绝对不要**再乘一次 100 ★★（这不是风格问题，是数值错误）
+ *
+ *   历史 P0（本轮修复）：`formatPercent(marginRatio * 100)` 把保证金率
+ *   显示成了 **×10000** —— 现场数据「权益 82,226.23 / 保证金 781.78」时：
+ *     正确   (82226.23 − 781.78) ÷ 781.78 = 104.178 → formatPercent 后 "10,417.76%"
+ *     实际   104.178 × 100（调用方） × 100（本函数） = 1,041,776.32%
+ *   同一根因当时共 11 处（保证金率、收益率、胜率、利率、分红率、爆仓线、成就进度）。
+ *
+ *   ⚠️ 这类错误**不会报错、不会崩**，只是数字大 100 倍（docs/09 那类静默失效）。
+ *      因此新增构建期守卫 `scripts/check-format-percent.mjs`（`npm run check:pct`）
+ *      —— 它扫描源码，一旦再出现 `formatPercent(... * 100)` 就让构建失败。
+ *
+ *   判定口径（为什么是「比率」而不是「百分数」）：
+ *     · 后端所有比率字段（margin_ratio / roe / win_rate / fee_rate /
+ *       maintenance_margin / interest_rate / dividend.rate）都是**小数比率**
+ *       （0.005 = 0.5%），见 schemas/common.Ratio；
+ *     · 同族的 `formatSignedPercent` 的调用方（K 线涨跌幅、行情列表）
+ *       传的就是比率，两者必须同一口径；
+ *     · `formatMarginRatio()` 传的也是比率。
+ *   三者一致 → 「输入比率」是本模块唯一正确的约定。
  */
 export function formatPercent(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || Number.isNaN(value)) {
@@ -88,7 +110,14 @@ export function formatPercent(value: number | null | undefined, digits = 2): str
   return `${formatMoney(value * 100, digits)}%`
 }
 
-/** 带正负号的百分比 */
+/**
+ * 带正负号的百分比（**输入同样是小数比率**，内部 ×100）。
+ *
+ * @example formatSignedPercent(0.0123)  → "+1.23%"
+ *
+ * ⚠️ 与 formatPercent 同一约定：调用方不要再 ×100
+ *    （K 线涨跌幅 / 行情列表 / 信号弹窗传的都是比率，已核对）。
+ */
 export function formatSignedPercent(value: number | null | undefined, digits = 2): string {
   if (value === null || value === undefined || Number.isNaN(value)) {
     return '—'
@@ -159,6 +188,10 @@ export function formatLeverage(leverage: number | null | undefined): string {
  *
  * 后端把无持仓时的 Infinity 转成了 null（schemas/common._json_ratio），
  * 因此 null 要显示成「—」而不是 0%（0% 会被误读为「已爆仓」）。
+ *
+ * ★ 保证金率**只应该**通过本函数显示：它把「null = 无持仓」这个语义
+ *   一次性处理掉，调用方直接 `formatPercent(ratio * 100)` 会同时踩两个坑
+ *   （数值 ×100 与 null 变成 "0.00%"）。
  */
 export function formatMarginRatio(ratio: number | null | undefined): string {
   if (ratio === null || ratio === undefined || Number.isNaN(ratio)) {

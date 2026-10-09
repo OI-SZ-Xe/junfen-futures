@@ -94,11 +94,16 @@ const pnlDirection = computed<1 | -1 | 0>(() => {
   return pnl > 0 ? 1 : -1
 })
 
-/** 收益率（后端已算 roe；保证金为 0 时为 null） */
+/**
+ * 收益率（后端已算 roe；保证金为 0 时为 null）。
+ *
+ * ⚠️ roe 是**小数比率**（0.5 = +50%），formatPercent 内部已 ×100 ——
+ *    旧代码写 `formatPercent(props.position.roe * 100)`，显示大 100 倍（历史 P0）。
+ */
 const roeText = computed(() =>
   props.position.roe === null || props.position.roe === undefined
     ? '—'
-    : formatPercent(props.position.roe * 100),
+    : formatPercent(props.position.roe),
 )
 
 // ===========================================================================
@@ -285,7 +290,8 @@ function toggle(): void {
           <span class="text-[10px] text-text-disabled">（账户整体）</span>
         </span>
         <span class="num-mono" :class="riskTextClass(risk.level)">
-          {{ risk.ratio === null ? '—' : formatPercent(risk.ratio * 100) }}
+          <!-- risk.ratio 是小数比率，formatPercent 内部已 ×100（不要再乘） -->
+          {{ risk.ratio === null ? '—' : formatPercent(risk.ratio) }}
         </span>
       </div>
 
@@ -305,7 +311,8 @@ function toggle(): void {
       <div class="flex items-center justify-between gap-2">
         <span class="text-text-secondary">爆仓线</span>
         <span class="num-mono text-text-disabled">
-          保证金率 ≤ {{ formatPercent(maintenanceMargin * 100) }}
+          <!-- maintenanceMargin = 0.005（小数比率）→ 显示「0.50%」；旧代码多乘一次 100 会显示 50% -->
+          保证金率 ≤ {{ formatPercent(maintenanceMargin) }}
         </span>
       </div>
 

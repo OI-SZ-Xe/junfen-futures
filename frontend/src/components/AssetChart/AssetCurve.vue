@@ -608,7 +608,8 @@ const rangeHint = computed(() => {
       <div class="bg-bg-secondary px-3 py-2">
         <div class="text-[11px] text-text-secondary">收益率</div>
         <div class="num-mono text-num-sm" :class="isProfit ? 'text-up' : 'text-down'">
-          {{ rate === null ? '—' : formatPercent(rate * 100) }}
+          <!-- rate 是小数比率（0.05 = +5%）；formatPercent 内部已 ×100，不要再乘 -->
+          {{ rate === null ? '—' : formatPercent(rate) }}
         </div>
       </div>
     </footer>

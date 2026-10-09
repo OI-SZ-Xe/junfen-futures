@@ -440,7 +440,8 @@ watch(
         <p v-else class="text-[10px] text-text-disabled">
           上限 <span class="num-mono">{{ money(maxBorrow) }}</span>
           · 每 <span class="num-mono">{{ loanStore.interestIntervalS }}</span> 秒计息
-          <span class="num-mono">{{ formatPercent(loanStore.interestRate * 100) }}</span>
+          <!-- interestRate 是小数比率（0.05 = 5%）；formatPercent 内部已 ×100（不要再乘） -->
+          <span class="num-mono">{{ formatPercent(loanStore.interestRate) }}</span>
           · 同时只能有一笔未结清贷款
         </p>
       </div>
@@ -545,7 +546,7 @@ watch(
       >
         <li>· 最高借款 {{ formatMoney(loanStore.maxAmount) }}</li>
         <li>
-          · 利息 <span class="num-mono">{{ formatPercent(loanStore.interestRate * 100) }}</span>
+          · 利息 <span class="num-mono">{{ formatPercent(loanStore.interestRate) }}</span>
           / <span class="num-mono">{{ loanStore.interestIntervalS }}</span> 秒（单利）
         </li>
         <li>· 先还本金，本金还完利息冻结（不再增长）</li>

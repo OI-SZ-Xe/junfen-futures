@@ -26,6 +26,13 @@
  * 与 user store 的关系：player_update 只携带 balance（不含完整 profile），
  * 因此这里用 patchProfile({ balance }) 增量更新，而不是重建整个用户对象
  * （重建会导致顶栏昵称等字段闪烁）。
+ *
+ * 与 position store 的关系（本轮新增）：每帧行情除了喂给 market（K 线），
+ * 还会调 `positionStore.applyMarketPrices(prices, 行情域)` 把
+ * 「当前价 / 浮盈亏 / 权益 / 保证金率」在本地重算 —— 否则持仓列一直显示
+ * 开仓那一刻的快照（当前价不动、浮盈亏恒为 0）。
+ * 行情域（Mode A 还是某个频道）由 channel store 通过 setPriceScope() 声明，
+ * 以免频道价被算到 Mode A 的仓上。
  */
 
 import { defineStore } from 'pinia'
@@ -185,6 +192,27 @@ let clientEpoch = 0
    */
   const suspended = ref(false)
 
+  /**
+   * 当前这一路行情属于哪个「行情域」：
+   *   null  → **Mode A 全局行情**（/ws/game）
+   *   数字  → 某个**频道**（/ws/channel/{id}）
+   *
+   * ★★ 为什么需要它（它防的是一个真实的错账）★★
+   *   持仓的「当前价 / 浮盈亏」现在会随 tick 本地重算（见
+   *   position.applyMarketPrices）。而 prices 是**全局单例**：
+   *   进频道后里面装的是**频道价**（导演可能把数学控在 3.00），
+   *   而账户里可能还留着 Mode A 的仓（channel_id = null）。
+   *   若不加区分地把当前 prices 套到**所有**持仓上，
+   *   Mode A 的仓就会被频道价算出一个假的浮盈亏（而且不会报错）。
+   *
+   *   因此持仓侧在重算前先比对「持仓的 channel_id」与「这一路行情的域」：
+   *   只有同域的持仓才被重算，其它持仓保持上一次的已知值（诚实：它是旧值，
+   *   而不是一个用错价格算出来的好看数字）。
+   *
+   *   由 channel store 在 connect() 时调 setPriceScope(id)、disconnect() 时置回 null。
+   */
+  const priceScopeChannelId = ref<number | null>(null)
+
   /** 自增序号（news/event 的本地 id） */
   let seq = 0
 
@@ -265,6 +293,29 @@ let clientEpoch = 0
     //   tick 是每 500ms 一次的热路径，显式调用比 watch 一个含 11 个键的
     //   响应式对象更便宜、也更容易看出数据流向（单向依赖：game → market）。
     useMarketStore().ingestTick(prices, stamp)
+
+    // ---- 再把这一帧转交给持仓 store：本地重算「当前价 / 浮盈亏 / 权益 / 保证金率」----
+    //
+    // ★★ 修的是一个真实 P0（持仓当前价与浮盈亏永远是 0 / 等于开仓价）★★
+    //   修复前：持仓的 current_price / unrealized_pnl 只在 fetchPositions() 时
+    //   赋值一次，而前端**没有任何轮询**（只在挂载、下单、平仓、强平、侧边栏
+    //   导航时拉一次）—— 于是 K 线在跳、持仓的“当前价”却定在开仓价不动。
+    //
+    //   为什么在**前端重算**而不是每次 tick 发一个请求：
+    //     · 500ms × 每次一个持仓列表请求，代价与收益完全不成比例；
+    //     · 价格就在手里（同一帧的 prices），公式在后端也是**一行**：
+    //         long : pnl = (当前价 − 开仓价) × 数量
+    //         short: pnl = (开仓价 − 当前价) × 数量
+    //         equity = 可用余额 + Σ保证金 + Σ浮盈；ratio = (equity − Σ保证金) ÷ Σ保证金
+    //       与 services/position 逐项对应，属于「同一公式在前端的只读投影」。
+    //
+    //   ⚠️ 后端仍是**唯一权威**：爆仓判定、强平顺序、结算金额全在后端；
+    //      这里算出来的只是显示值。fetchPositions() 回来后会用后端的权威值覆盖，
+    //      两者若有差异，恰好是「前后端公式分叉了」的信号（值得当 bug 查）。
+    //
+    //   ⚠️ 必须带 priceScopeChannelId：只有与这一路行情同域的持仓才能被重算，
+    //      否则频道价会算到 Mode A 的仓上（见 priceScopeChannelId 的说明）。
+    usePositionStore().applyMarketPrices(prices, priceScopeChannelId.value)
   }
 
   function handleEvent(data: WsEventData): void {
@@ -594,6 +645,10 @@ let clientEpoch = 0
    */
   function suspend(): void {
     suspended.value = true
+    // 行情域交给频道（channel store 紧接着会调 setPriceScope(id)）。
+    // 这里先置 null 的用意：**让出期间不存在任何“当前行情域”**，
+    // 万一 setPriceScope 没被调到，也不会拿上一轮频道的价去算 Mode A 的仓。
+    priceScopeChannelId.value = null
     // 断开全局连接（不再自动重连），并清掉 Mode A 的行情与 K 线缓存 ——
     // 残留的 Mode A 历史会被 K 线图当成频道历史画出来（见 market.historyEnabled）。
     // ⚠️ 走 teardownClient（含 dispose），不能用 close —— 否则监听泄漏。
@@ -607,7 +662,23 @@ let clientEpoch = 0
   function resume(): void {
     if (!suspended.value) return
     suspended.value = false
+    // 回到全局行情：行情域相应置回 Mode A（null）
+    priceScopeChannelId.value = null
     connect()
+  }
+
+  /**
+   * 声明「接下来这一路行情属于哪个域」（由 channel store 调用）。
+   *
+   * :param channelId 频道 ID；null 表示 Mode A 全局行情
+   *
+   * ★ 为什么不把它做成一个 getter（如“看 channel store 的当前频道”）
+   *   game store 不 import channel store（依赖方向是 channel → game），
+   *   反向 import 会形成循环依赖；而且“行情域”本来就该由**谁接的 WS**
+   *   来声明，而不是由“当前在哪个频道页面”推断（两者在切换的瞬间会不一致）。
+   */
+  function setPriceScope(channelId: number | null): void {
+    priceScopeChannelId.value = channelId
   }
 
   /** 清空行情与 K 线缓存（不清新闻/持仓 —— 那些由 reset() 负责） */
@@ -639,6 +710,8 @@ let clientEpoch = 0
     // 切换账号/重置时把「让出」状态也复位：
     // 否则登出后再登录会停留在「频道模式」，全局行情永远不连。
     suspended.value = false
+    // 行情域一并复位（否则会把上一个账号的频道价当成本次行情域）
+    priceScopeChannelId.value = null
     Object.keys(prices).forEach((key) => delete prices[key])
     Object.keys(prevPrices).forEach((key) => delete prevPrices[key])
     news.value = []
@@ -677,6 +750,7 @@ let clientEpoch = 0
     achievements,
     serverTimeOffsetMs,
     suspended,
+    priceScopeChannelId,
     // getters
     isConnected,
     isMarketStalled,
@@ -693,6 +767,7 @@ let clientEpoch = 0
     syncAuth,
     suspend,
     resume,
+    setPriceScope,
     resetPrices,
     ingestPrices,
     reset,
