@@ -209,9 +209,22 @@ export const useMarketStore = defineStore('market', () => {
   /**
    * 取**历史** K 线（不含实时补丁）—— 供图表 `setData()` 使用。
    *
-   * 优先返回接口数据；接口不可用时退回「本地 1m 桶聚合出的数据」，
-   * 保证图上有东西可看。返回的数组是新引用时才会触发图表重绘，
-   * 因此这里不做任何拷贝（拷贝会让每次访问都产生新引用 → 图表每帧重绘）。
+   * 优先返回接口数据；接口不可用时退回「本地累积数据」，保证图上有东西可看。
+   *
+   * ★★ 不变量（图表的绘制方式依赖它，千万别破坏）：
+   *   本函数返回的数组在「同一根 K 线未收线期间」必须是**同一个引用**。
+   *   因为 KLineChart 用 `watch(bars, () => applyData())` 驱动 `setData()`，
+   *   一旦引用每 tick 都变，图表就会**每 500ms 重绘整图 + fitContent**：
+   *     · 玩家正在看的视野被反复拉回（没法查看历史）
+   *     · 鼠标悬浮历史 K 线时单击不断被重建（本轮 bug 的直接原因之一）
+   *     · 白花 CPU
+   *   因此：**未收线的那根绝不进历史** —— 它由 `getLiveBar()` 经 `series.update()` 负责。
+   *   这正是 useKLine 文件头写的「bars = 历史 / liveBar = 未收线」契约。
+   *
+   * ⚠️ 曾经的写法（bug）：把 `localBaseBucket`（当前未收线桶）一起合并进来。
+   *    而那个桶每 tick 都在变（high/low/close），合并出来的数组自然是新引用，
+   *    于是本地兜底路径 / 频道模式下**每 500ms 就 setData + fitContent 一次**。
+   *    这条路径正是频道页（historyEnabled=false）唯一会走的路径。
    */
   function getHistoryBars(symbol: string, periodKey: KLinePeriodKey = DEFAULT_KLINE_PERIOD): KlineBar[] {
     const apiPeriod = periodSpec(periodKey).apiPeriod
@@ -220,28 +233,53 @@ export const useMarketStore = defineStore('market', () => {
       return cached
     }
 
-    // ---- 兜底：用本地基础周期数据聚合（接口挂掉 / 刚启动还没拉到）----
+    // ---- 兜底：用本地已收线的 1m 数据聚合（接口挂掉 / 频道模式）----
     return buildLocalFallback(symbol, periodKey)
   }
 
-  /** 用本地累积的 1m 数据聚合出目标周期（兜底路径） */
+  /** 空历史统一用**同一个**数组实例：保证「仍然没有历史」时引用不变 */
+  const EMPTY_BARS: KlineBar[] = []
+
+  /**
+   * 聚合结果缓存（只用于兜底路径的聚合周期）。
+   *
+   * ★ 为什么要缓存：`aggregateBars()` 每次都返回新数组，
+   *   而上面说了「未收线期间引用必须不变」。
+   *   聚合数据只在**已收线的 1m 根数/窗口变化**时才会变，
+   *   所以用「首尾时间 + 长度」当缓存键就够了（已收线的根不会再被修改）。
+   */
+  const aggregateCache = new Map<string, { key: string; bars: KlineBar[] }>()
+
+  /** 窗口指纹：长度 + 首尾时间（任意一项变 → 需要重新聚合） */
+  function windowFingerprint(list: KlineBar[]): string {
+    if (list.length === 0) return '0'
+    return `${list.length}|${list[0].time}|${list[list.length - 1].time}`
+  }
+
+  /** 用本地累积的**已收线** 1m 数据聚合出目标周期（兜底路径） */
   function buildLocalFallback(symbol: string, periodKey: KLinePeriodKey): KlineBar[] {
     const base = localBaseHistory[symbol]
-    const current = localBaseBucket[symbol]
+    // 连一根已收线的都没有：返回**同一个**空数组（不是每次新建）
     if (!base || base.length === 0) {
-      // 连基础数据都没有：至少把当前正在走的那根返回，让图上不是全空
-      if (!current) {
-        return []
-      }
-      return aggregateBars([current], periodKey)
+      return EMPTY_BARS
     }
 
-    // 已收线的历史 + 当前未收线的一根，一起参与聚合
-    const merged = current ? [...base, current] : base
+    // 1m 直接用本地历史（它是同一个数组对象；push/splice 都是原地修改）
     if (periodSpec(periodKey).apiPeriod === '1m') {
-      return merged
+      return base
     }
-    return aggregateBars(merged, periodKey)
+
+    // 聚合周期：按窗口指纹缓存，避免每次调用都产生新引用
+    const key = `${symbol}|${periodKey}`
+    const fingerprint = windowFingerprint(base)
+    const hit = aggregateCache.get(key)
+    if (hit && hit.key === fingerprint) {
+      return hit.bars
+    }
+
+    const bars = aggregateBars(base, periodKey)
+    aggregateCache.set(key, { key: fingerprint, bars })
+    return bars
   }
 
   /**
@@ -484,6 +522,10 @@ export const useMarketStore = defineStore('market', () => {
     }
     delete localBaseHistory[symbol]
     delete localBaseBucket[symbol]
+    // 聚合缓存也要清：否则回到该品种时会拿到旧窗口的旧数组
+    for (const periodKey of PERIODS.map((p) => p.key)) {
+      aggregateCache.delete(`${symbol}|${periodKey}`)
+    }
     for (const periodKey of PERIODS.map((p) => p.key)) {
       delete activeBuckets[`${symbol}|${periodKey}`]
       activeKeys.delete(`${symbol}|${periodKey}`)
@@ -503,6 +545,7 @@ export const useMarketStore = defineStore('market', () => {
     for (const key of Object.keys(liveTs)) delete liveTs[key]
     activeKeys.clear()
     inflight.clear()
+    aggregateCache.clear()
   }
 
   /**

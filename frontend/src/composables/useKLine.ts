@@ -97,13 +97,19 @@ export function useKLine(options: UseKLineOptions) {
     return marketStore.errors[`${symbol.value}|${apiPeriod}`] ?? null
   })
 
-  /** 是否正在使用本地兜底数据（接口失败但本地有数据） */
-  const usingFallback = computed(
-    () => !!error.value && bars.value.length > 0,
-  )
-
-  /** 当前是否完全没有数据可画 */
+  /** 当前是否完全没有数据可画（历史空 **且** 连未收线那根也没有） */
   const isEmpty = computed(() => bars.value.length === 0 && liveBar.value === null)
+
+  /**
+   * 正在使用本地兜底数据（接口失败）。
+   *
+   * ★ 判据从 `bars.length > 0` 改为 `!isEmpty`：
+   *   修掉「未收线那根混进历史」后，本地兜底路径下刚开局的几秒内
+   *   `bars` 可能确实为空（还没任何一根 1m 收线），但 `liveBar` 已经有值、
+   *   图上确实在画本地数据 —— 那种情况下**仍然应该提示历史加载失败**，
+   *   否则玩家会以为“这就是全部历史”（比不提示更糟）。
+   */
+  const usingFallback = computed(() => !!error.value && !isEmpty.value)
 
   /** 当前周期档位的描述（给按钮组/标签用） */
   const periodInfo = computed(() => periodSpec(period.value))

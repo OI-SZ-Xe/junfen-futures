@@ -63,8 +63,10 @@ import {
   directionTextClass,
   formatPrice,
   formatSignedPercent,
-  formatTime,
 } from '@/utils/format'
+// 悬浮图例的**纯逻辑**（时间格式化、涨跌幅、清除判据都在里面）——
+// 抽出去是为了可测：scripts/test-kline-hover.ts 会用真库的 param 调它。
+import { resolveCrosshairBar, shouldClearHover } from '@/utils/klineHover'
 import type { KlineBar } from '@/types/api'
 
 // ===========================================================================
@@ -132,6 +134,18 @@ const hoveredDirection = ref<1 | -1 | 0>(0)
  *   构建时机：applyData（全量设置数据）时重建。
  */
 let barIndexByTime = new Map<number, number>()
+
+/**
+ * 已应用数据的「数据指纹」（symbol|period）。
+ *
+ * ★ 用途：**只在换了品种/周期时才 fitContent**。
+ *   旧实现在每次 applyData()（任何数据变化）里都调 fitContent()，
+ *   而本地兜底路径 / 频道模式下 bars 每 tick 都变 → 视野被反复拉回，
+ *   玩家根本没法查看历史（本轮 bug 的直接原因之一，已在 market store 修根）。
+ *   即使根因修了，这里也不该「每次数据变化就重置视野」——
+ *   刷新历史（接口晚到、手动点刷新）不应该把玩家的拖动/缩放位置吃掉。
+ */
+let lastFittedKey = ''
 
 /** 图表实例（刻意不用 ref，见文件头说明 1） */
 let chart: IChartApi | null = null
@@ -312,62 +326,41 @@ function createChartInstance(): void {
 function handleCrosshairMove(param: MouseEventParams<Time>): void {
   if (!chart || !series) return
 
-  // 光标移出图表：清掉图例（回到「显示最新一根」的状态）
-  if (!param.time || !param.point) {
+  // ---- 一、真正离开图表 → 清除图例 ----
+  //
+  // ★★ 为什么不能再把「param.time 缺失」当成离开（本轮修的缺陷）：
+  //   图表为「最新一根不贴边」设了 rightOffset: 4，实测（scripts/test-kline-hover）
+  //   鼠标落在最右约 4 根宽度的留白上时，库会给 `point` 有值、`time === undefined`
+  //   （库文档：“undefined if the location of the event is outside the range of
+  //   available data”）。旧实现把这种情况也清除 —— 于是**鼠标往右挪一点点，
+  //   图例就消失，而且不会自己回来**（库只在鼠标移动时发事件）。
+  //   现在：只有 `point` 缺失（真离开）才清；留白处**保留上一根的内容**。
+  if (shouldClearHover({ point: param.point })) {
     clearHover()
     return
   }
 
-  const data = param.seriesData.get(series)
-  if (!data) {
-    hoveredBar.value = null
-    return
-  }
+  // ---- 二、解析出该根的数据（纯函数，可单独测试）----
+  // 返回 null = 本次不动（例如留白、或数据正在被整体替换）——
+  // 刻意**不**清空，避免悬浮在一根上时因数据刷新而闪烁。
+  const resolved = resolveCrosshairBar({
+    time: param.time,
+    point: param.point,
+    seriesData: param.seriesData,
+    series,
+    bars: bars.value,
+    indexByTime: barIndexByTime,
+    timeFormat: hoverTimeFormat.value,
+  })
+  if (!resolved) return
 
-  // 折线系列只有 value，没有 OHLC —— 用 value 补齐成一个「扁平」bar。
-  // ⚠️ 当前所有周期都是蜡烛图（见 constants.PERIODS），这段兜底是为了
-  //     “把 constants 里 chartType 改回 line 不该连带改这里”。
-  const raw = data as Partial<CandlestickData<UTCTimestamp>> & { value?: number }
-  const close = typeof raw.close === 'number' ? raw.close : (raw.value ?? null)
-  if (close === null) return
-
-  const open = typeof raw.open === 'number' ? raw.open : close
-  const high = typeof raw.high === 'number' ? raw.high : close
-  const low = typeof raw.low === 'number' ? raw.low : close
-
-  hoveredBar.value = { time: param.time as number, open, high, low, close }
-
-  // ---- param.time 对日线可能是 BusinessDay 对象，这里只处理数值型（秒）----
-  if (typeof param.time !== 'number') {
-    hoveredTime.value = ''
-    hoveredChange.value = null
-    hoveredDirection.value = 0
-    return
-  }
-
-  hoveredTime.value = formatTime(param.time * 1000, hoverTimeFormat.value)
-
-  // ---- 涨跌幅：相对**前一根收盘**（不是相对开盘，见文件头说明）----
-  const index = barIndexByTime.get(param.time)
-  const prev = index !== undefined && index > 0 ? bars.value[index - 1] : undefined
-  const prevClose = prev?.close ?? null
-  hoveredChange.value =
-    prevClose !== null && prevClose > 0 ? (close - prevClose) / prevClose : null
-
-  // ---- 着色：优先用「相对前一根」的涨跌（与涨跌幅数字一致）；
-  //      拿不到前一根时退化为「收 vs 开」（实体方向），绝不默认成“涨” ----
-  if (hoveredChange.value !== null && hoveredChange.value !== 0) {
-    hoveredDirection.value = hoveredChange.value > 0 ? 1 : -1
-  } else if (close > open) {
-    hoveredDirection.value = 1
-  } else if (close < open) {
-    hoveredDirection.value = -1
-  } else {
-    hoveredDirection.value = 0
-  }
+  hoveredBar.value = resolved.bar
+  hoveredTime.value = resolved.timeText
+  hoveredChange.value = resolved.changePct
+  hoveredDirection.value = resolved.direction
 }
 
-/** 清空悬浮态（光标移出 / 切周期 / 切品种时调用） */
+/** 清空悬浮态（切周期/品种/重载时调用） */
 function clearHover(): void {
   hoveredBar.value = null
   hoveredTime.value = ''
@@ -438,9 +431,12 @@ function applyData(): void {
   barIndexByTime = new Map(list.map((bar, index) => [bar.time, index]))
 
   // 换品种/周期后把视野拉回最新的一段。
-  // 注意：只在「全量设置」时做，不在每个 tick 做 ——
-  // 否则每 500ms 一次 fitContent，用户拖动/缩放的视野会被不断重置。
-  if (list.length > 0) {
+  // ★ 只在**品种或周期真的变了**时才做（见 lastFittedKey 的说明）：
+  //   旧实现每次 applyData 都 fitContent，而兜底路径 / 频道模式下
+  //   bars 每 tick 都变 → 视野被反复拉回，根本无法查看历史。
+  const dataKey = `${props.symbol}|${period.value}`
+  if (list.length > 0 && dataKey !== lastFittedKey) {
+    lastFittedKey = dataKey
     chart.timeScale().fitContent()
   }
 }

@@ -15,7 +15,8 @@
     "check:pct:self": "node scripts/check-format-percent.mjs --selftest",
     "test:ws": "node scripts/test-ws-4009.mjs",
     "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
-    "format:check": "prettier --check \"src/**/*.{ts,vue,css}\""
+    "format:check": "prettier --check \"src/**/*.{ts,vue,css}\"",
+    "test:kline": "node scripts/run-test-kline-hover.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",
