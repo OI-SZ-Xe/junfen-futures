@@ -15,6 +15,9 @@
 
 // @ts-nocheck —— 测试脚本，方便起见不做严格类型（产品代码不含 @ts-nocheck）
 
+/** 由构建时 define 注入：项目根目录（见 run-test-kline-hover.mjs） */
+declare const __KLINE_TEST_ROOT__: string
+
 // ===========================================================================
 // 一、最小 DOM 桩
 // ===========================================================================
@@ -461,12 +464,226 @@ async function partB(): Promise<void> {
 }
 
 // ===========================================================================
-// 五、入口
+// 五、C 段：**渲染测试** —— 图例真的会输出 DOM 吗
+// ===========================================================================
+async function partC(): Promise<void> {
+  section('C 段 · 渲染：悬浮图例真的输出 DOM（真实 SFC + 真实 SSR 渲染）')
+
+  const { createSSRApp, h } = await import('vue')
+  const { renderToString } = await import('@vue/server-renderer')
+  const Legend = (await import('../src/components/KLine/KLineHoverLegend.vue')).default as never
+
+  /** 用真实组件渲染一次，返回 HTML */
+  const render = (props: Record<string, unknown>): Promise<string> =>
+    renderToString(createSSRApp({ render: () => h(Legend as never, props) }))
+
+  // ---- 1. 有数据 → 必须输出完整的一根 K 线 ----
+  const html = await render({
+    bar: { open: 8.1, high: 8.25, low: 8.05, close: 8.2 },
+    timeText: '2026-10-10 09:30:00',
+    changePct: 0.012345,
+    direction: 1,
+  })
+  console.log(`   渲染出的 HTML（${html.length} 字符）：`)
+  console.log('   ' + html.replace(/></g, '>\n   <').slice(0, 900))
+
+  check('渲染结果里有诊断锚点 data-kline-legend', html.includes('data-kline-legend'))
+  check('保留 pointer-events-none（保留，否则会卡住十字光标）', html.includes('pointer-events-none'))
+  for (const label of ['开', '高', '低', '收']) {
+    check(`渲染结果包含字段「${label}」`, html.includes(label))
+  }
+  check(
+    '★ 四个价格数字都在 HTML 里（开 8.10 / 高 8.25 / 低 8.05 / 收 8.20）',
+    html.includes('8.10') && html.includes('8.25') && html.includes('8.05') && html.includes('8.20'),
+    html,
+  )
+  check('时间文本在 HTML 里', html.includes('2026-10-10 09:30:00'))
+  check(
+    '涨跌幅已格式化为带正负号的百分比（+1.23%）',
+    html.includes('+1.23%'),
+    html,
+  )
+
+  // ---- 2. bar = null → 什么都不输出（不能留下一个空框）----
+  const empty = await render({ bar: null, timeText: '', changePct: null, direction: 0 })
+  check('bar 为 null 时**不输出**图例（不留空框）', !empty.includes('data-kline-legend'), empty)
+  check('bar 为 null 时 HTML 里也没有「开/高/低/收」', !/开|高|低|收/.test(empty), empty)
+
+  // ---- 3. 涨跌幅为 null（第一根）→ 显示「—」而不是编个 0 ----
+  const first = await render({
+    bar: { open: 8, high: 8, low: 8, close: 8 },
+    timeText: '2026-10-10 09:00:00',
+    changePct: null,
+    direction: 0,
+  })
+  check('无前一根时涨跌幅显示「—」（不编数字）', first.includes('—'), first)
+}
+
+// ===========================================================================
+// 六、D 段：三态决策（清 / 不动 / 更新）+ 取值兜底
+// ===========================================================================
+async function partD(): Promise<void> {
+  section('D 段 · 决策：decideHover 的三态与取值兜底（组件唯一依赖的入口）')
+
+  const { decideHover, resolveCrosshairBar } = await import('../src/utils/klineHover')
+
+  const BARS = [
+    { time: 100, open: 8, high: 8.1, low: 7.9, close: 8.05 },
+    { time: 160, open: 8.05, high: 8.2, low: 8, close: 8.15 },
+    { time: 220, open: 8.15, high: 8.3, low: 8.1, close: 8.25 },
+  ]
+  const series = { id: 'series-1' }
+  const mapOf = (data: Record<string, unknown>) => ({
+    get: (s: unknown) => (s === series ? data[s.id as string] : undefined),
+  })
+  const liveBar = { time: 280, open: 8.25, high: 8.4, low: 8.2, close: 8.35 }
+
+  // ---- 1. 更新：库给了数据 ----
+  const d1 = decideHover({
+    time: 160,
+    point: { x: 1, y: 1 },
+    seriesData: mapOf({ 'series-1': { open: 8.05, high: 8.2, low: 8, close: 8.15 } }),
+    series,
+    bars: BARS,
+  } as never)
+  check('有 seriesData → action=update', d1.action === 'update', JSON.stringify(d1))
+  if (d1.action === 'update') {
+    check('取值来源为 library', d1.resolution.source === 'library')
+    check(
+      'OHLC 与库数据一致',
+      d1.resolution.bar.open === 8.05 && d1.resolution.bar.close === 8.15,
+      JSON.stringify(d1.resolution.bar),
+    )
+    check('涨跌幅 = (8.15 − 8.05) / 8.05', Math.abs((d1.resolution.changePct ?? 0) - (8.15 - 8.05) / 8.05) < 1e-12)
+  }
+
+  // ---- 2. ★ 兜底：库取不到（seriesData 为空 / 键不匹配）→ 从本地历史取 ----
+  const d2 = decideHover({
+    time: 160,
+    point: { x: 1, y: 1 },
+    seriesData: mapOf({}),
+    series,
+    bars: BARS,
+  } as never)
+  check('★ seriesData 取不到 → 仍能 update（退到本地历史）', d2.action === 'update', JSON.stringify(d2))
+  if (d2.action === 'update') {
+    check('兜底来源标记为 local', d2.resolution.source === 'local')
+    check('兜底 OHLC 与本地历史一致', d2.resolution.bar.close === 8.15, JSON.stringify(d2.resolution.bar))
+  }
+
+  // ---- 3. ★ 兜底：未收线那根（不在已收线历史里）→ 从 liveBar 取 ----
+  const d3 = decideHover({
+    time: 280,
+    point: { x: 1, y: 1 },
+    seriesData: mapOf({}),
+    series,
+    bars: BARS,
+    liveBar,
+  } as never)
+  check('★ 未收线那根也能 update（退到 liveBar）', d3.action === 'update', JSON.stringify(d3))
+  if (d3.action === 'update') {
+    check('未收线根的 OHLC 与 liveBar 一致', d3.resolution.bar.close === 8.35, JSON.stringify(d3.resolution.bar))
+  }
+
+  // ---- 4. 不动：三条来源都没数据（不能清空，否则会闪）----
+  const d4 = decideHover({
+    time: 9999,
+    point: { x: 1, y: 1 },
+    seriesData: mapOf({}),
+    series,
+    bars: BARS,
+  } as never)
+  check('三条来源都无数据 → action=keep（保持不动，不清空）', d4.action === 'keep', JSON.stringify(d4))
+
+  // ---- 5. 清除：指针真的离开图表 ----
+  const d5 = decideHover({ time: undefined, point: undefined, seriesData: mapOf({}), series, bars: BARS } as never)
+  check('point 缺失（真离开）→ action=clear', d5.action === 'clear', JSON.stringify(d5))
+
+  // ---- 6. ★ 右侧留白：point 有值、time 缺失 → **keep**，绝不能 clear ----
+  const d6 = decideHover({ time: undefined, point: { x: 1, y: 1 }, seriesData: mapOf({}), series, bars: BARS } as never)
+  check('★ 右侧留白（point 有值 / time 缺失）→ keep（不是 clear）', d6.action === 'keep', JSON.stringify(d6))
+
+  // ---- 7. seriesData 整个缺失（旧库 / 极端情况）也不能崩 ----
+  const d7 = decideHover({ time: 220, point: { x: 1, y: 1 }, seriesData: null, series, bars: BARS } as never)
+  check('seriesData 为 null 时不抛异常且能兜底', d7.action === 'update', JSON.stringify(d7))
+
+  // ---- 8. 脏数据不崩：bar 字段不是数字 ----
+  const d8 = resolveCrosshairBar({
+    time: 220,
+    point: { x: 1, y: 1 },
+    seriesData: mapOf({ 'series-1': { open: 'x', high: null, low: undefined, close: NaN } }),
+    series,
+    bars: BARS,
+  } as never)
+  check(
+    '库返回脏数据时回退到本地历史（而不是把 NaN 显示出来）',
+    d8 !== null && d8.source === 'local' && Number.isFinite(d8.bar.close),
+    JSON.stringify(d8),
+  )
+}
+
+// ===========================================================================
+// 七、E 段：接线检查（“组件真的挂上了吗”）
+// ===========================================================================
+async function partE(): Promise<void> {
+  section('E 段 · 接线：组件真的调了这套逻辑、真的渲染了图例吗')
+
+  const { readFileSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  // ★ 项目根由构建时定入（见 run-test-kline-hover.mjs 的 define）：
+  //   测试入口会被打包到临时目录，用 import.meta.url 反推会指向 temp。
+  const srcRoot = join(__KLINE_TEST_ROOT__, 'src')
+  const chartSrc = readFileSync(join(srcRoot, 'components/KLine/KLineChart.vue'), 'utf8')
+  const legendSrc = readFileSync(join(srcRoot, 'components/KLine/KLineHoverLegend.vue'), 'utf8')
+
+  // ---- 1. 引用与渲染 ----
+  check('KLineChart 引了 KLineHoverLegend', /import\s+KLineHoverLegend\s+from\s+'@\/components\/KLine\/KLineHoverLegend\.vue'/.test(chartSrc))
+  check('模板里真的用了 <KLineHoverLegend', chartSrc.includes('<KLineHoverLegend'))
+  for (const [prop, expr] of [
+    ['bar', ':bar="hoveredBar"'],
+    ['time-text', ':time-text="hoveredTime"'],
+    ['change-pct', ':change-pct="hoveredChange"'],
+    ['direction', ':direction="hoveredDirection"'],
+  ] as const) {
+    check(`图例接了 ${prop} 这个 prop（${expr}）`, chartSrc.includes(expr))
+  }
+  check(
+    '图例在图表容器**之后**（同层 absolute，后出现的在上层）',
+    chartSrc.indexOf('ref="containerRef"') < chartSrc.indexOf('<KLineHoverLegend'),
+  )
+
+  // ---- 2. 回调真的走这套逻辑 ----
+  check('回调调了纯函数 decideHover', chartSrc.includes('decideHover('))
+  check('回调不再自己判 if（已无旧的 shouldClearHover 直接调用）', !chartSrc.includes('shouldClearHover({'))
+  check('回调包了 try/catch（异常不能静默）', /try\s*\{[\s\S]*klineDebug\.fail\(error/.test(chartSrc))
+  check('三个 action 都处理了（clear/keep/update）', chartSrc.includes("decision.action === 'clear'") && chartSrc.includes("decision.action === 'keep'"))
+  for (const ref of ['hoveredBar.value', 'hoveredTime.value', 'hoveredChange.value', 'hoveredDirection.value']) {
+    check(`回调写入了 ${ref}`, chartSrc.includes(ref))
+  }
+
+  // ---- 3. 诊断通道真的挂上 ----
+  check('onMounted 里挂了诊断通道', chartSrc.includes('attachKlineDebug('))
+  check('每次更新后记录图例状态', chartSrc.includes('markDebugState()'))
+
+  // ---- 4. 图例自身的两个“不能改坏”的细节 ----
+  check('图例根节点带 data-kline-legend 锚点', legendSrc.includes('data-kline-legend'))
+  check('图例带 pointer-events-none（否则会卡住十字光标）', legendSrc.includes('pointer-events-none'))
+  check(
+    '图例用不透明底色（bg-bg-secondary，无 /95）—— 半透明在浅色主题下会糊成一团',
+    legendSrc.includes('bg-bg-secondary') && !legendSrc.includes('bg-bg-secondary/95'),
+  )
+}
+
+// ===========================================================================
+// 八、入口
 // ===========================================================================
 async function main(): Promise<void> {
-  console.log('K 线悬浮 tooltip 测试（真实库 + 真实 store + 真实解析函数）')
+  console.log('K 线悬浮 tooltip 测试（真实库 + 真实 store + 真实组件 SSR 渲染）')
   await partA()
   await partB()
+  await partC()
+  await partD()
+  await partE()
 
   console.log()
   console.log('='.repeat(78))

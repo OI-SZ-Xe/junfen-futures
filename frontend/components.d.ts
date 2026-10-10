@@ -29,6 +29,7 @@ declare module 'vue' {
     EndingModal: typeof import('./src/components/Ending/EndingModal.vue')['default']
     EventTrigger: typeof import('./src/components/Director/EventTrigger.vue')['default']
     KLineChart: typeof import('./src/components/KLine/KLineChart.vue')['default']
+    KLineHoverLegend: typeof import('./src/components/KLine/KLineHoverLegend.vue')['default']
     Leaderboard: typeof import('./src/components/Leaderboard/Leaderboard.vue')['default']
     LeverageSlider: typeof import('./src/components/OrderPanel/LeverageSlider.vue')['default']
     LiquidationModal: typeof import('./src/components/Liquidation/LiquidationModal.vue')['default']

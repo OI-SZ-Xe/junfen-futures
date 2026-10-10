@@ -52,7 +52,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts'
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 import { useKLine } from '@/composables/useKLine'
 import { useMobileLayout } from '@/composables/useMobileLayout'
@@ -64,9 +64,13 @@ import {
   formatPrice,
   formatSignedPercent,
 } from '@/utils/format'
-// 悬浮图例的**纯逻辑**（时间格式化、涨跌幅、清除判据都在里面）——
+// 悬浮图例的**纯逻辑**（时间格式化、涨跌幅、三态决策都在里面）——
 // 抽出去是为了可测：scripts/test-kline-hover.ts 会用真库的 param 调它。
-import { resolveCrosshairBar, shouldClearHover } from '@/utils/klineHover'
+import { KLINE_HOVER_BUILD, decideHover } from '@/utils/klineHover'
+// 现场诊断通道（默认关闭；开启方式见 klineDebug 文件头）
+import { attachKlineDebug, klineDebug, klineDebugEnabled } from '@/utils/klineDebug'
+// 悬浮图例（拆成独立组件，便于单独渲染测试）
+import KLineHoverLegend from '@/components/KLine/KLineHoverLegend.vue'
 import type { KlineBar } from '@/types/api'
 
 // ===========================================================================
@@ -164,6 +168,61 @@ let stopThemeWatch: (() => void) | null = null
 const mounted = shallowRef(false)
 
 // ===========================================================================
+// 诊断（A145）
+// ===========================================================================
+/** 同页可能有多个 K 线组件：给它一个实例号，报告里能分清是谁 */
+let selfInstanceId = 0
+function nextInstanceId(): number {
+  if (selfInstanceId === 0) {
+    const w = window as unknown as { __KLINE_DEBUG_SEQ__?: number }
+    w.__KLINE_DEBUG_SEQ__ = (w.__KLINE_DEBUG_SEQ__ ?? 0) + 1
+    selfInstanceId = w.__KLINE_DEBUG_SEQ__
+  }
+  return selfInstanceId
+}
+
+/**
+ * 把组件的**现场状态**写进诊断通道。
+ *
+ * ★ 为什么需要它：“事件一直在跑”与“组件根本没就绪”在用户看来完全一样
+ *   （都是“界面没反应”）。把 hasChart / hasSeries / barsLength 记下来，
+ *   报告里就能一眼分开这两种情形。
+ * ★ 同时把“图例上此刻实际显示的内容”一并记下（legend*）：
+ *   这样报告里的数字可以与用户**肉眼看到的**直接对照，
+ *   而不是只给一堆原始小数让人自己推。
+ * ⚠️ 未开启开关时 mark() 立即返回，零成本；调用点很随意是故意的。
+ */
+function markDebugState(): void {
+  klineDebug.mark({
+    build: KLINE_HOVER_BUILD,
+    instance: selfInstanceId,
+    hasChart: chart !== null,
+    hasSeries: series !== null,
+    barsLength: bars.value.length,
+    mounted: mounted.value,
+    dataKey: `${props.symbol}|${period.value}`,
+    href: typeof location !== 'undefined' ? location.href : '',
+    legendTimeText: hoveredTime.value,
+    legendChangeText: hoveredChangeText.value,
+    legendBar: hoveredBar.value
+      ? {
+          open: hoveredBar.value.open,
+          high: hoveredBar.value.high,
+          low: hoveredBar.value.low,
+          close: hoveredBar.value.close,
+        }
+      : null,
+    // 探测 DOM：nextTick 之后才准确，所以用微任务
+    legendInDom: undefined,
+  })
+  // 渲染后再探测一次（Vue 的 patch 在本帧末尾完成）
+  void nextTick(() => {
+    const el = containerRef.value?.parentElement?.querySelector('[data-kline-legend]')
+    klineDebug.mark({ legendInDom: el !== null && el !== undefined })
+  })
+}
+
+// ===========================================================================
 // 数据
 // ===========================================================================
 /** symbol 需要是 ref 才能被 composable 监听 */
@@ -222,7 +281,14 @@ const hoverTimeFormat = computed(() => {
   return DATE_FORMATS.datetime
 })
 
-/** 悬浮的涨跌幅文本（带正负号；无前一根时显示「—」，不编数字） */
+/**
+ * 悬浮涨跌幅的文案。
+ *
+ * ⚠️ 自 A145 起，图例本体是 KLineHoverLegend 组件，它**自己**根据 `changePct` 算文案
+ *    （同一个 `formatSignedPercent`，避免两处口径分叉）。
+ *    这里保留一个 computed 是为了**诊断时**能直接把“当前图例上的数字”打出来，
+ *    而不是只有一串原始小数。
+ */
 const hoveredChangeText = computed(() =>
   hoveredChange.value === null ? '—' : formatSignedPercent(hoveredChange.value),
 )
@@ -324,40 +390,79 @@ function createChartInstance(): void {
 
 /** 十字光标移动：读取光标处那根 K 线，喂给图例 */
 function handleCrosshairMove(param: MouseEventParams<Time>): void {
-  if (!chart || !series) return
+  // ---- 守一层 try/catch（A145）----
+  // ★★ 为什么必须包：轻量级图表在**内部**已经把十字线画完了才调我们的回调。
+  //   若我们的回调抛错，表现是「竖线照样动、但图例永远不更新」——
+  //   而异常还可能被库吞掉，Console 里一点痕迹都没有。
+  //   所以：捕获 + 写进诊断通道（可读）+ **不影响下次事件**。
+  try {
+    if (!chart || !series) {
+      klineDebug.record({
+        time: null,
+        hasPoint: false,
+        hasSeriesData: false,
+        dataKeys: null,
+        logical: null,
+        action: 'keep',
+        reason: `回调时 chart=${chart ? '有' : '无'} series=${series ? '有' : '无'}（图表尚未就绪）`,
+      })
+      return
+    }
 
-  // ---- 一、真正离开图表 → 清除图例 ----
-  //
-  // ★★ 为什么不能再把「param.time 缺失」当成离开（本轮修的缺陷）：
-  //   图表为「最新一根不贴边」设了 rightOffset: 4，实测（scripts/test-kline-hover）
-  //   鼠标落在最右约 4 根宽度的留白上时，库会给 `point` 有值、`time === undefined`
-  //   （库文档：“undefined if the location of the event is outside the range of
-  //   available data”）。旧实现把这种情况也清除 —— 于是**鼠标往右挪一点点，
-  //   图例就消失，而且不会自己回来**（库只在鼠标移动时发事件）。
-  //   现在：只有 `point` 缺失（真离开）才清；留白处**保留上一根的内容**。
-  if (shouldClearHover({ point: param.point })) {
-    clearHover()
-    return
+    // ---- 一、交给纯函数做三态决策（清 / 不动 / 更新）----
+    // 为什么不再在组件里手写 if：
+    //   旧 bug（把右侧留白当成“离开图表”）就出在这段三态判断上。
+    //   抽成 decideHover() 后，三种情形都能被逐条断言，组件只剩“写 ref”。
+    const decision = decideHover({
+      time: param.time,
+      point: param.point,
+      seriesData: param.seriesData,
+      series,
+      bars: bars.value,
+      indexByTime: barIndexByTime,
+      liveBar: liveBar.value,
+      timeFormat: hoverTimeFormat.value,
+    })
+
+    // ---- 诊断记录（默认零开销：开关关着时 record 立即返回）----
+    if (klineDebugEnabled()) {
+      const data = param.seriesData?.get(series) as Record<string, unknown> | undefined
+      klineDebug.record({
+        time: typeof param.time === 'number' ? param.time : (param.time ? String(param.time) : null),
+        hasPoint: Boolean(param.point),
+        hasSeriesData: Boolean(data),
+        dataKeys: data ? Object.keys(data).sort().join(',') : null,
+        logical: typeof param.logical === 'number' ? param.logical : null,
+        action: decision.action,
+        source: decision.action === 'update' ? decision.resolution.source : undefined,
+        bar: decision.action === 'update' ? decision.resolution.bar : undefined,
+        reason:
+          decision.action === 'update'
+            ? `来源=${decision.resolution.source}`
+            : decision.action === 'keep'
+              ? '三条取值来源都没有数据（库/本地历史/未收线）'
+              : 'param.point 缺失 → 视为离开图表',
+      })
+    }
+
+    if (decision.action === 'clear') {
+      clearHover()
+      return
+    }
+    if (decision.action === 'keep') return
+
+    // ---- 二、写入状态（只做这一件事）----
+    const { resolution } = decision
+    hoveredBar.value = resolution.bar
+    hoveredTime.value = resolution.timeText
+    hoveredChange.value = resolution.changePct
+    hoveredDirection.value = resolution.direction
+    // 记录“图例上现在显示什么”与“DOM 里到底有没有它”（诊断用；关着时零成本）
+    markDebugState()
+  } catch (error) {
+    // 绝不让一次异常打断后续所有事件（而且要把痕迹留在诊断通道里）
+    klineDebug.fail(error, 'handleCrosshairMove')
   }
-
-  // ---- 二、解析出该根的数据（纯函数，可单独测试）----
-  // 返回 null = 本次不动（例如留白、或数据正在被整体替换）——
-  // 刻意**不**清空，避免悬浮在一根上时因数据刷新而闪烁。
-  const resolved = resolveCrosshairBar({
-    time: param.time,
-    point: param.point,
-    seriesData: param.seriesData,
-    series,
-    bars: bars.value,
-    indexByTime: barIndexByTime,
-    timeFormat: hoverTimeFormat.value,
-  })
-  if (!resolved) return
-
-  hoveredBar.value = resolved.bar
-  hoveredTime.value = resolved.timeText
-  hoveredChange.value = resolved.changePct
-  hoveredDirection.value = resolved.direction
 }
 
 /** 清空悬浮态（切周期/品种/重载时调用） */
@@ -537,11 +642,18 @@ onMounted(() => {
   createChartInstance()
   mounted.value = true
 
+  // ★ 挂诊断通道（A145）：无论开关是否开启都挂 ——
+  //   因为“window 上有没有 __KLINE_DEBUG__”本身就回答了
+  //   “用户浏览器里跑的是不是带修复的构建”这个常见困惑。
+  attachKlineDebug(nextInstanceId())
+  markDebugState()
+
   // 首屏尺寸：等一帧，让父容器的 flex 布局先算完（否则常拿到 0 高）
   requestAnimationFrame(() => {
     handleResize()
     applyData()
     applyLiveBar()
+    markDebugState()
   })
 
   resizeObserver = new ResizeObserver(() => handleResize())
@@ -563,7 +675,10 @@ onBeforeUnmount(() => {
 })
 
 // ---- 数据变化 → 全量重绘（只在换品种/周期/重载时）----
-watch(bars, () => applyData())
+watch(bars, () => {
+  applyData()
+  markDebugState()
+})
 
 // ---- 实时 tick → 只更新最后一根 ----
 watch(liveBar, () => applyLiveBar())
@@ -664,51 +779,17 @@ watch([period, () => props.symbol], () => {
       <div ref="containerRef" class="absolute inset-0" :style="{ height: height as string }" />
 
       <!--
-        悬停图例（十字光标信息）：指针事件必须关闭，否则会挡住图表的鼠标/触摸事件。
-        ★ 底色用不透明令牌（bg-bg-secondary）而不是半透明：
-          半透明时浅色主题下会与白底 K 线糊在一起，数字看不清；
-          深色主题下又会把柱体透出来。不透明 + 细边框，两套主题下都清晰。
+        悬停图例（十字光标信息）。拆成独立组件：
+          · 它只吃 props（不依赖图表实例）→ 可以**单独 SSR 渲染并断言 DOM**；
+          · 带 data-kline-legend 锚点 → 诊断时能直接判断“DOM 里到底有没有它”。
+        指针事件在组件内部关闭（否则鼠标滑到它上面会卡住十字光标）。
       -->
-      <div
-        v-if="hoveredBar"
-        class="pointer-events-none absolute left-2 top-2 rounded-card border border-border bg-bg-secondary/95 px-2.5 py-1.5 text-[11px] shadow-low backdrop-blur-sm"
-      >
-        <!-- 时间 + 涨跌幅（需求要求“时间”与“涨跌幅”都要有） -->
-        <div class="mb-1 flex items-center gap-2">
-          <span class="num-mono text-text-secondary">{{ hoveredTime }}</span>
-          <span class="num-mono" :class="directionTextClass(hoveredDirection)">
-            {{ hoveredChangeText }}
-          </span>
-        </div>
-
-        <!-- 开 / 高 / 低 / 收：均按该根自己的方向着色（红涨绿跌） -->
-        <div class="flex flex-wrap gap-x-2.5 gap-y-0.5">
-          <span class="text-text-disabled">
-            开
-            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
-              {{ formatPrice(hoveredBar.open) }}
-            </span>
-          </span>
-          <span class="text-text-disabled">
-            高
-            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
-              {{ formatPrice(hoveredBar.high) }}
-            </span>
-          </span>
-          <span class="text-text-disabled">
-            低
-            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
-              {{ formatPrice(hoveredBar.low) }}
-            </span>
-          </span>
-          <span class="text-text-disabled">
-            收
-            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
-              {{ formatPrice(hoveredBar.close) }}
-            </span>
-          </span>
-        </div>
-      </div>
+      <KLineHoverLegend
+        :bar="hoveredBar"
+        :time-text="hoveredTime"
+        :change-pct="hoveredChange"
+        :direction="hoveredDirection"
+      />
 
       <!-- 十字光标提示（首次显示时给一句说明，避免玩家不知道可以悬停） -->
       <!--

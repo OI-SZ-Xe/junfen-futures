@@ -16,7 +16,8 @@
     "test:ws": "node scripts/test-ws-4009.mjs",
     "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
     "format:check": "prettier --check \"src/**/*.{ts,vue,css}\"",
-    "test:kline": "node scripts/run-test-kline-hover.mjs"
+    "test:kline": "node scripts/run-test-kline-hover.mjs",
+    "diag:kline": "node -e \"process.stdout.write(require('fs').readFileSync('scripts/diag-kline-console.js','utf8'))\""
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",
