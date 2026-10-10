@@ -52,6 +52,8 @@ export { default as AssetCurve } from './AssetChart/AssetCurve.vue'
 
 // ---- 贷款 ----
 export { default as LoanPanel } from './Loan/LoanPanel.vue'
+export { default as LoanForm } from './Loan/LoanForm.vue'
+export { default as LoanModal } from './Loan/LoanModal.vue'
 
 // ---- 成就（列表 + 解锁 toast）----
 export { default as AchievementList } from './Achievement/AchievementList.vue'

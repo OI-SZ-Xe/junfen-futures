@@ -12,8 +12,20 @@
        watch(bars)    → series.setData()   （只在换品种/周期/重载时发生）
        watch(liveBar) → series.update()    （每个 tick 发生，只动最后一根）
    · 十字光标显示价格与时间 → 除库自带的价格轴/时间轴标签外，
-     顶部还有一个自定义图例，显示光标所在那根的完整 OHLC 与时间。
+     顶部还有一个自定义图例，显示光标所在那根的**完整 OHLC + 涨跌幅**与时间。
+     手机端触摸也能触发（Lightweight Charts 原生支持触摸）。
    · 顶部显示品种名 / 当前价 / 涨跌幅 → 头部条，数字用等宽字体（num-mono）。
+   · **所有周期一律蜡烛图**（含分时）—— 见 utils/constants.ts 的 PERIODS 说明。
+
+  ★ 悬浮图例的取值口径（很容易写错，所以写清楚）
+    · 时间：取**该周期的时间桶起点**（分时/1 分到秒，日线只到日期）；
+    · OHLC：直接取该根的四个价（蜡烛图数据天然就有，不自己算）；
+    · 涨跌幅：**相对前一根的收盘价**（`(本根收盘 − 前一根收盘) ÷ 前一根收盘`），
+      而不是“相对开盘”—— 后者是“实体涨跌”，与玩家看图的习惯不一致。
+      光标落在第一根（没有前一根）时显示「—」而**不编造**数字。
+    · 着色：OHLC 与涨跌幅按**该根自己的方向**着色（红涨绿跌），
+      而不是按“最右侧那根”的方向 —— 否则光标移到早一点的阴线上时，
+      数字会是红色但实际在跌（信息自相矛盾）。
 
   ★ 三个重要的实现细节
      1) 图表实例**不能**放进 ref/reactive。Vue 的响应式代理会包装它的内部对象
@@ -43,6 +55,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 import { useKLine } from '@/composables/useKLine'
+import { useMobileLayout } from '@/composables/useMobileLayout'
 import { useThemeStore } from '@/stores'
 import { CHART_COLORS, PERIODS } from '@/utils/constants'
 import {
@@ -87,6 +100,16 @@ const props = withDefaults(
 // ===========================================================================
 const themeStore = useThemeStore()
 
+/**
+ * 是否手机端（< 1024px）。
+ *
+ * ★ 这里只用来改一句提示文案（「触摸查看」/「悬停查看」）——
+ *   十字光标本身在手机与桌面是**同一套实现**：
+ *   Lightweight Charts 原生支持触摸，触摸拖动时同样会触发
+ *   `subscribeCrosshairMove`，所以不需要为手机另写一套。
+ */
+const { isMobile } = useMobileLayout()
+
 /** 图表容器 */
 const containerRef = ref<HTMLDivElement | null>(null)
 
@@ -94,6 +117,21 @@ const containerRef = ref<HTMLDivElement | null>(null)
 const hoveredBar = ref<KlineBar | null>(null)
 /** 光标的时间文本（库给的是 Time，需要自己格式化） */
 const hoveredTime = ref<string>('')
+/** 光标那根相对**前一根**的涨跌幅（小数；第一根或拿不到前一根时为 null） */
+const hoveredChange = ref<number | null>(null)
+/** 光标那根自己的方向：1 涨 / -1 跌 / 0 平（只用于图例着色） */
+const hoveredDirection = ref<1 | -1 | 0>(0)
+
+/**
+ * 时间 → 下标 的查表（用于找「前一根」）。
+ *
+ * ★ 为什么用 Map 而不是 `bars.findIndex()`：
+ *   `subscribeCrosshairMove` 在鼠标移动时**每帧都可能触发**，
+ *   而 findIndex 是 O(n)。300 根时差别不大，但这是完全不必要的开销，
+ *   且随 K 线上限提高会线性变差。Map 一次构建、查询 O(1)。
+ *   构建时机：applyData（全量设置数据）时重建。
+ */
+let barIndexByTime = new Map<number, number>()
 
 /** 图表实例（刻意不用 ref，见文件头说明 1） */
 let chart: IChartApi | null = null
@@ -156,6 +194,25 @@ const direction = computed<1 | -1 | 0>(() => {
 const changeText = computed(() => formatSignedPercent(changePct.value))
 const changeFromInitialText = computed(() => formatSignedPercent(changeFromInitialPct.value))
 
+/**
+ * 悬浮图例用的时间格式。
+ *
+ * ★ 为什么要分周期：15 分及以下的桶只差几分钟，不显示秒就分不出是哪一根；
+ *   而日线显示到秒毫无意义、还会把图例宽度撑破。
+ *   → 日线只到「日」，15 分及以下到「分」，分时/1 分精确到「秒」。
+ */
+const hoverTimeFormat = computed(() => {
+  const apiPeriod = periodInfo.value.apiPeriod
+  if (apiPeriod === '1d') return 'YYYY-MM-DD'
+  if (apiPeriod === '1m') return DATE_FORMATS.full
+  return DATE_FORMATS.datetime
+})
+
+/** 悬浮的涨跌幅文本（带正负号；无前一根时显示「—」，不编数字） */
+const hoveredChangeText = computed(() =>
+  hoveredChange.value === null ? '—' : formatSignedPercent(hoveredChange.value),
+)
+
 // ===========================================================================
 // 图表生命周期
 // ===========================================================================
@@ -201,6 +258,9 @@ function createChartInstance(): void {
       horzLines: { color: palette.grid, style: LineStyle.Dotted },
     },
     crosshair: {
+      // Normal：十字线跟随指针（不吸附）。
+      // 不用 Magnet：它会把水平线吸到收盘价上，看起来“在格子上”但不是玩家指的位置，
+      // 看盘时反而是干扰（且拖动手感会变）。
       mode: CrosshairMode.Normal,
       vertLine: {
         color: palette.textDim,
@@ -254,8 +314,7 @@ function handleCrosshairMove(param: MouseEventParams<Time>): void {
 
   // 光标移出图表：清掉图例（回到「显示最新一根」的状态）
   if (!param.time || !param.point) {
-    hoveredBar.value = null
-    hoveredTime.value = ''
+    clearHover()
     return
   }
 
@@ -265,22 +324,55 @@ function handleCrosshairMove(param: MouseEventParams<Time>): void {
     return
   }
 
-  // 折线系列只有 value，没有 OHLC —— 用 value 补齐成一个「扁平」bar，
-  // 这样图例在分时模式下也能显示价格。
+  // 折线系列只有 value，没有 OHLC —— 用 value 补齐成一个「扁平」bar。
+  // ⚠️ 当前所有周期都是蜡烛图（见 constants.PERIODS），这段兜底是为了
+  //     “把 constants 里 chartType 改回 line 不该连带改这里”。
   const raw = data as Partial<CandlestickData<UTCTimestamp>> & { value?: number }
   const close = typeof raw.close === 'number' ? raw.close : (raw.value ?? null)
   if (close === null) return
 
-  hoveredBar.value = {
-    time: param.time as number,
-    open: typeof raw.open === 'number' ? raw.open : close,
-    high: typeof raw.high === 'number' ? raw.high : close,
-    low: typeof raw.low === 'number' ? raw.low : close,
-    close,
+  const open = typeof raw.open === 'number' ? raw.open : close
+  const high = typeof raw.high === 'number' ? raw.high : close
+  const low = typeof raw.low === 'number' ? raw.low : close
+
+  hoveredBar.value = { time: param.time as number, open, high, low, close }
+
+  // ---- param.time 对日线可能是 BusinessDay 对象，这里只处理数值型（秒）----
+  if (typeof param.time !== 'number') {
+    hoveredTime.value = ''
+    hoveredChange.value = null
+    hoveredDirection.value = 0
+    return
   }
-  // param.time 对日线可能是 BusinessDay 对象，这里只处理数值型（秒）
-  hoveredTime.value =
-    typeof param.time === 'number' ? formatTime(param.time * 1000, DATE_FORMATS.datetime) : ''
+
+  hoveredTime.value = formatTime(param.time * 1000, hoverTimeFormat.value)
+
+  // ---- 涨跌幅：相对**前一根收盘**（不是相对开盘，见文件头说明）----
+  const index = barIndexByTime.get(param.time)
+  const prev = index !== undefined && index > 0 ? bars.value[index - 1] : undefined
+  const prevClose = prev?.close ?? null
+  hoveredChange.value =
+    prevClose !== null && prevClose > 0 ? (close - prevClose) / prevClose : null
+
+  // ---- 着色：优先用「相对前一根」的涨跌（与涨跌幅数字一致）；
+  //      拿不到前一根时退化为「收 vs 开」（实体方向），绝不默认成“涨” ----
+  if (hoveredChange.value !== null && hoveredChange.value !== 0) {
+    hoveredDirection.value = hoveredChange.value > 0 ? 1 : -1
+  } else if (close > open) {
+    hoveredDirection.value = 1
+  } else if (close < open) {
+    hoveredDirection.value = -1
+  } else {
+    hoveredDirection.value = 0
+  }
+}
+
+/** 清空悬浮态（光标移出 / 切周期 / 切品种时调用） */
+function clearHover(): void {
+  hoveredBar.value = null
+  hoveredTime.value = ''
+  hoveredChange.value = null
+  hoveredDirection.value = 0
 }
 
 /** 创建/重建系列（类型变化时） */
@@ -341,6 +433,9 @@ function applyData(): void {
   }
 
   lastAppliedTime = list.length > 0 ? list[list.length - 1].time : 0
+
+  // 重建「时间 → 下标」查表（悬浮图例算“前一根收盘”要用，见 handleCrosshairMove）
+  barIndexByTime = new Map(list.map((bar, index) => [bar.time, index]))
 
   // 换品种/周期后把视野拉回最新的一段。
   // 注意：只在「全量设置」时做，不在每个 tick 做 ——
@@ -479,8 +574,7 @@ watch(liveBar, () => applyLiveBar())
 
 // ---- 周期/品种变化时清掉悬停图例（否则会残留上一个周期的数据）----
 watch([period, () => props.symbol], () => {
-  hoveredBar.value = null
-  hoveredTime.value = ''
+  clearHover()
 })
 </script>
 
@@ -573,26 +667,63 @@ watch([period, () => props.symbol], () => {
       <!-- 图表容器：必须是有尺寸的块级元素；lightweight-charts 会往里插 canvas -->
       <div ref="containerRef" class="absolute inset-0" :style="{ height: height as string }" />
 
-      <!-- 悬停图例（十字光标信息）：指针事件必须关闭，否则会挡住图表的鼠标事件 -->
+      <!--
+        悬停图例（十字光标信息）：指针事件必须关闭，否则会挡住图表的鼠标/触摸事件。
+        ★ 底色用不透明令牌（bg-bg-secondary）而不是半透明：
+          半透明时浅色主题下会与白底 K 线糊在一起，数字看不清；
+          深色主题下又会把柱体透出来。不透明 + 细边框，两套主题下都清晰。
+      -->
       <div
         v-if="hoveredBar"
-        class="pointer-events-none absolute left-2 top-2 rounded-card border border-border bg-bg-secondary/90 px-2 py-1 text-[11px] shadow-low backdrop-blur-sm"
+        class="pointer-events-none absolute left-2 top-2 rounded-card border border-border bg-bg-secondary/95 px-2.5 py-1.5 text-[11px] shadow-low backdrop-blur-sm"
       >
-        <div class="num-mono mb-0.5 text-text-disabled">{{ hoveredTime }}</div>
-        <div class="flex gap-2">
-          <span class="text-text-secondary">
-            开 <span class="num-mono" :class="directionTextClass(direction)">{{ formatPrice(hoveredBar.open) }}</span>
-          </span>
-          <span class="text-text-secondary">
-            高 <span class="num-mono" :class="directionTextClass(direction)">{{ formatPrice(hoveredBar.high) }}</span>
-          </span>
-          <span class="text-text-secondary">
-            低 <span class="num-mono" :class="directionTextClass(direction)">{{ formatPrice(hoveredBar.low) }}</span>
-          </span>
-          <span class="text-text-secondary">
-            收 <span class="num-mono" :class="directionTextClass(direction)">{{ formatPrice(hoveredBar.close) }}</span>
+        <!-- 时间 + 涨跌幅（需求要求“时间”与“涨跌幅”都要有） -->
+        <div class="mb-1 flex items-center gap-2">
+          <span class="num-mono text-text-secondary">{{ hoveredTime }}</span>
+          <span class="num-mono" :class="directionTextClass(hoveredDirection)">
+            {{ hoveredChangeText }}
           </span>
         </div>
+
+        <!-- 开 / 高 / 低 / 收：均按该根自己的方向着色（红涨绿跌） -->
+        <div class="flex flex-wrap gap-x-2.5 gap-y-0.5">
+          <span class="text-text-disabled">
+            开
+            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
+              {{ formatPrice(hoveredBar.open) }}
+            </span>
+          </span>
+          <span class="text-text-disabled">
+            高
+            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
+              {{ formatPrice(hoveredBar.high) }}
+            </span>
+          </span>
+          <span class="text-text-disabled">
+            低
+            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
+              {{ formatPrice(hoveredBar.low) }}
+            </span>
+          </span>
+          <span class="text-text-disabled">
+            收
+            <span class="num-mono" :class="directionTextClass(hoveredDirection)">
+              {{ formatPrice(hoveredBar.close) }}
+            </span>
+          </span>
+        </div>
+      </div>
+
+      <!-- 十字光标提示（首次显示时给一句说明，避免玩家不知道可以悬停） -->
+      <!--
+        ★ 只在“有图且没悬停”时显示，且用极低对比度的文字：
+          它是一条**引导提示**，不应该在交易界面上抢注意力。
+      -->
+      <div
+        v-if="!hoveredBar && !isEmpty && !usingFallback"
+        class="pointer-events-none absolute right-2 top-2 rounded-tag border border-border/60 bg-bg-secondary/80 px-1.5 py-0.5 text-[10px] text-text-disabled"
+      >
+        {{ isMobile ? '触摸' : '悬停' }}查看该根 OHLC
       </div>
 
       <!-- 加载中（首次加载才显示，避免切周期时闪屏） -->

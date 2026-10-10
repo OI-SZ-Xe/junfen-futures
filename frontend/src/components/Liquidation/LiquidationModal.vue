@@ -11,6 +11,24 @@
    · 3 秒后显示确认按钮                   → 倒计时归零后出现
    · 可选震动效果（CSS animation）        → shake 动画
 
+  ★★★ 大字「本次亏损」的口径（A140，容易改错，所以写清楚）
+
+    大字直接用后端的 `total_loss`（**不自己算**），它是：
+
+        账户真实变化额 = −(平仓盈亏 − 平仓手续费 − 开仓手续费)
+
+    为什么要把**开仓**手续费也减掉：开仓那笔费在开仓时就已从余额扣了，
+    而玩家问的是“这一下我账户少了多少”。以前只减平仓费，
+    弹窗写「亏 5,585」而账户实际少了 6,525（差 940 = 开仓费），
+    玩家会以为系统算错账。
+
+    ⚠️ **拆分行必须把三项都列出来**（平仓盈亏 / 开仓手续费 / 平仓手续费），
+      否则「明细相加 ≠ 总数」—— 那比数字本身不准更糟（玩家会同时不信任两个数）。
+      三者的关是：`总数 = |平仓盈亏| + 开仓费 + 平仓费`（亏损时）。
+
+    ⚠️ 三项拆分值可能各自四舍五入过，相加与 `total_loss` 差 0.01 以内。
+      因此**总数永远以 total_loss 为准**，拆分行只标注“约”。
+
   ★★ 三个关键设计决定
 
   1) **3 秒内不允许关闭，是刻意的**（不是偷懒）
@@ -115,7 +133,15 @@ const lossAmount = computed(() => {
 })
 
 /**
- * 亏损拆分文本（如「平仓盈亏 −2.16，手续费 0.79」）。
+ * 亏损拆分文本（如「平仓盈亏 −2.16 · 开仓手续费 0.79 · 平仓手续费 0.79」）。
+ *
+ * ★★ 为什么必须把**开仓手续费**也列出来（A140）：
+ *   大字（total_loss）已经把开仓费算进去了，如果这里只写「平仓盈亏 + 平仓手续费」，
+ *   玩家自己一加会发现**对不上**（差的就是开仓费）——
+ *   那比数字不准更糟：他会同时怀疑这两个数。
+ *
+ * 容错：旧后端（或降级路径）可能不给 `open_fee`，
+ *   那就**不显示开仓费这一段**（而不是当成 0 显示“开仓手续费 0.00”去凑数）。
  *
  * 两个值都有且至少一个非零时才显示 —— 数据缺失时不编数字（宁可不显示）。
  */
@@ -126,7 +152,14 @@ const lossBreakdown = computed<string | null>(() => {
   const fee = data.fee
   if (typeof pnl !== 'number' || typeof fee !== 'number') return null
   if (pnl === 0 && fee === 0) return null
-  return `平仓盈亏 ${formatMoney(pnl)}，手续费 ${formatMoney(fee)}`
+
+  const parts = [`平仓盈亏 ${formatMoney(pnl)}`]
+  const openFee = data.open_fee
+  if (typeof openFee === 'number' && Number.isFinite(openFee) && openFee !== 0) {
+    parts.push(`开仓手续费 ${formatMoney(openFee)}`)
+  }
+  parts.push(`平仓手续费 ${formatMoney(fee)}`)
+  return parts.join(' · ')
 })
 
 /** 被强平的持仓明细（含强平价） */
@@ -287,13 +320,17 @@ onBeforeUnmount(() => {
             {{ notice && notice.by_director ? '导演强平' : '强制平仓' }}
           </div>
 
-          <!-- ---------- 大字：亏损金额（净额，含手续费）---------- -->
+          <!-- ---------- 大字：亏损金额（净额，含开仓 + 平仓两份手续费）---------- -->
           <div class="flex flex-col items-baseline gap-1">
+            <!--
+              标题写「含手续费」而不是「含平仓手续费」：两份费都含在内。
+              ★ 这个数与账户实际减少额是**同一个数**（A140），可以拿着去对账。
+            -->
             <div class="text-caption text-white/80">本次亏损（含手续费）</div>
             <div class="num-mono text-[56px] font-bold leading-none text-white drop-shadow-lg">
               {{ lossAmount === null ? '—' : formatMoney(lossAmount) }}
             </div>
-            <!-- 拆分：让玩家能自己对上帐（毛盈亏 + 手续费） -->
+            <!-- 拆分：让玩家能自己对上帐（平仓盈亏 + 开仓费 + 平仓费） -->
             <div v-if="lossBreakdown" class="num-mono text-[11px] text-white/70">
               {{ lossBreakdown }}
             </div>

@@ -20,6 +20,26 @@
       玩家在点确认前应该看到「这一下大概亏多少」，而不是平完才知道。
       注意：这里显示的是**当前浮盈**，不是最终结算值
       （成交价与当前价之间会有微小差异，最终以后端返回为准）。
+
+  ★★ 滚动与表头（本轮修复，原先是真 bug）
+
+   现象：持仓一多，只有最上面的能看见，下面的看不到也滚不动。
+
+   根因：外层 `section` 没有高度（`flex-col` 默认高度 = 内容高）。
+       它被放在 `h-[210px]` 的父容器里时，**自身会长到内容那么高**，
+       于是内层的 `flex-1 + overflow-y-auto` 永远拿不到约束高度 →
+       根本不会出现滚动条，超出部分直接被父容器裁掉（也看不到）。
+
+   修法（两条缺一不可）：
+     1) `section` 加 `h-full`（+ `overflow-hidden`）—— 把父容器的高度**接住**，
+        这样 `flex-1` 才有确定的高度可分配，内部滚动才成立；
+     2) 列标题移进滚动容器并 `sticky top-0` —— 滚到下面时仍能看到列名。
+        ⚠️ sticky 必须配**不透明底色**（bg-bg-secondary）与 z-index，
+           否则行内容会从表头底下透出来（看起来像重叠的鬼影）。
+
+   ⚠️ 空态 / 加载态**留在滚动容器之外**：
+      它们用 `h-full` 在剩余空间里垂直居中；若放进滚动容器，
+      内容高度会超出容器一屏，凭空多出一条滚动条（实际没东西可滚）。
 -->
 
 <script setup lang="ts">
@@ -35,10 +55,24 @@ import type { Position } from '@/types/model'
 
 withDefaults(
   defineProps<{
-    /** 列表高度模式：fit = 自适应父容器；fixed 由父容器给高度 */
+    /** 紧凑模式（预留给窄栏；目前不影响布局） */
     dense?: boolean
+    /**
+     * 可选的最大高度（CSS 长度）。
+     *
+     * ★ 默认 `'none'`：本组件靠 `h-full` **撑满父容器** + 内部滚动。
+     *   既有的调用点都已给定高度，且都落在需求要求的 200~300px 区间：
+     *     · Home.vue          h-[210px]
+     *     · GamePositions.vue h-[260px]
+     *     · GameTrade.vue     h-[200px]
+     *     · 手机端持仓抽屉      h-[60vh]（抽屉场景希望填满，不该被截短）
+     *   因此默认不额外加限制；若将来把它放进一个**高度不受控**的容器
+     *   （例如直接丢进普通 div），传 `max-height="min(30vh, 300px)"` 即可 ——
+     *   不用改组件。
+     */
+    maxHeight?: string
   }>(),
-  { dense: false },
+  { dense: false, maxHeight: 'none' },
 )
 
 const positionStore = usePositionStore()
@@ -160,8 +194,15 @@ async function handleCloseAll(): Promise<void> {
 </script>
 
 <template>
+  <!--
+    ★ `h-full min-h-0 overflow-hidden` 是本次滚动修复的关键两行：
+      · h-full       —— 接住父容器的高度（否则 section 会长成“内容高”）；
+      · min-h-0      —— flex 子项默认 min-height:auto，会阻止收缩到内容以下；
+      · overflow-hidden —— 防止内部内容溢出到下面的区块（如结算单）。
+  -->
   <section
-    class="flex min-h-0 flex-col border-t border-border bg-bg-secondary"
+    class="flex h-full min-h-0 flex-col overflow-hidden border-t border-border bg-bg-secondary"
+    :style="{ maxHeight }"
     data-tour="position-list"
   >
     <!-- ================= 表头 ================= -->
@@ -214,43 +255,37 @@ async function handleCloseAll(): Promise<void> {
       </div>
     </header>
 
-    <!-- ================= 列标题 ================= -->
+    <!-- ================= 列表（有持仓才渲染滚动区） ================= -->
+    <!--
+      ★ 为什么要 v-if 分成两段（而不是在一个容器里用 v-if 切换）：
+        · 有持仓时：列标题作为 sticky 首行 + 逐行数据，整体滚动；
+        · 无持仓/加载中：直接占满剩余空间并垂直居中（h-full）。
+        若把空态也塞进滚动容器，它自己的 h-full 会超出容器一屏高度，
+        于是会凭空多出一条滚动条 —— 而实际上什么可滚的都没有。
+    -->
     <div
       v-if="summaryText.count > 0"
-      class="grid shrink-0 items-center gap-2 border-b border-border/60 px-2 py-1 text-[10px] uppercase text-text-disabled"
-      :class="GRID_COLUMNS"
+      class="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain"
     >
-      <div>品种 / 方向</div>
-      <div class="text-right">数量</div>
-      <div class="text-right">开仓价</div>
-      <div class="text-right">当前价</div>
-      <div class="text-right">浮动盈亏</div>
-      <div class="text-right">保证金</div>
-      <div class="text-right">杠杆</div>
-      <div class="text-center">风险</div>
-      <div />
-    </div>
-
-    <!-- ================= 列表 ================= -->
-    <div class="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-      <!-- 加载中（首次） -->
+      <!--
+        列标题：sticky 固定在滚动区顶部（需求指定）。
+        ⚠️ 两个细节不能省：
+          · 不透明底色（bg-bg-secondary）—— 否则滚过的行会从表头下面透出来；
+          · z-10 —— sticky 元素需要显式层级，否则行内的 hover 背景会盖住它。
+      -->
       <div
-        v-if="positionStore.loadingPositions && summaryText.count === 0"
-        class="flex h-full items-center justify-center"
+        class="sticky top-0 z-10 grid items-center gap-2 border-b border-border/60 bg-bg-secondary px-2 py-1 text-[10px] uppercase text-text-disabled"
+        :class="GRID_COLUMNS"
       >
-        <span class="text-caption text-text-secondary">加载持仓中…</span>
-      </div>
-
-      <!-- 空状态 -->
-      <div
-        v-else-if="summaryText.count === 0"
-        class="flex h-full flex-col items-center justify-center gap-1 py-4"
-      >
-        <span class="text-xl">📭</span>
-        <span class="text-caption text-text-secondary">暂无持仓</span>
-        <span class="text-[11px] text-text-disabled">
-          在右侧下单面板选择品种与方向即可开仓
-        </span>
+        <div>品种 / 方向</div>
+        <div class="text-right">数量</div>
+        <div class="text-right">开仓价</div>
+        <div class="text-right">当前价</div>
+        <div class="text-right">浮动盈亏</div>
+        <div class="text-right">保证金</div>
+        <div class="text-right">杠杆</div>
+        <div class="text-center">风险</div>
+        <div />
       </div>
 
       <!-- 逐行 -->
@@ -264,6 +299,26 @@ async function handleCloseAll(): Promise<void> {
         :disabled="positionStore.submitting"
         @close="handleClose"
       />
+    </div>
+
+    <!-- 加载中（首次）：占满剩余空间并居中 -->
+    <div
+      v-else-if="positionStore.loadingPositions"
+      class="flex min-h-0 flex-1 items-center justify-center"
+    >
+      <span class="text-caption text-text-secondary">加载持仓中…</span>
+    </div>
+
+    <!-- 空状态（保持居中不变） -->
+    <div
+      v-else
+      class="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 py-4"
+    >
+      <span class="text-xl">📭</span>
+      <span class="text-caption text-text-secondary">暂无持仓</span>
+      <span class="text-[11px] text-text-disabled">
+        在右侧下单面板选择品种与方向即可开仓
+      </span>
     </div>
 
     <!-- ================= 汇总条 ================= -->

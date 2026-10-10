@@ -11,6 +11,9 @@
 #       news             S→C  新闻推送    {content, symbol, source}
 #       player_update    S→C  玩家状态    {user_id, balance, positions}
 #       liquidation      S→C  强平通知    {user_id, total_loss, reason}
+#                                  ★ A140：total_loss = 账户真实变化额，
+#                                    即 −(平仓盈亏 − 平仓费 − 开仓费)，
+#                                    detail 里另给 pnl / fee / open_fee 供拆分展示
 #       announcement     S→C  导演公告    {content}
 #       channel_status   S→C  频道状态    {status}
 #       trade            C→S  交易请求    {symbol, side, quantity, leverage, type, price}

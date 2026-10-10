@@ -311,6 +311,12 @@ async def _notify_liquidation(notice: "LiquidationNotice") -> None:
       · action_code / action_label —— 去向（buji / stay / rooftop）与按钮文案
       · closed                      —— 被强平的持仓（**含强平价**，弹窗要显示）
       · closed_count / is_insolvent / balance_after / frozen / message
+      · pnl / fee / open_fee        —— 拆分项（A140，见下）
+
+    ★ `total_loss` 的口径（A140）：**账户真实变化额**，即
+        −(平仓盈亏 − 平仓手续费 − 开仓手续费)
+      两份手续费都要减：开仓费在开仓时就已扣掉，但它同样是“这一把亏掉的钱”。
+      以前只减平仓费，弹窗会比账户实际减少额少一个开仓费。
 
     ⚠️ 这里曾经有两个问题（本步一并修掉，否则「上天台」界面永远出不来）：
       1) `_scan_liquidations_job` 明明算出了 result.action，却只把 user_id 传出来，
@@ -336,22 +342,30 @@ async def _notify_liquidation(notice: "LiquidationNotice") -> None:
 
     await broadcast.broadcast_liquidation(
         notice.user_id,
-        # ★ 净盈亏（含手续费）= 平仓盈亏 − 手续费。
-        #   场上是这样算的：平仓时 balance += pnl − fee + released_margin，
-        #   所以“本次真正亏了多少”必须把 fee 减掉。
-        total_loss=money(notice.total_pnl - notice.total_fee),
+        # ★ 净额（含**开仓 + 平仓**两份手续费）= 平仓盈亏 − 平仓费 − 开仓费。
+        #   为什么必须减两次手续费（A140）：
+        #     账号变化的完整链条是——
+        #       开仓时：balance −= margin + 开仓费
+        #       平仓时：balance += pnl − 平仓费 + 释放保证金
+        #     全平时释放保证金 = margin，两式相加 → **balance 净变化 = pnl − 两份费**。
+        #   以前只减了平仓费，于是弹窗说“亏 5,585”，而账户实际少了 6,525，
+        #   玩家会怀疑系统算错账（差的那 940 正是开仓费）。
+        total_loss=money(notice.total_pnl - notice.total_fee - notice.total_open_fee),
         reason="liquidation_insufficient",
         detail={
             "balance_after": float(notice.balance_after),
             "frozen": info.get("frozen", False),
             "message": "保证金率低于 0.5%，已被强制平仓",
-            # ---- 盈亏拆分（弹窗展示“净盈亏（含手续费）”用）----
-            # 三个都给出：前端可以只显示净额，也可以展开看拆分。
-            # ⚠️ 不要把拆分值也四舍五入后自行相减当作净额 —— 那与 total_loss
-            #    可能差 0.01（各自四舍五入）。以 total_loss 为准。
+            # ---- 盈亏拆分（弹窗展开“本次亏损”的构成用）----
+            # 四个都给出：前端可以只显示净额，也可以展开看逐项拆分。
+            # ⚠️ 不要把拆分值各自四舍五入后再相减当作净额 ——
+            #    那与 total_loss 可能差 0.01。**净额一律以 total_loss 为准**。
             "pnl": float(notice.total_pnl),
             "fee": float(notice.total_fee),
-            "net_pnl": float(money(notice.total_pnl - notice.total_fee)),
+            "open_fee": float(notice.total_open_fee),
+            "net_pnl": float(
+                money(notice.total_pnl - notice.total_fee - notice.total_open_fee)
+            ),
             # ---- 去向（前端据此决定弹窗按钮文案 / 是否显示上天台）----
             "action_code": notice.action_code,
             "action_label": notice.action_label,
@@ -555,10 +569,16 @@ class LiquidationNotice:
     #: 本次强平的**平仓盈亏**（不含手续费；亏损时为负数）
     total_pnl: Decimal = Decimal("0")
     #: 本次强平产生的**手续费合计**（平仓各收一次）
-    #: ★ 为什么必须单独带出来：弹窗要显示「净盈亏（含手续费）」，
-    #:   而 net = total_pnl − total_fee。没有它就只能显示毛盈亏，
+    #: ★ 为什么必须单独带出来：弹窗要显示「净额」，
+    #:   而净额 = total_pnl − 平仓费 − 开仓费。没有它就只能显示毛盈亏，
     #:   玩家会觉得“我明明只亏了 2.95，怎么余额少了更多”。
     total_fee: Decimal = Decimal("0")
+    #: ★ 本次强平持仓的**开仓手续费分摊合计**（A140）。
+    #:   开仓费在开仓时就已从余额扣掉，但它同样是“这一把亏掉的钱”的一部分：
+    #:     账户真实减少 = −(total_pnl − total_fee − total_open_fee)
+    #:   弹窗的大字必须用这个口径，否则会比账户变化少一个开仓费。
+    #:   ⚠️ 与 total_fee 分开保存，合并后无法解释“平仓的手续费里怎么会有开仓的”。
+    total_open_fee: Decimal = Decimal("0")
     #: 强平后余额（结算后的值，可能为负 = 资不抵债）
     balance_after: Decimal = Decimal("0")
     #: 强平后是否资不抵债（余额 < 0）
@@ -661,6 +681,7 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
                     closed_count=len(result.closed),
                     total_pnl=money(result.total_pnl),
                     total_fee=money(result.total_fee),
+                    total_open_fee=money(result.total_open_fee),
                     balance_after=money(result.balance_after),
                     is_insolvent=bool(result.is_insolvent),
                     closed=_compact_closed(result),

@@ -54,6 +54,10 @@ __all__ = [
     "AuditLogListResponse",
     "AdminChannelOut",
     "AdminChannelListResponse",
+    "AdminEventTriggerRequest",
+    "AdminEventTriggerResponse",
+    "AdminEventPersistResult",
+    "AdminEventBroadcastResult",
 ]
 
 
@@ -303,3 +307,97 @@ class AdminChannelListResponse(OrmModel):
     total: int = Field(description="频道总数")
     running_count: int = Field(description="进行中的频道数")
     online_count: int = Field(description="全站在线用户数")
+
+
+# ===========================================================================
+# 手动触发考试事件（Mode A 全局）
+# ===========================================================================
+class AdminEventTriggerRequest(OrmModel):
+    """POST /api/admin/events/trigger 请求体（**只给超级导演**）。
+
+    ★ 为什么必须有这个接口，而不能只给一个命令行脚本：
+      WebSocket 连接注册表（`ws/manager`）与 Mode A 价格引擎都是**进程内存**。
+      在 Railway Shell 里跑脚本 = 新起一个进程，它自己的 `manager` 里
+      **一条连接都没有** → 广播实际发给了 0 个客户端 → 前端永远不弹窗。
+      做成运行中 web 进程里的一个接口，广播才能真正到达浏览器。
+      （完整说明见 `scripts/trigger_exam.py` 文件头与 `docs/08` A128。）
+    """
+
+    event_type: str = Field(
+        default="final",
+        max_length=32,
+        description="事件类型：quiz 小测 / monthly 月考 / final 期末 / adaptive 适应性 / black_swan 黑天鹅",
+    )
+    symbols: Optional[List[str]] = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "候选品种池（不传 = 全部 11 个）。⚠️ 它**不是最终名单**："
+            "小测从中抽 1~2 个、月考 2~4 个、期末/适应性取全部、黑天鹅 1~全部（设计文档 7.6）"
+        ),
+    )
+    magnitude: Optional[float] = Field(
+        default=None,
+        gt=-1.001,
+        lt=1.001,
+        description=(
+            "事件幅度（0.03 = 3%）；不传则按概率分布随机。"
+            "⚠️ **符号会被忽略** —— 方向在引擎里是每个品种独立随机取正负（设计文档 7.3），"
+            "实际方向请看响应里的 directions"
+        ),
+    )
+
+
+class AdminEventPersistResult(OrmModel):
+    """落库结果的**回读校验**（不是“我提交了”，而是“我真的读到了”）。"""
+
+    channel_events: int = Field(description="channel_events 表里本次事件的行数（实际 SELECT 得到）")
+    news: int = Field(description="news 表里本次新闻的行数（实际 SELECT 得到）")
+    ok: bool = Field(description="两张表是否都写入成功（channel_events ≥ 1 且 news == 新闻数）")
+    reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "失败原因；成功时为 null。"
+            "例如「数据库不可用（DB 任务已被熔断跳过）」/「news 少写了 N 行」"
+        ),
+    )
+
+
+class AdminEventBroadcastResult(OrmModel):
+    """广播结果（真正入队的连接数）。"""
+
+    connections_before: int = Field(
+        description="广播前已注册的连接总数（0 = 没人在线，前端不可能弹窗）"
+    )
+    online_users: int = Field(description="广播前在线真实用户数（不含游客）")
+    event_delivered: int = Field(description="event 消息入队成功的连接数")
+    news_delivered: int = Field(
+        description="news 消息入队成功次数（逐条推送，故可能大于连接数）"
+    )
+
+
+class AdminEventTriggerResponse(OrmModel):
+    """POST /api/admin/events/trigger 的返回（可直接当作拍摄现场的施工单）。"""
+
+    ok: bool = Field(description="是否触发成功（参数与链路都没出错）")
+    event_type: str = Field(description="实际触发的事件类型")
+    label: str = Field(description="事件中文名（小测/月考/期末/适应性考试/黑天鹅）")
+    symbols: List[str] = Field(description="实际受影响品种（已按事件规则抽样，不是候选池）")
+    symbol_names: List[str] = Field(description="受影响品种的中文名（与 symbols 一一对应）")
+    magnitude: float = Field(description="实际施加的幅度（小数；0.03 = 3%）")
+    magnitude_applied: str = Field(description="幅度的人读文案，如「3.00%（方向随机）」")
+    directions: Dict[str, int] = Field(
+        default_factory=dict,
+        description="逐品种方向：+1 涨 / -1 跌（引擎随机决定，不可指定）",
+    )
+    news_count: int = Field(description="生成的新闻条数")
+    news: List[Dict[str, Any]] = Field(
+        default_factory=list, description="新闻明细（content/symbol/source/kind）"
+    )
+    ts: int = Field(description="本次事件的时间戳（epoch 毫秒）")
+    persisted: AdminEventPersistResult = Field(description="落库结果（回读校验）")
+    broadcast: AdminEventBroadcastResult = Field(description="广播结果")
+    note: Optional[str] = Field(
+        default=None, description="给操作者的提醒（如「当前无连接，前端不会弹窗」）"
+    )
+

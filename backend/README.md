@@ -482,6 +482,40 @@ pytest tests/test_api_channel.py tests/test_api_director.py -q
 
 ---
 
+## 六之二、手动触发考试事件（`scripts/trigger_exam.py`）
+
+> 用途：联调 / 拍摄现场「让前端弹一次窗」。走**完整链路**（引擎 → 行情 → 新闻 →
+> 落库 → WS 广播），复用调度任务那份实现（`tasks/event_task.trigger_event_now`）。
+
+```bash
+# 默认：期末（在当前进程内执行）
+python -m scripts.trigger_exam
+
+# 指定类型 / 科目 / 幅度
+python -m scripts.trigger_exam --event adaptive
+python -m scripts.trigger_exam --event final --symbols MAT,PHY
+python -m scripts.trigger_exam --event black_swan --magnitude 0.05
+
+# ★★ 推荐：打到「正在运行的服务」上（这样前端才会真的弹窗）
+python -m scripts.trigger_exam --via-api
+python -m scripts.trigger_exam --via-api --url https://xxx.up.railway.app --event final
+
+# 只校验参数、不触发
+python -m scripts.trigger_exam --dry-run
+```
+
+### 必须先知道的三个事实
+
+| 事实 | 说明 |
+|:--|:--|
+| **两种执行模式的差别** | 在 Shell 里跑脚本 = **新起一个进程**，而 WS 连接注册表与 Mode A 价格引擎都是**进程内存** —— 默认模式会真的写库，但**广播发给了 0 个客户端**（前端不弹窗）。`--via-api` 才是“真的推到浏览器” |
+| **`--symbols` 是候选池，不是最终名单** | 事件影响几个仍由规则决定：小测 1~2 个、月考 2~4 个、期末/适应性取全池、黑天鹅 1~全池（设计文档 7.6） |
+| **`--magnitude` 的符号会被忽略** | 方向在引擎里是「每个品种独立随机取正负」（设计文档 7.3）。报告里的 `directions` / 箭头才是实际方向 |
+
+失败时**不会静默退出**：参数错 → exit 2（并列出可选值）；触发/落库/校验失败 → exit 1（并给出具体原因，如“数据库不可达”）。
+
+---
+
 ## 七、目录结构
 
 ```
@@ -504,6 +538,7 @@ backend/
 ├── scripts/
 │   ├── gen_migration.py        # ★ 生成迁移并修正三类渲染缺陷（本地无需 PG）
 │   └── seed_data.py            # ★ 种子数据：42 条成就 + 超级导演（幂等 / --reset / --dry-run）
+│   └── trigger_exam.py         # ★ 手动触发考试事件（完整链路；--via-api 才真广播到浏览器）
 └── tests/                      # pytest（580+ 用例，内存 SQLite + fakeredis）
 ```
 

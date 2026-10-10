@@ -18,6 +18,8 @@
  *   news            {content, symbol, source, ts}
  *   player_update   {user_id, balance, positions}
  *   liquidation     {user_id, total_loss, reason, ...}
+ *                   ★ total_loss = **账户真实变化额**（含开仓 + 平仓两份手续费，A140）；
+ *                     detail 里另有 pnl / fee / open_fee 供弹窗做拆分展示
  *   announcement    {content}
  *   achievement     {code, name, description}
  *   connected       服务器时间与心跳间隔

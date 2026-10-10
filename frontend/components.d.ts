@@ -33,6 +33,8 @@ declare module 'vue' {
     LeverageSlider: typeof import('./src/components/OrderPanel/LeverageSlider.vue')['default']
     LiquidationModal: typeof import('./src/components/Liquidation/LiquidationModal.vue')['default']
     Loading: typeof import('./src/components/common/Loading.vue')['default']
+    LoanForm: typeof import('./src/components/Loan/LoanForm.vue')['default']
+    LoanModal: typeof import('./src/components/Loan/LoanModal.vue')['default']
     LoanPanel: typeof import('./src/components/Loan/LoanPanel.vue')['default']
     MarketList: typeof import('./src/components/Market/MarketList.vue')['default']
     MobileBottomNav: typeof import('./src/components/common/MobileBottomNav.vue')['default']

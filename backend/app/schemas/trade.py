@@ -172,7 +172,15 @@ class LiquidationOut(OrmModel):
     remaining_count: int = Field(description="强平后仍持有的持仓数")
     balance_after: Money = Field(description="强平后余额")
     total_pnl: Money = Field(description="本次强平累计盈亏")
-    total_fee: Money = Field(description="本次强平累计手续费")
+    total_fee: Money = Field(description="本次强平累计手续费（**平仓侧**）")
+    total_open_fee: Money = Field(
+        default=Decimal("0"),
+        description=(
+            "本次强平持仓的**开仓手续费分摊合计**（A140，推导值）。"
+            "开仓费在开仓时已扣，但它也属于“这一把亏掉的钱”："
+            "账户真实变化 = −(total_pnl − total_fee − total_open_fee)。"
+        ),
+    )
     is_insolvent: bool = Field(description="强平后是否仍资不抵债（余额为负）")
     action_code: Optional[str] = Field(default=None, description="爆仓后去向：buji / stay / rooftop")
     action_label: Optional[str] = Field(default=None, description="去向按钮文案")
@@ -190,6 +198,7 @@ class LiquidationOut(OrmModel):
             balance_after=result.balance_after,
             total_pnl=result.total_pnl,
             total_fee=result.total_fee,
+            total_open_fee=result.total_open_fee,
             is_insolvent=result.is_insolvent,
             action_code=action.code if action is not None else None,
             action_label=action.label if action is not None else None,

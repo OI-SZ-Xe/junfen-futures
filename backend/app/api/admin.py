@@ -47,9 +47,11 @@ from sqlalchemy import func, select
 
 from app.api.deps import ClientIp, DbSession, SuperDirectorUser
 from app.core.exceptions import (
+    AppException,
     ConflictError,
     DirectorApplicationNotFoundError,
     DirectorApplicationNotPendingError,
+    ErrorCode,
     ResourceNotFoundError,
     SelfOperationForbiddenError,
     UsernameAlreadyExistsError,
@@ -63,6 +65,10 @@ from app.models.user import User
 from app.schemas.admin import (
     AdminChannelListResponse,
     AdminChannelOut,
+    AdminEventBroadcastResult,
+    AdminEventPersistResult,
+    AdminEventTriggerRequest,
+    AdminEventTriggerResponse,
     AdminFreezeResponse,
     AdminUserActionRequest,
     AdminUserListResponse,
@@ -77,7 +83,11 @@ from app.schemas.admin import (
     DirectorReviewResponse,
 )
 from app.services.auth import get_user_by_username, normalize_username
+from app.services.engine import EVENT_LABELS
+# get_name 只从子模块导入（包出口 __all__ 里没有它，不动那个出口以免影响既有导出契约）
+from app.services.engine.symbols import get_name
 from app.services.position import money, now_utc
+from app.tasks.event_task import trigger_event_now, verify_event_persisted
 from app.ws.manager import manager
 
 logger = logging.getLogger(__name__)
@@ -772,6 +782,128 @@ async def list_all_channels(
         total=len(items),
         running_count=sum(1 for c in channels if c.status == ChannelStatus.RUNNING),
         online_count=len(manager.online_user_ids()),
+    )
+
+
+# ===========================================================================
+# 9) 手动触发考试事件（Mode A 全局）—— 拍摄 / 联调用
+# ===========================================================================
+@router.post(
+    "/events/trigger",
+    response_model=AdminEventTriggerResponse,
+    summary="手动触发考试事件（Mode A 全局）",
+    description=(
+        "以超级导演身份手动触发一次小测/月考/期末/适应性/黑天鹅，走**完整链路**："
+        "落库（channel_events + news）→ 新闻生成 → 施加到 Mode A 价格引擎 → WebSocket 广播。\n\n"
+        "⚠️ **它必须在 web 进程里执行** —— WS 连接注册表与价格引擎都是进程内存，"
+        "在 Shell 里跑一个脚本得到的是一份空内存（广播发给了 0 个客户端）。"
+        "该接口就是为了让触发发生在**真正的服务进程**里，此时命令 `backend/scripts/trigger_exam.py --via-api`。\n\n"
+        "每次调用会写一条审计日志（action=`trigger_event_global`），可事后追溯。\n\n"
+        "返回里的 `persisted` 是**回读校验**的结果（真去 SELECT 了行数），"
+        "`broadcast.connections_before` 是广播前的连接数（0 = 没人在线，不可能弹窗）。"
+    ),
+)
+async def trigger_global_event(
+    payload: AdminEventTriggerRequest,
+    admin: SuperDirectorUser,
+    session: DbSession,
+    ip: ClientIp,
+) -> AdminEventTriggerResponse:
+    """手动触发一次全局（Mode A）考试事件。
+
+    :raises AppException(400 VALIDATION_ERROR): 事件类型 / 幅度 / 品种代码非法
+    """
+    # ---- 0) 广播前的连接快照 ----
+    # ★ 必须在触发**之前**取：它回答的是“这次广播有几个潜在收件人”。
+    #   事后取会把本次事件自己推高的计数算进去（`_total_sent` 也会变）。
+    stats_before = manager.stats()
+
+    # ---- 1) 触发（完整 8 步链路，与调度任务共用同一实现）----
+    try:
+        outcome = await trigger_event_now(
+            payload.event_type,
+            symbols=payload.symbols,
+            magnitude=payload.magnitude,
+        )
+    except ValueError as exc:
+        # 参数类错误（未知事件类型 / 幅度越界 / 未知品种）→ 400，
+        # 而不是 500：这是调用方写错了，不是服务出错。
+        # ⚠️ 刻意**不**把异常文案换成通用文案 —— 它包含可选事件类型/品种列表，
+        #    直接给人看正是最有用的一条信息（与 docs/09 S1“日志要说真话”同源）。
+        raise AppException(
+            str(exc),
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"event_type": payload.event_type, "symbols": payload.symbols},
+        ) from exc
+
+    # ---- 2) 落库回读校验（不信“提交了”，只信“读到了”）----
+    persisted = await verify_event_persisted(session, outcome)
+
+    # ---- 3) 审计（谁在什么时候向全场放了一次多大的事件）----
+    await _write_audit(
+        session,
+        user_id=admin.id,
+        action="trigger_event_global",
+        detail={
+            "operator_id": admin.id,
+            "operator_username": admin.username,
+            "event_type": outcome.event_type,
+            "symbols": list(outcome.symbols),
+            "magnitude": float(outcome.magnitude),
+            "news_count": len(outcome.news),
+            "persisted_ok": persisted["ok"],
+            "delivered_events": outcome.delivered_events,
+            "delivered_news": outcome.delivered_news,
+            "connections_before": int(stats_before.get("connections", 0)),
+        },
+        ip=ip,
+    )
+    await session.commit()
+
+    # ---- 4) 给人看的提醒（专治“命令成功了但没弹窗”）----
+    connections_before = int(stats_before.get("connections", 0))
+    notes: List[str] = []
+    if connections_before == 0:
+        notes.append("触发时没有任何 WebSocket 连接，因此前端不会弹窗（数据与新闻已落库）")
+    if not persisted["ok"]:
+        notes.append(f"落库校验未通过：{persisted['reason']}")
+    if payload.magnitude is not None and float(payload.magnitude) < 0:
+        # 不静默：幅度符号确实被忽略了（引擎方向逐品种随机，设计文档 7.3）
+        notes.append("传入的幅度是负数，但符号被忽略 —— 方向由引擎逐品种随机决定")
+
+    label = EVENT_LABELS.get(outcome.event_type, outcome.event_type)
+    return AdminEventTriggerResponse(
+        ok=True,
+        event_type=outcome.event_type,
+        label=label,
+        symbols=list(outcome.symbols),
+        symbol_names=[get_name(symbol) for symbol in outcome.symbols],
+        magnitude=float(outcome.magnitude),
+        magnitude_applied=f"{float(outcome.magnitude) * 100:.2f}%（方向随机）",
+        directions=dict(outcome.directions),
+        news_count=len(outcome.news),
+        news=[
+            {
+                "content": item.get("content"),
+                "symbol": item.get("symbol"),
+                "source": item.get("source"),
+                "kind": item.get("kind"),
+                "direction": item.get("direction"),
+                "sentiment": item.get("sentiment"),
+            }
+            for item in outcome.news
+        ],
+        ts=int(outcome.ts),
+        persisted=AdminEventPersistResult(**persisted),
+        broadcast=AdminEventBroadcastResult(
+            connections_before=connections_before,
+            # manager.stats()['online_users'] 已经是一个 int（内部取了 len）
+            online_users=int(stats_before.get("online_users", 0)),
+            event_delivered=int(outcome.delivered_events),
+            news_delivered=int(outcome.delivered_news),
+        ),
+        note="；".join(notes) if notes else None,
     )
 
 

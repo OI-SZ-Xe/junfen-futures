@@ -50,6 +50,8 @@ import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
+// 贷款表单主体（与 LoanModal 共用同一份；本页也补上手机端入口）
+import LoanForm from '@/components/Loan/LoanForm.vue'
 import {
   CHANNEL_MODE_LABELS,
   CHANNEL_STATUS_LABELS,
@@ -577,6 +579,16 @@ function reconnect(): void {
         <div class="h-[60vh]">
           <PositionList />
         </div>
+      </AppDrawer>
+
+      <!-- 抽屉：贷款（与 Home.vue 一致，底部导航新增的 Tab） -->
+      <AppDrawer
+        :model-value="mobilePane === 'loan'"
+        title="贷款"
+        height="auto"
+        @update:model-value="(open) => { if (!open && mobilePane === 'loan') mobilePane = null }"
+      >
+        <LoanForm size="md" />
       </AppDrawer>
 
       <!-- 底部导航 -->

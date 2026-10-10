@@ -34,7 +34,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import session_scope
@@ -46,6 +49,8 @@ from app.services import broadcast, market
 from app.services.engine import (
     EVENT_INTERVALS_S,
     EVENT_LABELS,
+    EVENT_TYPES,
+    SYMBOLS,
     event_symbol_count,
     generate_event,
     generate_news,
@@ -61,12 +66,24 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "EventOutcome",
+    "ManualTrigger",
+    "MAX_MANUAL_MAGNITUDE",
     "run_event_check",
+    "trigger_event_now",
+    "verify_event_persisted",
     "reset_event_state",
 ]
 
 # 黑天鹅在 intervals 表之外单独处理（它是「按概率」而非「按间隔」触发）
 _BLACK_SWAN = "black_swan"
+
+# 手动触发的幅度上限（绝对值）。
+# ★ 为什么必须有上限：`ModeAEngine.trigger_event` 的乘数是 `1 + 方向×幅度`，
+#   幅度 > 1 时乘数为负（引擎会兜底 clamp 到 0.01，即价格几乎归零）。
+#   那种情况下「一次手滑把 0.3 打成 3」会把全场玩家的账户一起打爆，
+#   而操作者只是想测弹窗。因此这里硬性拒绝，报错里写清「0.03 = 3%」。
+#   （这是**输入校验**，不是新规则 —— 事件幅度分布本身仍由 engine.events 决定。）
+MAX_MANUAL_MAGNITUDE: float = 1.0
 
 # “间隔小于唤醒周期”的告警只打一次（进程级标记）。
 # 为什么必须限一次：这是配置问题，不是运行时故障 ——
@@ -181,6 +198,13 @@ class EventOutcome:
     news: List[Dict[str, Any]] = field(default_factory=list)
     superseded: List[str] = field(default_factory=list)  # 被冲突规则覆盖掉的事件
     ts: int = 0
+    # ---- 广播结果（本轮新增）----
+    # ★ 为什么放进 EventOutcome：手动触发必须能回答“到底发给了几个连接”。
+    #   现场最常见的失败就是「命令成功了，但没人在线 → 前端什么都没弹」——
+    #   若只返回“触发成功”，操作者会去查前端代码，而真因是 0 个连接。
+    #   ⚠️ “入队成功”不等于“客户端已收到”（真正的发送在各连接的 writer 任务里）。
+    delivered_events: int = 0
+    delivered_news: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -196,7 +220,86 @@ class EventOutcome:
             ],
             "superseded": list(self.superseded),
             "ts": self.ts,
+            "delivered_events": self.delivered_events,
+            "delivered_news": self.delivered_news,
         }
+
+
+# ===========================================================================
+# 手动触发参数与校验
+# ===========================================================================
+@dataclass(frozen=True)
+class ManualTrigger:
+    """一次**手动触发**的参数（脚本 / 超管接口用）。
+
+    ⚠️ 为什么不用「直接调 run_event_check」：那条路是**按时间到点**驱动的，
+       要让它触发某个指定事件，得去篡改 `_state.last_fire` 这种调度内部状态，
+       既易出错（会把下一次自然事件的计时打乱），也不是它存在的目的。
+       把「要触发什么」做成显式参数后，调度路径与手动路径可以共用同一份
+       第 3~8 步实现（见 `_run_event_check`）。
+
+    字段语义：
+      event_type  必填。quiz / monthly / final / adaptive / black_swan
+      symbols     选填。**候选品种池**（不是“最终名单”）：
+                  事件影响几个品种仍由引擎规则决定
+                  （小测 1~2 个、月考 2~4 个、期末/适应性 = 全池、黑天鹅 1~全部）。
+                  传 `["MAT","PHY"]` + `final` → 全池就是这两个；
+                  传 `["MAT","PHY"]` + `quiz` → 仍会从中**随机抽 1~2 个**
+                  （这是设计文档 7.6 的规则，脚本不另造一套）。
+                  不传 → 全部 11 个品种。
+      magnitude   选填。指定幅度（如 0.03 = 3%）；不传则按**概率分布随机抽取**。
+                  ⚠️ **符号会被忽略**：方向在引擎里是「每个品种独立随机取正负」
+                     （设计文档 7.3 原文 `direction = random.choice([-1, 1])`），
+                     因此传 -0.03 与 +0.03 效果相同。要看实际方向请读
+                     `EventOutcome.directions`。
+      ts          选填。本次事件的时间戳（epoch 毫秒）；不传取当前时间。
+                  同一批落库（channel_events / news）与广播都用它。
+    """
+
+    event_type: str
+    symbols: Optional[List[str]] = None
+    magnitude: Optional[float] = None
+    ts: Optional[int] = None
+
+    def validate(self) -> str:
+        """校验参数并返回确定的事件类型；非法直接抛 **ValueError**。
+
+        ★ 刻意**不**做“容错式修正”（如未知品种静默丢弃、幅度越界静默夹取）：
+          手动触发是运维/拍摄动作，参数写错必须立刻看到错误 ——
+          否则会得到「命令成功了，但屏幕上什么都没发生」这种最难查的结果。
+
+        ★ 做成**公开方法**而不是模块级私有函数：调用方不止调度任务，
+          还有 `POST /api/admin/events/trigger` 与 `scripts/trigger_exam.py`。
+          脚本的 `--dry-run` 需要先把参数验一遍再连数据库；
+          若验证逻辑只在私有函数里，脚本就只能再写一份 —— 两份规则必然分叉。
+
+        :raises ValueError: 事件类型非法 / 幅度越界 / 品种代码不存在
+        """
+        if self.event_type not in EVENT_TYPES:
+            raise ValueError(
+                f"未知事件类型 {self.event_type!r}，可选：{', '.join(EVENT_TYPES)}"
+            )
+
+        if self.magnitude is not None:
+            value = abs(float(self.magnitude))
+            # 0 也要拒绝：它在引擎里等于「乘数 1」= 什么都没发生，但流程会走完
+            # （落库 + 广播 + 新闻），于是屏幕上会弹一个“幅度 0%”的事件 ——
+            # 看起来像 bug，实际是参数错。宁可直接报错。
+            if not (0 < value <= MAX_MANUAL_MAGNITUDE):
+                raise ValueError(
+                    f"幅度必须在 (0, {MAX_MANUAL_MAGNITUDE}] 之间（0.03 表示 3%），"
+                    f"收到 {self.magnitude!r}"
+                )
+
+        if self.symbols:
+            unknown = [item for item in self.symbols if item not in SYMBOLS]
+            if unknown:
+                raise ValueError(
+                    f"未知品种代码：{', '.join(unknown)}；"
+                    f"可选：{', '.join(get_all_symbols())}"
+                )
+
+        return self.event_type
 
 
 # ===========================================================================
@@ -249,6 +352,8 @@ async def run_event_check() -> Optional[EventOutcome]:
     :return: 本次触发了事件 → EventOutcome；未触发 → None
 
     本函数**永不抛异常**：任何失败都会被捕获并记录，让调度器继续运行。
+    ⚠️ 手动触发请用 `trigger_event_now()` —— 那条路**故意**把异常向上抛，
+       否则运维/拍摄时只能看到“什么都没发生”。
     """
     try:
         return await _run_event_check()
@@ -257,48 +362,123 @@ async def run_event_check() -> Optional[EventOutcome]:
         return None
 
 
-async def _run_event_check() -> Optional[EventOutcome]:
-    now = now_ms()
+async def trigger_event_now(
+    event_type: str,
+    *,
+    symbols: Optional[Sequence[str]] = None,
+    magnitude: Optional[float] = None,
+    ts: Optional[int] = None,
+) -> EventOutcome:
+    """**手动触发**一次事件：走与自动事件完全相同的 8 步链路。
 
-    # ---- 0) 首次运行：把各事件的「上次触发时间」对齐到现在 ----
-    # 否则启动瞬间 now - 0 会远超所有间隔，导致小测/月考/期末/适应性同时齐发。
-    if not _state.ready:
-        # 先把「本次生效的间隔表」取一份，用它初始化「上次触发时间」。
-        # 若直接用引擎默认值初始化，配置里的事件类型一旦与默认值不同，
-        # 就会出现「某些事件没有初始时间→永远不到点」。
-        intervals = _configured_intervals()
-        _state.last_fire = {event_type: now for event_type in intervals}
-        _state.last_black_swan_check = now
-        _state.last_black_swan_trigger = None
-        _state.ready = True
-        logger.info(
-            "事件调度已初始化，各事件将于各自间隔后首次触发（间隔配置：%s）", intervals
+    调用方：
+      · `POST /api/admin/events/trigger`（超级导演）—— 在 **web 进程内**执行，
+        因此广播能真正到达浏览器（见 scripts/trigger_exam.py 的进程隔离说明）
+      · `scripts/trigger_exam.py`（Railway Shell / 本地调试）
+
+    :param event_type: quiz / monthly / final / adaptive / black_swan
+    :param symbols:    候选品种池（None = 全部 11 个）；最终影响几个由引擎规则决定
+    :param magnitude:  指定幅度（0.03 = 3%）；None = 按概率分布随机。**符号会被忽略**
+    :param ts:         事件时间戳（epoch 毫秒）；None = 当前时间
+    :return: EventOutcome（含实际幅度、逐品种方向、新闻与落库/广播所需的一切）
+    :raises ValueError: 参数非法（事件类型 / 幅度 / 品种代码）
+
+    与 `run_event_check()` 的区别就一条：**不吞异常**。
+    """
+    outcome = await _run_event_check(
+        manual=ManualTrigger(
+            event_type=event_type,
+            symbols=list(symbols) if symbols else None,
+            magnitude=magnitude,
+            ts=ts,
         )
-        return None
+    )
+    if outcome is None:
+        # 手动通道没有 return None 的分支，走到这里说明代码被改坏了。
+        # 显式报错（而不是让调用方拿到 None 再猜）—— 这类“不可能”的守卫
+        # 是让将来重构立刻暴露问题的代价最低的方式。
+        raise RuntimeError("手动触发了事件但没有结果：_run_event_check 的手动分支被破坏")
+    return outcome
 
-    # ---- 1) 收集到点事件 ----
-    due, check_at, new_trigger = _collect_due_events(now)
-    _state.last_black_swan_check = check_at
 
-    if not due:
-        return None
+async def _run_event_check(*, manual: Optional[ManualTrigger] = None) -> Optional[EventOutcome]:
+    """事件触发的**唯一实现**；`manual` 非空时走手动触发通道。
 
-    # ---- 2) 冲突裁决（文字版 5.4 / 决策 #5）----
-    winner, superseded = resolve_conflicts(due)
-    if winner is None:
-        return None
+    两条通道只在「谁决定触发、幅度从哪来、影响哪些品种」上不同：
+      · 调度（manual=None）：按间隔到点 → 冲突裁决 → 按分布抽幅度 → 全部品种池
+      · 手动（manual 非空）：直接指定 → **跳过**冲突裁决 → 幅度可指定 → 品种池可指定
 
-    # 到点的事件全部「消耗掉」：无论是否被覆盖，都从本轮起重新计时，
-    # 否则被覆盖的事件会在下一个 60s 检查里再次到点，反复触发。
-    for event_type in due:
-        if event_type in EVENT_INTERVALS_S:
-            _state.last_fire[event_type] = now
-    if new_trigger is not None:
-        _state.last_black_swan_trigger = new_trigger
+    ★★ 从第 3 步起（生成 → 施加引擎 → 发布行情 → 生成新闻 → 落库 → 广播）
+       两条通道**共用同一份代码**。这一点很关键：
+       手动触发（`POST /api/admin/events/trigger` 与 `scripts/trigger_exam.py`）
+       因此**不可能**出现「自动事件会落库/广播、手动事件只发了条 WS」这种偏差 ——
+       那正是这类测试脚本最常见的失效方式（屏幕上弹了，但库里没记录）。
+
+    ★ 手动通道**不动**调度状态（`_state`）：因此用它做测试不会推迟
+      下一次自然事件（否则“试一下期末”会静默改变整局的节奏）。
+
+    :return: 触发成功 → EventOutcome；调度路径未到点 → None
+    :raises ValueError: 仅手动通道：事件类型 / 幅度 / 品种非法（由 ManualTrigger.validate 抛出）
+    """
+    if manual is not None:
+        # ---- 手动通道：确定事件、品种池、时间戳（不碰调度状态）----
+        now = int(manual.ts) if manual.ts is not None else now_ms()
+        winner = manual.validate()
+        superseded: List[str] = []
+        # 候选池：给了就只在这个范围里选，否则全部品种（默认行为与自动触发一致）
+        symbol_pool: Sequence[str] = (
+            list(manual.symbols) if manual.symbols else get_all_symbols()
+        )
+    else:
+        # ---- 调度通道 ----
+        now = now_ms()
+
+        # ---- 0) 首次运行：把各事件的「上次触发时间」对齐到现在 ----
+        # 否则启动瞬间 now - 0 会远超所有间隔，导致小测/月考/期末/适应性同时齐发。
+        if not _state.ready:
+            # 先把「本次生效的间隔表」取一份，用它初始化「上次触发时间」。
+            # 若直接用引擎默认值初始化，配置里的事件类型一旦与默认值不同，
+            # 就会出现「某些事件没有初始时间→永远不到点」。
+            intervals = _configured_intervals()
+            _state.last_fire = {event_type: now for event_type in intervals}
+            _state.last_black_swan_check = now
+            _state.last_black_swan_trigger = None
+            _state.ready = True
+            logger.info(
+                "事件调度已初始化，各事件将于各自间隔后首次触发（间隔配置：%s）", intervals
+            )
+            return None
+
+        # ---- 1) 收集到点事件 ----
+        due, check_at, new_trigger = _collect_due_events(now)
+        _state.last_black_swan_check = check_at
+
+        if not due:
+            return None
+
+        # ---- 2) 冲突裁决（文字版 5.4 / 决策 #5）----
+        winner, superseded = resolve_conflicts(due)
+        if winner is None:
+            return None
+
+        # 到点的事件全部「消耗掉」：无论是否被覆盖，都从本轮起重新计时，
+        # 否则被覆盖的事件会在下一个 60s 检查里再次到点，反复触发。
+        for event_type in due:
+            if event_type in EVENT_INTERVALS_S:
+                _state.last_fire[event_type] = now
+        if new_trigger is not None:
+            _state.last_black_swan_trigger = new_trigger
+
+        symbol_pool = get_all_symbols()
 
     # ---- 3) 抽取幅度并生成事件 ----
-    magnitude = random_magnitude(winner)
-    generated = generate_event(winner, get_all_symbols(), magnitude=magnitude)
+    # 幅度优先级：手动指定 > 按概率分布随机（自动通道行为与改动前逐字一致）
+    magnitude = (
+        float(manual.magnitude)
+        if manual is not None and manual.magnitude is not None
+        else random_magnitude(winner)
+    )
+    generated = generate_event(winner, symbol_pool, magnitude=magnitude)
 
     # ---- 4) 施加到引擎（Mode A 全局行情）----
     engine = get_mode_a_engine()
@@ -322,7 +502,9 @@ async def _run_event_check() -> Optional[EventOutcome]:
 
     # ---- 8) 广播（真正的 WebSocket 推送：事件描述 + 逐条新闻）----
     # 经 services.broadcast：内部已吞掉异常，推送失败不会影响事件本身已施加到引擎。
-    await broadcast.broadcast_event(
+    # ⚠️ 必须把返回值（成功入队的连接数）收下来并放进 EventOutcome ——
+    #    手动触发时要靠它回答“到底发给了几个连接”（见 EventOutcome 字段说明）。
+    delivered_events = await broadcast.broadcast_event(
         event_type=winner,
         symbols=list(generated.symbols),
         magnitude=magnitude,
@@ -331,7 +513,7 @@ async def _run_event_check() -> Optional[EventOutcome]:
         ),
         ts=now,
     )
-    await broadcast.broadcast_news(news_items, ts=now)
+    delivered_news = await broadcast.broadcast_news(news_items, ts=now)
 
     return EventOutcome(
         event_type=winner,
@@ -342,6 +524,8 @@ async def _run_event_check() -> Optional[EventOutcome]:
         news=news_items,
         superseded=list(superseded),
         ts=now,
+        delivered_events=delivered_events,
+        delivered_news=delivered_news,
     )
 
 
@@ -398,6 +582,80 @@ async def _persist_event(
                 )
 
     await run_db_task(_job, label="event.persist", fallback=None)
+
+
+async def verify_event_persisted(
+    session: AsyncSession,
+    outcome: EventOutcome,
+) -> Dict[str, Any]:
+    """**回读校验**：确认本次事件真的写进了库（而不是只“提交给了一个被跳过的任务”）。
+
+    :param session: 只读查询用的会话（不写、不 commit）
+    :param outcome: `trigger_event_now()` / `run_event_check()` 的结果
+    :return: `{"channel_events", "news", "ok", "reason"}`
+
+    ★★ 为什么不信任 `_persist_event` 的返回值：
+       它经 `run_db_task` 保护，**DB 不可用或被熔断时静默返回 None** ——
+       于是「写成功了」与「压根没执行」对调用方长得一模一样
+       （docs/09 那类静默失效）。运维/拍摄需要一个能拿去向人交代的结论，
+       所以这里用两个 COUNT 直查事实。
+
+    ★ 匹配条件为什么是 (ts, event_type) 与 (ts, content 列表)：
+       Mode A 的事件与新闻 `channel_id` 都是 NULL，而 ts 是本次触发的时间戳、
+       content 是刚生成的那几条文案 —— 两者一起用足以定位本次写入，
+       不依赖“刚插入的自增 ID”（它拿不到）也不依赖“表里最后一行”（并发会错）。
+    """
+    event_type = outcome.event_type
+    expected_news = len(outcome.news)
+    contents = [str(item.get("content", "")) for item in outcome.news]
+
+    events_count = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(ChannelEvent)
+                .where(
+                    ChannelEvent.ts == int(outcome.ts),
+                    ChannelEvent.event_type == EventType(event_type),
+                )
+            )
+        ).scalar_one()
+    )
+
+    # 无新闻时不能拿 in_([]) 去查（会恒为 0，看起来像“少写了”）
+    if contents:
+        news_count = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(News)
+                    .where(News.ts == int(outcome.ts), News.content.in_(contents))
+                )
+            ).scalar_one()
+        )
+    else:
+        news_count = 0
+
+    # ---- 判定与原因（失败必须给得出具体原因，不能只给一个 False）----
+    reason: Optional[str] = None
+    if events_count == 0 and news_count == 0 and expected_news > 0:
+        reason = (
+            "channel_events 与 news 都没有本次记录：落库很可能**被跳过了**"
+            "（数据库不可用 / DB 任务处于熔断冷却中）—— 请查看后端日志里"
+            " label='event.persist' 的条目"
+        )
+    elif events_count == 0:
+        reason = "channel_events 未写入本次事件（news 写入了）"
+    elif news_count != expected_news:
+        reason = f"news 少写了 {expected_news - news_count} 行（期望 {expected_news}，实际 {news_count}）"
+
+    ok = events_count >= 1 and news_count == expected_news
+    return {
+        "channel_events": events_count,
+        "news": news_count,
+        "ok": ok,
+        "reason": reason,
+    }
 
 
 def _log_broadcast(

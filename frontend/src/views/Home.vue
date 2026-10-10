@@ -32,6 +32,8 @@ import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
+// 贷款表单主体（与 LoanModal 共用同一份，不重复实现校验）
+import LoanForm from '@/components/Loan/LoanForm.vue'
 import { formatMoney, formatPercent } from '@/utils/format'
 import { assessMarginRatio, riskTextClass } from '@/utils/risk'
 import { useMobileLayout } from '@/composables/useMobileLayout'
@@ -403,6 +405,23 @@ onMounted(() => {
         <div class="h-[60vh]">
           <PositionList />
         </div>
+      </AppDrawer>
+
+      <!-- ---------- 抽屉：贷款 ---------- -->
+      <!--
+        ★ 用 LoanForm（表单主体）而不是 LoanPanel：
+          LoanPanel 是**侧栏的概览卡**（自带“打开弹窗”按钮），
+          放进抽屉会变成“抽屉里再弹一个弹窗”的双层遮罩。
+          抽屉本身就是大空间容器，直接放主体最自然。
+        尺寸用 'md'：抽屉宽度是整屏，但高度有限，字号略收一档更好读。
+      -->
+      <AppDrawer
+        :model-value="mobilePane === 'loan'"
+        title="贷款"
+        height="auto"
+        @update:model-value="(open) => { if (!open && mobilePane === 'loan') mobilePane = null }"
+      >
+        <LoanForm size="md" />
       </AppDrawer>
 
       <!-- ---------- 底部导航 ---------- -->

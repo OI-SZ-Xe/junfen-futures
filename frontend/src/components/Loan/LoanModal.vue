@@ -1,0 +1,164 @@
+<!--
+  文件路径: frontend/src/components/Loan/LoanModal.vue
+  用途: 贷款弹窗 —— 把 LoanForm（贷款表单主体）放进一个「大空间」容器里。
+
+  ★★ 为什么要有这个弹窗（本轮需求：贷款界面太小、数字挤在一起）
+     侧边栏只有 200px 宽，能放的信息量与字号都受限：
+       · 「200,000.00」这种 9 位数字在 13px 等宽下就要 85px，加上标签与间距基本占满；
+       · 再塞进输入框、两个按钮、倒计时、明细、规则 → 只能全部缩到 10~12px。
+     两条出路：把侧栏加宽到 320~360px（会挤掉交易区），或者**弹窗**给足空间。
+     这里选弹窗：桌面端居中大卡片（max-w 560px），手机上就是底部抽屉 ——
+     两种形态都不占常驻布局，且数字可以放大到 28px。
+
+  ★ 为什么自己写而不是用 Element Plus 的 el-dialog
+     · 本项目手机端已有一套「底部抽屉」范式（AppDrawer），el-dialog 在窄屏下是
+       居中弹窗 + 96% 宽度，与抽屉体验不一致；
+     · 这里需要的交互（遮罩点击关闭 / ESC 关闭 / 锁定背景滚动 / 手机端贴底）
+       一共不到 40 行，自写反而更可控，也避免为它引入 dialog 的样式覆盖；
+     · 与 AppDrawer / SignalModal / LiquidationModal 保持同一套视觉语言。
+
+  ★ 三个必须处理的细节
+    1) **Teleport 到 body**：否则弹窗会被父级的 overflow/transform 裁剪
+       （侧边栏正是 `overflow-y-auto`，不 Teleport 会直接被切掉）。
+    2) **打开时锁背景滚动**：手机上不锁会出现「手指在弹窗里滑、背后页面跟着滚」。
+       用 overflow:hidden 而不是 position:fixed —— 后者会让页面滚回顶部。
+       ⚠️ 必须**保存并恢复**原来的值，否则会把其它地方设的样式冲掉。
+    3) **ESC 关闭**：键盘用户的基本预期；只在打开时挂监听、关闭时移除。
+-->
+
+<script setup lang="ts">
+import { onBeforeUnmount, ref, watch } from 'vue'
+
+import LoanForm from './LoanForm.vue'
+
+const props = withDefaults(
+  defineProps<{
+    /** 是否打开（v-model） */
+    modelValue: boolean
+    /** 标题 */
+    title?: string
+    /** 点击遮罩是否关闭（默认 true） */
+    closeOnMask?: boolean
+  }>(),
+  { title: '贷款', closeOnMask: true },
+)
+
+const emit = defineEmits<{
+  (event: 'update:modelValue', value: boolean): void
+}>()
+
+function close(): void {
+  emit('update:modelValue', false)
+}
+
+/** 表单操作成功后的回调（借到钱/还完钱不自动关：玩家常要接着做下一步） */
+const lastAction = ref<'borrow' | 'repay' | null>(null)
+function onDone(action: 'borrow' | 'repay'): void {
+  lastAction.value = action
+}
+
+// ===========================================================================
+// 打开时：锁背景滚动 + 监听 ESC
+// ===========================================================================
+/** 打开前的 body overflow（关闭时原样恢复） */
+let originalOverflow = ''
+/** ESC 监听（只在打开期间存在） */
+let escHandler: ((event: KeyboardEvent) => void) | null = null
+
+function lockScroll(): void {
+  if (typeof document === 'undefined') return
+  originalOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+}
+
+function unlockScroll(): void {
+  if (typeof document === 'undefined') return
+  document.body.style.overflow = originalOverflow
+}
+
+function bindEsc(): void {
+  if (typeof window === 'undefined' || escHandler) return
+  escHandler = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') close()
+  }
+  window.addEventListener('keydown', escHandler)
+}
+
+function unbindEsc(): void {
+  if (typeof window === 'undefined' || !escHandler) return
+  window.removeEventListener('keydown', escHandler)
+  escHandler = null
+}
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) {
+      lockScroll()
+      bindEsc()
+    } else {
+      unlockScroll()
+      unbindEsc()
+    }
+  },
+  { immediate: true },
+)
+
+/** 组件卸载务必恢复（否则整个页面再也滚不动） */
+onBeforeUnmount(() => {
+  unlockScroll()
+  unbindEsc()
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      v-if="modelValue"
+      class="fixed inset-0 z-[950] flex items-end justify-center sm:items-center"
+      role="dialog"
+      aria-modal="true"
+    >
+      <!-- 遮罩：点击关闭（与 AppDrawer 一致用半透明黑，两套主题下都成立） -->
+      <div
+        class="absolute inset-0 bg-black/50"
+        @click="closeOnMask && close()"
+      />
+
+      <!--
+        面板：
+          · 桌面（sm 及以上）：居中卡片，最大 560px 宽、86vh 高；
+          · 手机：贴底全宽、最大 90vh（用 rounded-t-modal 与抽屉视觉统一）。
+        ★ 使用 `max-h` + 内部 `overflow-y-auto`：内容再长也不会顶出屏幕，
+          且关闭按钮始终可见（标题栏不滚动）。
+      -->
+      <div
+        class="relative flex max-h-[90vh] w-full flex-col overflow-hidden rounded-t-modal border border-border bg-bg-primary shadow-low sm:max-h-[86vh] sm:w-[min(560px,92vw)] sm:rounded-card"
+      >
+        <!-- 标题栏（不参与滚动） -->
+        <header
+          class="flex shrink-0 items-center justify-between border-b border-border px-4 py-3 sm:px-5"
+        >
+          <h2 class="text-title-sm text-text-primary">{{ title }}</h2>
+          <button
+            type="button"
+            class="flex h-9 w-9 items-center justify-center rounded-btn text-text-secondary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
+            title="关闭"
+            @click="close"
+          >
+            ✕
+          </button>
+        </header>
+
+        <!-- 表单主体（自身可滚动） -->
+        <div class="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <!--
+            ⚠️ 不把 `done` 转成自动关闭：借到钱之后玩家多半还要按「全部还清」规划，
+               还款之后也可能想再借。自动关掉会强迫他再点一次打开。
+          -->
+          <LoanForm size="lg" @done="onDone" />
+        </div>
+      </div>
+    </div>
+  </Teleport>
+</template>

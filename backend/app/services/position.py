@@ -456,11 +456,29 @@ class CloseResult:
     open_price: Decimal         # 开仓价
     pnl: Decimal                # 已实现盈亏（不含手续费，见文件头说明）
     fee: Decimal                # 平仓手续费
+    open_fee: Decimal           # ★ 开仓手续费的**本次应分摊额**（见下）
     released_margin: Decimal    # 释放的保证金
     remaining_quantity: Decimal  # 平仓后剩余数量（全平时为 0）
     is_full_close: bool         # 是否一次全平
     reason: str                 # manual / liquidated
     settlement: Settlement      # 落库的结算单
+
+    # ★★ 为什么要有 `open_fee`（A140）：
+    #   手续费开平**各收一次**，但开仓那笔在开仓时就已从余额扣掉。
+    #   强平弹窗要回答的是「这一下我账户少了多少」——
+    #   只减平仓费会让弹窗写着 5,585.38、而账户实际少了 6,525.97（差 = 开仓费），
+    #   玩家会怀疑系统算错账。因此把开仓费的**应分摊部分**一并带出来。
+    #
+    # ⚠️ 它是**推导出来的**，不是查库得来的：本系统的 trades 表**没有 position_id**，
+    #    无法从持仓反查到那笔开仓成交。但开仓费的公式是确定的：
+    #      开仓费 = 开仓价 × 开仓数量 × 费率（services/trade.compute_fee）
+    #    而持仓的 entry_price 就是当时的成交价，因此
+    #      本次应分摊 = entry_price × 本次平掉的数量 × 费率
+    #    这部分金额恰好等于开仓时针对这些数量收的那笔费。
+    #    部分平仓时按数量比例自然分摊，多次平仓分摊之和 = 全额开仓费**（无状态、不会重算/漏算）。
+    #
+    # ⚠️ 唯一的偏差来源：开仓与平仓之间如果改了 FEE_RATE（环境变量），
+    #    推导值会用新费率。对模拟盘可接受（改费率本就是开发行为），但要知道这件事。
 
     def as_dict(self) -> Dict[str, Any]:
         """转成可直接 JSON 序列化的字典（供 WebSocket 广播结算单）。"""
@@ -473,6 +491,7 @@ class CloseResult:
             "close_price": float(self.close_price),
             "pnl": float(self.pnl),
             "fee": float(self.fee),
+            "open_fee": float(self.open_fee),
             "released_margin": float(self.released_margin),
             "remaining_quantity": float(self.remaining_quantity),
             "is_full_close": self.is_full_close,
@@ -526,6 +545,24 @@ async def close_position(
     pnl = pnl_for_quantity(position, close_price, qty)
     fee = money(close_price * qty * fee_rate())
 
+    # ---- 4.5 开仓手续费的应分摊额（A140）----
+    # ★ 为什么在这里算、而不是去查开仓成交：
+    #   trades 表**没有 position_id**（一个持仓可能来自限价成交，也可能经历多次部分平仓），
+    #   无法可靠地反查到“这个持仓当初收了多少开仓费”。
+    #   但公式是确定的（开仓价 × 数量 × 费率），而 position.entry_price 就是当时的成交价，
+    #   所以 `entry_price × 本次平掉的数量 × 费率` **恰好**等于开仓时对这些数量收的费。
+    #   多次部分平仓时自然按比例分摊，分摊之和 = 全额开仓费（无状态、不会重算）。
+    #
+    # ⚠️ 公式必须与 services/trade.compute_fee 完全一致。
+    #    **故意用函数内延迟导入而不是复制公式**，理由有两个：
+    #      1) 复制公式就会出现「同一个量两套口径」——改一处漏一处（本项目已有 S7 教训）；
+    #      2) 不能在模块顶层 import：trade.py 在顶层 `from app.services.position import ...`，
+    #         反向导入会形成循环依赖（与 event_task↔scheduler 一类问题）。
+    #    函数内导入每次只是 dict 查表（sys.modules 缓存），代价可忽略。
+    from app.services.trade import compute_fee  # 延迟导入：避免循环依赖（见上）
+
+    open_fee = compute_fee(position.entry_price, qty)
+
     # ---- 5. 释放保证金：按平仓数量占比等比释放 ----
     #     released = 持仓保证金 × (本次平仓数量 ÷ 原持仓数量)
     released_margin = money(position.margin * qty / position.quantity) if position.quantity > 0 else Decimal("0")
@@ -565,6 +602,9 @@ async def close_position(
         quantity=qty,
         pnl=pnl,
         fee=fee,
+        # ⚠️ 结算单**不落库**开仓费：settlements 表没有这个列（也不该为它加列 ——
+        #    加列就要写迁移，而这个是纯展示口径，推导即可）。
+        #    `fee` 保持原语义 = 平仓手续费（结算单的历史语义不变）。
         reason=coerce_settlement_reason(reason_value),
         # 显式写入时间：不用 server_default，便于对象创建后立刻可读（测试与广播都需要）
         settled_at=now_utc(),
@@ -608,6 +648,7 @@ async def close_position(
         open_price=position.entry_price,
         pnl=pnl,
         fee=fee,
+        open_fee=open_fee,
         released_margin=released_margin,
         remaining_quantity=remaining_quantity,
         is_full_close=is_full_close,

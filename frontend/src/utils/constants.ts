@@ -367,10 +367,18 @@ export const KLINE_BASE_PERIOD: BackendKLinePeriod = '1m'
  * 前端展示用的周期档位。
  *
  * 与后端周期的差异：前端多一个「分时」档。
- *   分时不是 K 线的「周期」，而是一种**渲染方式**：
- *   它取 1 分钟数据、只画收盘价的折线（带面积渐变），
- *   对标 A 股软件里的分时图，而不是蜡烛图。
- *   因此 `apiPeriod` 仍然是 '1m'，只是 `chartType` 不同。
+ *
+ * ★ 「分时」的渲染方式已改为**蜡烛图**（2026-10-09）：
+ *   以前分时是「1 分钟数据画收盘价折线 + 面积渐变」，对标 A 股软件的分时图；
+ *   但本项目所有其它周期都是蜡烛图，两者视觉上完全不一致 ——
+ *   玩家切周期时会以为“图变了/看错了”，而且折线图上**看不到开高低收**。
+ *   现在统一：`chartType` 全部为 `candlestick`。
+ *   `apiPeriod` 仍然是 '1m'（分时本来就是「用 1 分钟桶画的最近走势」），
+ *   与 1 分档的差异只在于**后续要做的“以最新价为起点”的取值区间**，
+ *   渲染方式不再有区别。
+ *
+ *   ⚠️ KLineChart 里仍保留 `line` 分支的代码（当前无人使用）：
+ *      切回折线只需把下面这一行的 chartType 改回 'line'，不需改图表组件。
  */
 export type KLinePeriodKey = 'timeline' | '1m' | '5m' | '15m' | '1d'
 
@@ -383,7 +391,7 @@ export interface KLinePeriodSpec {
   apiPeriod: BackendKLinePeriod
   /** 该周期的毫秒数（用于算时间桶；分时也是 1 分钟桶） */
   ms: number
-  /** 渲染方式：line = 分时折线；candlestick = 蜡烛图 */
+  /** 渲染方式：line = 收盘价折线；candlestick = 蜡烛图（当前全部用这个） */
   chartType: 'line' | 'candlestick'
 }
 
@@ -396,7 +404,7 @@ export interface KLinePeriodSpec {
  *   tests 里没有前端单测，因此这里有注释提醒 + 后端那份周期断言作为参照。
  */
 export const PERIODS: readonly KLinePeriodSpec[] = [
-  { key: 'timeline', label: '分时', apiPeriod: '1m', ms: 60 * 1000, chartType: 'line' },
+  { key: 'timeline', label: '分时', apiPeriod: '1m', ms: 60 * 1000, chartType: 'candlestick' },
   { key: '1m', label: '1分', apiPeriod: '1m', ms: 60 * 1000, chartType: 'candlestick' },
   { key: '5m', label: '5分', apiPeriod: '5m', ms: 5 * 60 * 1000, chartType: 'candlestick' },
   { key: '15m', label: '15分', apiPeriod: '15m', ms: 15 * 60 * 1000, chartType: 'candlestick' },

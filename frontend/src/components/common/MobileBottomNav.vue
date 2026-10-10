@@ -34,8 +34,15 @@
 
   5) **`type="button"` + 44px 最小宽度**
      触摸目标见 global.css 的说明（Apple HIG 推荐 44px）。
-     这里用 `min-w-0 flex-1` 让 4 个 Tab 均分宽度（375px 屏幕每个约 94px，
-     远超 44px 下限）。
+     这里用 `min-w-0 flex-1` 让 5 个 Tab 均分宽度（375px 屏幕每个约 75px，
+     仍远超 44px 下限）。
+
+  6) ★ **为什么加了「贷款」Tab（本轮）**
+     贷款面板此前**只在侧边栏**，而侧边栏是 `hidden lg:flex` ——
+     也就是说**手机端根本没有借款入口**（只能看余额变少，不知道为什么）。
+     底部导航补上它之后，手机玩家也能借/还了。
+     宽度账：5 个 Tab 在 375px 上每个 75px，图标+两字标签完全够。
+     若以后再加第 6 个，需要重新评估（那时建议改成“更多”二级菜单）。
 -->
 
 <script setup lang="ts">
@@ -43,8 +50,8 @@ import { computed } from 'vue'
 
 import { usePositionStore } from '@/stores'
 
-/** 手机端的四个面板标识 */
-export type MobilePane = 'market' | 'chart' | 'order' | 'positions'
+/** 手机端的面板标识 */
+export type MobilePane = 'market' | 'chart' | 'order' | 'positions' | 'loan'
 
 const props = withDefaults(
   defineProps<{
@@ -87,6 +94,8 @@ const items: NavItem[] = [
   { key: 'chart', label: '图表', icon: '📈' },
   { key: 'order', label: '下单', icon: '💰' },
   { key: 'positions', label: '持仓', icon: '💼' },
+  // 贷款：手机端此前没有入口（侧栏在小屏隐藏），见文件头说明 6
+  { key: 'loan', label: '贷款', icon: '🏦' },
 ]
 
 /**

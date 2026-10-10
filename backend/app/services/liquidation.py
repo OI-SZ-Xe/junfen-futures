@@ -135,7 +135,16 @@ class LiquidationResult:
     remaining_count: int = 0                          # 强平后仍持有的持仓数
     balance_after: Decimal = Decimal("0")             # 强平后的余额
     total_pnl: Decimal = Decimal("0")                 # 本次强平累计已实现盈亏
-    total_fee: Decimal = Decimal("0")                 # 本次强平累计手续费
+    total_fee: Decimal = Decimal("0")                 # 本次强平累计手续费（**平仓侧**）
+    # ★ 本次强平涉及持仓的**开仓手续费应分摊额合计**（A140）。
+    #   为什么需要它：手续费开平各收一次，开仓那笔在开仓时已扣。
+    #   弹窗要回答「这一下账户少了多少」，就必须把两份费都算进去：
+    #     真实亏损 = −(total_pnl − total_fee − total_open_fee)
+    #   否则弹窗的金额会比账户实际减少额少一个开仓费（差得不多但让人怀疑）。
+    #   ⚠️ 它与 `total_fee` **不能合并**：`total_fee` 是「本次强平产生的手续费」，
+    #      而开仓费是**过去**发生的；合并后无法解释“为什么这次强平的手续费里
+    #      包含了开仓的”。两者分开给，前端才能把拆分逐项对得上。
+    total_open_fee: Decimal = Decimal("0")            # 开仓手续费分摊合计（推导值，见 position.CloseResult）
     action: Optional[AfterLiquidation] = None         # 爆仓后去向（含按钮文案）
     rooftop: Optional[RooftopRecord] = None           # 上天台记录（未上天台则为 None）
 
@@ -155,6 +164,9 @@ class LiquidationResult:
             "balance_after": float(self.balance_after),
             "total_pnl": float(self.total_pnl),
             "total_fee": float(self.total_fee),
+            "total_open_fee": float(self.total_open_fee),
+            # 净现金影响：账户真实变化额（含开仓费），弹窗大字用它
+            "total_loss": float(-(self.total_pnl - self.total_fee - self.total_open_fee)),
             "is_insolvent": self.is_insolvent,
             "action": self.action.as_dict() if self.action is not None else None,
             "rooftop_id": self.rooftop.id if self.rooftop is not None else None,
@@ -290,18 +302,26 @@ async def finalize_liquidation(
     )
     result.total_pnl = money(sum((item.pnl for item in result.closed), Decimal("0")))
     result.total_fee = money(sum((item.fee for item in result.closed), Decimal("0")))
+    # 开仓费分摊合计（A140）：与 total_fee 分开累加，口径见 LiquidationResult 的字段说明
+    result.total_open_fee = money(
+        sum((item.open_fee for item in result.closed), Decimal("0"))
+    )
 
     # ★ 强平后风险快照日志。
     #   注意打的是**剩余持仓**的状态 —— 若还有剩余持仓而 ratio 未回升，
     #   说明“恢复即停”的判定可能有偏差，日志里一眼能看出来。
     #   ⚠️ 剩余为空时 margin_ratio 会是 None（Infinity 不进日志），这是正常的。
     logger.warning(
-        "强平完成 user=%s 平仓 %s 笔 剩余 %s 笔 已实现盈亏=%s 手续费=%s 平仓后余额=%s | %s",
+        "强平完成 user=%s 平仓 %s 笔 剩余 %s 笔 已实现盈亏=%s 平仓手续费=%s 开仓手续费=%s 净额=%s 平仓后余额=%s | %s",
         user.id,
         len(result.closed),
         len(remaining),
         result.total_pnl,
         result.total_fee,
+        result.total_open_fee,
+        # 净额 = 账户真实减少额（含两份手续费，A140）；日志里直接给出，
+        # 免得事后对账的人自己减（而少减一项正是本轮的起因）。
+        result.total_pnl - result.total_fee - result.total_open_fee,
         result.balance_after,
         risk_snapshot(user, remaining),
     )

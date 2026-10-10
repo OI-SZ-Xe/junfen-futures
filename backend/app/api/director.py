@@ -678,8 +678,12 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
         try:
             await broadcast_liquidation(
                 user_id,
-                # ★ 净盈亏（含手续费）：与巡检路径保持一致（见 tick_task._notify_liquidation）
-                total_loss=money(result.total_pnl - result.total_fee),
+                # ★ 净额（含开仓 + 平仓两份手续费，A140）：
+                #   与巡检路径、导演强平路径**三处口径必须完全一致**，
+                #   否则同一个弹窗在三条路径上会显示不同的金额。
+                total_loss=money(
+                    result.total_pnl - result.total_fee - result.total_open_fee
+                ),
                 reason="insert_pin",
                 detail={
                     "closed_count": len(result.closed),
@@ -691,7 +695,14 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
                     # ---- 盈亏拆分（与巡检路径同形状）----
                     "pnl": float(money(result.total_pnl)),
                     "fee": float(money(result.total_fee)),
-                    "net_pnl": float(money(result.total_pnl - result.total_fee)),
+                    "open_fee": float(money(result.total_open_fee)),
+                    "net_pnl": float(
+                        money(
+                            result.total_pnl
+                            - result.total_fee
+                            - result.total_open_fee
+                        )
+                    ),
                     "action": result.action.as_dict() if result.action else None,
                     # ★ 同时给扁平字段：WS 载荷里 `action` 是嵌套对象（含 total_assets
                     #   / total_debt 等详情），而前端的通知类型读的是顶层
@@ -824,9 +835,12 @@ async def force_liquidate(
     try:
         await broadcast_liquidation(
             target.id,
-            # ★ 净盈亏（含手续费）：三条强平路径（巡检 / 插针 / 导演强平）口径必须一致。
+            # ★ 净额（含开仓 + 平仓两份手续费，A140）：三条强平路径
+            #   （巡检 / 插针 / 导演强平）口径必须一致。
             #   ⚠️ 导演强平是**现场最常用的一条**（弹窗标题显示“导演强平”）。
-            total_loss=money(result.total_pnl - result.total_fee),
+            total_loss=money(
+                result.total_pnl - result.total_fee - result.total_open_fee
+            ),
             reason=payload.reason,
             detail={
                 "closed_count": closed_count,
@@ -837,7 +851,12 @@ async def force_liquidate(
                 # ---- 盈亏拆分 ----
                 "pnl": float(money(result.total_pnl)),
                 "fee": float(money(result.total_fee)),
-                "net_pnl": float(money(result.total_pnl - result.total_fee)),
+                "open_fee": float(money(result.total_open_fee)),
+                "net_pnl": float(
+                    money(
+                        result.total_pnl - result.total_fee - result.total_open_fee
+                    )
+                ),
                 "action": result.action.as_dict() if result.action else None,
                 "by_director": True,
                 # 同 insert_pin：扁平字段供前端直接使用（见那里的说明）

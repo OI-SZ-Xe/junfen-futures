@@ -73,6 +73,17 @@
   /* 涨跌背景高亮（UI 文档 2.1 表格里的「涨-背景 / 跌-背景」） */
   --color-up-bg: #3d1a1a;
   --color-down-bg: #1a3d1a;
+  /*
+    滚动条滑块（深色主题）。
+
+    ★ 为什么不能直接用浏览器默认：深色主题下 Windows/Chrome 的默认滑块是
+      **浅灰色**，在 #0d1117 的面板上像一道白条（用户反馈的“刺眼”）。
+    ★ 也不直接用 --border（#30363d）：它在深底上几乎看不见，
+      玩家找不到滚动条、以为“滚不动”。
+      取比 border 亮一档的灰：#3d444d（可见但不抢眼），悬停再亮一档。
+  */
+  --scrollbar-thumb: #3d444d;
+  --scrollbar-thumb-hover: #5b6570;
 }
 
 :root[data-theme='light'] {
@@ -93,6 +104,10 @@
      （将来若把浅色主题的 --color-up 调亮，按钮不会跟着变得看不清）。 */
   --color-up-solid: #cf222e;
   --color-down-solid: #1a7f37;
+  /* 滚动条滑块（浅色主题）：深色主题那份说明同样适用 ——
+     默认滑块在浅底上偏亮，这里给一个中性灰，与边框同系但略深一点。 */
+  --scrollbar-thumb: #c2cad3;
+  --scrollbar-thumb-hover: #9aa4ae;
   --color-accent: #0969da;
   --color-warning: #9a6700;
   --color-danger: #cf222e;
@@ -121,8 +136,10 @@ body {
   /* 主题切换 200ms 过渡（UI 文档 3.1）。
      只过渡颜色，不过渡 transform / 尺寸 —— 否则页面切换与图表更新也会被拖慢。 */
   transition: background-color 200ms ease, color 200ms ease;
-  /* 深色页面上默认的亮色滚动条非常突兀 */
-  scrollbar-color: var(--border) transparent;
+  /* 深色页面上默认的亮色滚动条非常突兀（用户反馈过）。
+     ⚠️ 用 --scrollbar-thumb 而不是 --border：后者（#30363d）在深底上太暗，
+        页面滚动条会“隐身”（找不到但能滚）。两主题取值见主题变量处。 */
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 /* 键盘可达性：自定义元素需要兜底 focus 样式 */
@@ -154,18 +171,34 @@ body {
   font-feature-settings: 'tnum' 1;
 }
 
-/* 细滚动条（行情列表这类窄栏用） */
+/*
+  细滚动条（行情列表 / 持仓列表这类窄栏与高密度区域用）。
+
+  ★ 两个主题都用 --scrollbar-thumb（见主题变量处说明）：
+    深色主题下必须避免浏览器默认的浅灰滑块（在深底上像一道白条）。
+  ★ `scrollbar-gutter: stable` 的取舍：
+    加了它，列表在有/无滚动条时宽度不会跳；但它会**永久占位**（即使没滚动条），
+    在 240px 的窄栏里相当于白占 6px。这里不加：本项目的列表都是整批更新的，
+    宽度跳动出现频率很低，而窄栏宽度更宝贵。
+*/
 .scrollbar-thin {
   scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 .scrollbar-thin::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 .scrollbar-thin::-webkit-scrollbar-thumb {
-  background-color: var(--border);
-  border-radius: 3px;
+  background-color: var(--scrollbar-thumb);
+  border-radius: 4px;
+  /* 透明边框 + background-clip：让滑块看起来比轨道窄（更精致），
+     同时保持 8px 的可点击宽度（触摸时更容易点到）。 */
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
 }
 .scrollbar-thin::-webkit-scrollbar-track {
   background: transparent;

@@ -84,14 +84,16 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 
 | 项 | 数量 |
 |:--|:--|
-| REST 路径 | **56** |
-| REST 操作（路径 × 方法） | **56**（当前无同路径多方法） |
-| OpenAPI schema | **106** |
+| REST 路径 | **58** |
+| REST 操作（路径 × 方法） | **58**（当前无同路径多方法） |
+| OpenAPI schema | **111** |
 | 全局前缀 | `settings.API_PREFIX`（默认 **`/api`**）|
 | 分页上限 | `MAX_PAGE_LIMIT = 200` |
 | 默认每页 | `DEFAULT_PAGE_LIMIT = 50` |
 
 > ⚠️ 上面三个数字会随代码变化。**以 `/openapi.json` 为准**，不要照抄本节。
+> 本轮实测口径（2026-10-09）：58 / 58 / 111 —— 其中新增了
+> `POST /api/admin/events/trigger`（手动触发全局考试事件，超管限定，见 `docs/08` A128）。
 
 **模块一览**（`app/api/`，按 `router.py` 的注册顺序）：
 
@@ -109,7 +111,7 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | `dividend.py` | `/dividend` | 需登录 | 分红规则/我的分红/倒计时 |
 | `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻 |
 | `director.py` | `/director` | **导演** | 频道状态/改价/插针/事件/强平/改资金/公告/踢人/日志 |
-| `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览 |
+| `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览/**手动触发全局事件** |
 
 **WebSocket 端点不在本文档范围**（OpenAPI 不描述 WebSocket）→ 见 `docs/04-WebSocket协议.md`。
 
