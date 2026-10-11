@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from decimal import Decimal
 from typing import Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, Query, status
@@ -51,6 +52,7 @@ from app.models.news import News
 from app.models.position import Position
 from app.models.user import User
 from app.schemas.channel import (
+    ChannelAccountOut,
     ChannelCreateRequest,
     ChannelJoinRequest,
     ChannelLeaveResponse,
@@ -65,11 +67,14 @@ from app.services import channel_engine
 from app.services.liquidation import sort_by_loss_desc
 from app.services.position import (
     account_equity,
+    calc_margin_ratio,
     close_position,
+    fetch_open_positions_in_scope,
     money,
     total_margin,
     total_unrealized_pnl,
 )
+from app.services.wallet import ensure_channel_account, get_balance, get_channel_account
 from app.ws.manager import manager
 
 logger = logging.getLogger(__name__)
@@ -406,6 +411,12 @@ async def join_channel(
         )
     ).scalars().first()
     if existing is not None:
+        # ★ 兼容分支：他已经是成员，但可能**没钱包**（比如老数据、或钱包被手工删过）。
+        #   这里补建一次，而不是直接抬错 —— 否则他会卡在一个“在频道里但花不了钱”
+        #   的状态，而原因很难看出来（报错只说“你已在该频道内”）。
+        #   ensure 是幂等的：有钱包时它什么都不做（**不会重置余额**，D4）。
+        await ensure_channel_account(session, user.id, channel.id)
+        await session.commit()
         raise ChannelJoinFailedError(
             "你已在该频道内",
             detail={
@@ -424,15 +435,95 @@ async def join_channel(
     )
     session.add(member)
     await session.flush()
+
+    # ---- 钱包：加入成功即建账户（余额 = 频道初始资金）----
+    # ★★ 这一步是「频道资金独立」的真正入口：
+    #   没它的话，玩家能进频道但一下单就会去花**大厅的钱**。
+    #   ★ ensure 而不是 create：**已存在就不动余额**（D4：再次进入保留余额）。
+    #     因此“离开频道 → 再回来”拿到的是上次剩下的钱，而不是重新发一份。
+    #   ★ initial_fund 不传 → ensure 内部去读 channel.initial_fund，
+    #     保证“发多少钱”只有一个真源（导演建频道时设的那个值）。
+    account = await ensure_channel_account(session, user.id, channel.id)
     await session.commit()
 
-    logger.info("玩家 %s 加入频道 %s（role=%s）", user.id, channel.id, member.role)
+    logger.info(
+        "玩家 %s 加入频道 %s（role=%s，钱包余额 %s）",
+        user.id,
+        channel.id,
+        member.role,
+        account.balance,
+    )
 
     return _to_play_out(
         channel,
         member_role=member.role,
         player_count=await _player_count(session, channel.id),
         online_count=len(_online_user_ids(channel.id)),
+    )
+
+
+# ===========================================================================
+# 我的频道账户（新）
+# ===========================================================================
+# ⚠️⚠️ 路径注册顺序很重要：本路由必须写在 `/{channel_id}` **之前**！
+#    FastAPI 按注册顺序匹配；若 /{channel_id} 在前，
+#    请求 `/api/channel/5/my_account` 仍然能命中（因为路径段数不同），
+#    但若将来有人加一个不带子路径的驼峰路由，就会抢走匹配。
+#    项目已有同类先例（api/position.py 的 /settlements 必须在 /{position_id} 前），
+#    因此这里沿用同一习惯：**具体路径写在参数路径之前**。
+@router.get(
+    "/{channel_id}/my_account",
+    response_model=ChannelAccountOut,
+    summary="我在该频道的账户",
+    description=(
+        "返回当前用户在该频道的钱包（余额 / 是否冻结 / 占用保证金 / 权益 / 保证金率）。\n\n"
+        "★ 与 `/api/position/list` 的区别：后者返回的是**大厅**账户汇总；\n"
+        "本接口返回的是**该频道**的那一套，两者完全隔离（D3）。"
+    ),
+)
+async def get_my_channel_account(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> ChannelAccountOut:
+    """频道钱包 + 本频道持仓汇总（前端频道页的余额面板数据源）。
+
+    :raises ChannelNotFoundError:  频道不存在
+    :raises PermissionDeniedError: 不是该频道成员/导演/超管
+    :raises AppException:          钱包不存在（数据不一致）
+    """
+    channel = await _get_channel_or_404(session, channel_id)
+    await _require_channel_access(session, user, channel)
+
+    # ★ 钱包不存在就报错（不自动建）：
+    #   get_balance 会抛 CHANNEL_ACCOUNT_NOT_FOUND。
+    #   ⚠️ 不要在这里“顺手 ensure 一下”—— 那会让“数据不一致”变成一件
+    #      被静默处理掉的事（而且 ensure 会按 initial_fund 发钱）。
+    #      正确修法是去查为什么他的钱包没了（迁移？清库？）。
+    balance = await get_balance(session, user, channel_id)
+
+    # 同一行取出来，避免再查一次（get_balance 内部刚查过）
+    account = await get_channel_account(session, user.id, channel_id)
+
+    # 只统计**本频道**的持仓（与余额同一个域）
+    positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
+    margin = total_margin(positions)
+    floating = total_unrealized_pnl(positions)
+    equity = account_equity(user, positions, balance=balance)
+    ratio = calc_margin_ratio(user, positions, balance=balance) if positions else None
+
+    return ChannelAccountOut(
+        channel_id=channel_id,
+        balance=balance,
+        # ★ 用**频道账户自己的** frozen，而不是 users.frozen：
+        #   两套钱包各自的会话状态，不要互相借用（尽管目前无人写这一列）。
+        frozen=bool(account.frozen) if account is not None else False,
+        equity=equity,
+        margin_used=margin,
+        unrealized_pnl=floating,
+        position_count=len(positions),
+        margin_ratio=ratio,
+        initial_fund=money(channel.initial_fund),
     )
 
 
@@ -522,13 +613,25 @@ async def list_players(
             )
         ).scalars().all()
 
+        # ★★ 余额/权益都用**频道钱包**（频道资金独立）：
+        #   旧实现读 `player.balance`（即 users.balance）—— 那是**大厅**的钱，
+        #   而这一行是“这一场里的他”。导演看频道面板时要的是后者。
+        #   ⚠️ 钱包可能不存在（老数据 / 手工删过）——这里**允许缺失**并退化为 0，
+        #      而不是抛错把整个导演面板打成 500：导演面板要能罗列所有人，
+        #      一个人缺数据不应该把整张表干掉。
+        account = await get_channel_account(session, player.id, channel.id)
+        channel_balance = money(account.balance) if account is not None else Decimal("0")
+
         players.append(
             ChannelPlayerOut(
                 user_id=player.id,
                 username=player.username,
                 role=member.role,
-                balance=money(player.balance),
-                equity=account_equity(player, positions),
+                # 频道钱包余额（不是 users.balance）
+                balance=channel_balance,
+                # 权益也要用**同一个钱包**：account_equity 默认读 user.balance，
+                # 不传 balance 的话这里会变成“频道持仓 + 大厅余额”的混合口径
+                equity=account_equity(player, positions, balance=channel_balance),
                 unrealized_pnl=total_unrealized_pnl(positions),
                 margin_used=total_margin(positions),
                 position_count=len(positions),
@@ -686,13 +789,21 @@ async def leave_channel(
     await session.flush()
     await session.commit()
 
+    # ★★ 平仓后余额取的是**本频道钱包**（频道资金独立）：
+    #   旧实现读 `user.balance`（= users.balance）——
+    #   而平仓释放的保证金**回到的是频道钱包**（close_position 按 position.channel_id 路由），
+    #   于是响应里的 balance_after 会是一个与本次平仓**毫无关系**的数
+    #   （大厅的钱），前端要拿它显示“离开后你还有多少钱”就会显示错。
+    #   ⚠️ 钱包行不因“离开”而删除（存档制 D4），所以这里直接读得出来。
+    channel_balance = await get_balance(session, user, channel.id)
+
     logger.info(
-        "玩家 %s 离开频道 %s：平仓 %d 笔，盈亏 %s，余额 %s",
+        "玩家 %s 离开频道 %s：平仓 %d 笔，盈亏 %s，频道余额 %s",
         user.id,
         channel.id,
         closed_count,
         total_pnl,
-        user.balance,
+        channel_balance,
     )
 
     return ChannelLeaveResponse(
@@ -701,7 +812,7 @@ async def leave_channel(
         closed_count=closed_count,
         total_pnl=total_pnl,
         total_fee=total_fee,
-        balance_after=money(user.balance),
+        balance_after=money(channel_balance),
         message=(
             f"已离开频道，平掉 {closed_count} 笔持仓"
             if closed_count

@@ -51,7 +51,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from sqlalchemy import select
 
@@ -68,6 +68,8 @@ from app.services.engine import ModeAEngine, now_ms
 from app.services.liquidation import check_liquidation
 from app.services.position import money, now_utc
 from app.services.trade import fill_limit_order
+# ★ 钱包抽象层：撮合日志/撤单判断都要看**本单所属域**的余额
+from app.services.wallet import get_balance
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +354,11 @@ async def _notify_liquidation(notice: "LiquidationNotice") -> None:
         #   玩家会怀疑系统算错账（差的那 940 正是开仓费）。
         total_loss=money(notice.total_pnl - notice.total_fee - notice.total_open_fee),
         reason="liquidation_insufficient",
+        # ★ 钱包域写进信封（频道资金独立）：前端据此把弹窗显示在对应的页面
+        channel_id=notice.channel_id,
         detail={
+            # ★ 载荷里也带一份（前端可能只读 payload 不读信封）
+            "channel_id": notice.channel_id,
             "balance_after": float(notice.balance_after),
             "frozen": info.get("frozen", False),
             "message": "保证金率已跌破该持仓的维持保证金线，已被强制平仓",
@@ -527,11 +533,17 @@ async def _match_limit_orders_job() -> tuple[int, int, int]:
                 #   · 本轮新增：开仓后保证金率会低于强平线（开仓即爆）
                 # 因此文案不再写死“余额不足”（那样会把后一种情况说错）。
                 cancelled += 1
+                # ★ 余额要取**本单所属域**的钱包：
+                #   日志里揠 user.balance 会把频道单的余额写成**大厅**的数 ——
+                #   排查“为什么这笔没成交”时，那个数字会把人带到完全错误的方向。
+                cancel_balance = await get_balance(session, user, order.channel_id)
                 logger.info(
-                    "限价单未成交被撤（余额不足或开仓即爆）: order_id=%s user_id=%s 余额 %s",
+                    "限价单未成交被撤（余额不足或开仓即爆）: order_id=%s user_id=%s "
+                    "channel=%s 余额 %s",
                     order.id,
                     order.user_id,
-                    user.balance,
+                    order.channel_id,
+                    cancel_balance,
                 )
             else:
                 filled += 1
@@ -563,7 +575,16 @@ class LiquidationNotice:
     """
 
     user_id: int
-    #: 去向：buji / stay / rooftop（None 表示服务层未给出，前端按降级处理）
+    #: ★★ 钱包域：None = Mode A（大厅）；数字 = 该频道（频道资金独立）。
+    #:   为什么必须带上它：
+    #:     · 前端需要知道“这次爆的是哪个钱包”才能把弹窗/遮罩显示在**对应的页面**；
+    #:       在频道页收到大厅的爆仓通知而不知道域，就只能统一弹 —— 玩家会困惑。
+    #:     · 同一个 tick 里同一个人可能在两个域各爆一次 → 两个通知，
+    #:       不带 channel_id 它们看起来完全一样（连日志都分不清）。
+    channel_id: Optional[int] = None
+    #: 去向：buji / stay / rooftop
+    #: ⚠️ **频道强平恒为 None**（服务层刻意不判去向，见 liquidation.finalize_liquidation）。
+    #:    前端在频道页因此不会显示“上天台”按钮 —— 沙盒房间的爆仓不构成整局结局。
     action_code: Optional[str] = None
     #: 去向按钮文案（后端给的中文，前端直接用）
     action_label: Optional[str] = None
@@ -644,10 +665,24 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
     """强平巡检的实际执行体。
 
     实现要点：
-      · **一次**查出所有未平仓持仓，再按 user_id 聚合 —— 避免每个用户一次查询
+      · **一次**查出所有未平仓持仓，再按 **(user_id, channel_id)** 聚合 ——
+        避免每个用户/每个频道一次查询
       · 强平判定复用 liquidation.check_liquidation()（未触发时返回 None）
       · 单个用户强平失败不影响其他用户（内部 try/except）
       · 把 result.action 与 result.closed 一并带回（修复「通知丢去向」的缺口）
+
+    ★★ 为什么聚合键是**二元组** (user_id, channel_id) 而不是只有 user_id：
+      频道资金独立后，一个人同时可能有：
+        · 一堆大厅仓（用 users.balance 判定）
+        · 频道 1、频道 2 各一堆仓（各自用 channel_accounts 的钱判定）
+      这是**三个独立的钱包、三份独立的保证金率**。
+      若按 user_id 合并成一组（旧行为），就会出现：
+        · 大厅钱多 → 拿它去对频道的仓 → **频道的仓永远不爆**；
+        · 反之大厅的仓也会被动到不该有的缓冲。
+      因此必须逐钱包域巡检。这不是“多一种情况”，而是“一个账户变成三个账户”。
+
+    ★ 通知侧同理：`LiquidationNotice.channel_id` 会告诉前端“这次爆的是哪个钱包”，
+      频道页才不会把大厅的爆仓弹窗当成本频道的。
     """
     async with session_scope() as session:
         stmt = select(Position).where(Position.status == PositionStatus.OPEN)
@@ -655,20 +690,25 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
         if not positions:
             return []
 
-        grouped: Dict[int, List[Position]] = defaultdict(list)
+        # 聚合键 = (user_id, channel_id)；channel_id 为 None 即大厅（Mode A）
+        grouped: Dict[Tuple[int, Optional[int]], List[Position]] = defaultdict(list)
         for position in positions:
-            grouped[position.user_id].append(position)
+            grouped[(position.user_id, position.channel_id)].append(position)
 
         notices: List[LiquidationNotice] = []
 
-        for user_id, user_positions in grouped.items():
+        for (user_id, channel_id), scope_positions in grouped.items():
             user = await session.get(User, user_id)
             if user is None:
                 continue
             try:
-                result = await check_liquidation(session, user, user_positions)
-            except Exception as exc:  # noqa: BLE001 - 单个用户失败不影响别人
-                logger.error("用户 %s 强平失败: %s", user_id, exc)
+                result = await check_liquidation(
+                    session, user, scope_positions, channel_id=channel_id
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个用户/单个域失败不影响别人
+                logger.error(
+                    "用户 %s 在域 %s 强平失败: %s", user_id, channel_id, exc
+                )
                 continue
 
             if result is None:
@@ -679,6 +719,8 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
             notices.append(
                 LiquidationNotice(
                     user_id=user_id,
+                    # ★ 带上钱包域：前端据此决定弹窗归属（频道页只关心本频道的）
+                    channel_id=channel_id,
                     action_code=action_code,
                     action_label=action.label if action is not None else None,
                     closed_count=len(result.closed),
@@ -691,11 +733,13 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
                 )
             )
             logger.warning(
-                "用户 %s 爆仓强平：平仓 %d 笔，余额 %s，去向 %s（%s）",
+                "用户 %s 在域 %s 爆仓强平：平仓 %d 笔，余额 %s，去向 %s（%s）",
                 user_id,
+                channel_id,
                 len(result.closed),
                 result.balance_after,
-                action_code or "unknown",
+                # 频道强平**不判去向**（action 为 None）—— 见 liquidation.finalize_liquidation
+                action_code or "（频道：不判去向）",
                 action.label if action is not None else "-",
             )
 

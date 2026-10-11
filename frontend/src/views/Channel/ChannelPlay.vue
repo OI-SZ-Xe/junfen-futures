@@ -37,6 +37,23 @@
      而且他有专门的 /ws/director 控制台。若误入本页，
      会看到「不能交易」的下单面板 + 自己没有持仓，容易困惑。
      因此检测到 member_role 为 null 且 can_trade 为 false 时给出明确引导。
+
+  5) ★★ **本页是「频道钱包」的声明者（频道资金独立）**
+     Mode A 与频道是两套并行的钱包。本页在挂载时调
+     `positionStore.setScope(channelId)`、卸载时 `setScope(null)`，
+     于是本页内的**所有**取数与展示自动切到频道口径：
+       · 下单 / 平仓 / 全平 / 持仓列表 / 交易规则 全部带 channel_id
+       · 顶部余额、`positionStore.balance`、下单面板的“可用余额”都是频道钱包
+     ⚠️ 漏掉这一步的后果（改造前就是这个状态）：
+        在频道页下单 → 订单不带 channel_id → 后端按 Mode A 处理 →
+        仓位落在**大厅**、钱从**大厅钱包**扣，而页面显示的是频道行情。
+        玩家会在两个页面看到两套对不上的账，而且不会报任何错。
+
+  6) ★ **本页隐藏贷款入口（D1：频道内不支持贷款）**
+     后端在服务层直接拒（`LOAN_NOT_AVAILABLE_IN_CHANNEL`），
+     前端也不该把按钮摆出来 —— 点下去才被告知“不支持”是最差的体验。
+     手机端的贷款 Tab 在本页不渲染；侧边栏的贷款面板也隐藏
+     （侧边栏读 `positionStore.isChannelWallet`，所以那一边不需要本页传参）。
 -->
 
 <script setup lang="ts">
@@ -50,17 +67,19 @@ import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
-// 贷款表单主体（与 LoanModal 共用同一份；本页也补上手机端入口）
-import LoanForm from '@/components/Loan/LoanForm.vue'
+// ★ 不再导入 LoanForm（D1：频道内不支持贷款，本页不渲染贷款抽屉）
+import { getChannelLeaderboard } from '@/api/leaderboard'
 import {
   CHANNEL_MODE_LABELS,
   CHANNEL_STATUS_LABELS,
   formatCompact,
+  formatMoney,
 } from '@/utils/format'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 // ⚠️ 不再导入 useGameStore：行情列表已抽到 MarketList.vue，
 //    本页不再直接读行情 store（K 线图/下单面板各自内部读）。
 import { useChannelStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+import type { LeaderboardEntry } from '@/types/model'
 import type { OrderResult } from '@/types/model'
 
 const route = useRoute()
@@ -73,6 +92,22 @@ const userStore = useUserStore()
 
 /** 频道 ID（路由参数） */
 const channelId = computed(() => Number(route.params.id))
+
+/**
+ * ★★ 在 `<script setup>` 的**同步阶段**声明白钱包域（频道资金独立）。
+ *
+ * 为什么必须在这里（而不是 onMounted）：
+ *   子组件（PositionList / OrderPanel）在 setup 阶段就会读到 store 的域，
+ *   而 Vue 的子组件 onMounted 先于父组件 onMounted ——
+ *   若等到父组件 onMounted 再设，子组件会先看到**大厅**的持仓与余额。
+ *
+ * ⚠️ 传 NaN 的守卫：`route.params.id` 在意外路径下可能非数字，
+ *    `setScope(NaN)` 会让后续请求带上 `channel_id=NaN`（后端 422）。
+ *    宁可保持 Mode A（一个看得见的错）也不要发一个半个字节都不对的请求。
+ */
+if (Number.isFinite(channelId.value)) {
+  positionStore.setScope(channelId.value)
+}
 
 /** 当前选中品种（K 线与下单面板共用） */
 const selectedSymbol = ref('MAT')
@@ -120,6 +155,24 @@ function onMobileSelect(code: string): void {
 // ===========================================================================
 /** 频道信息 */
 const channel = computed(() => channelStore.current)
+
+/**
+ * 我在本频道的**钱包余额**（频道资金独立）。
+ *
+ * ★★ 为什么不能再用 `userStore.balance`：
+ *   那是**大厅**（`users.balance`）的钱。频道页要显示的是
+ *   `channel_accounts.balance` —— 两者完全隔离（D3）。
+ *   用错不会报错，只会显示一个与眼前这个频道无关的数字。
+ *
+ * ⚠️ `hasBalance` 区分“还没拉到”与“真的是 0”：
+ *   前者显示「—」（别让玩家以为钱没了），后者显示 0。
+ *   初值由 channelStore.fetchMyAccount() 在进入页面时填入。
+ */
+const hasChannelBalance = computed(() => userStore.hasBalance(channelId.value))
+const channelBalance = computed(() => userStore.getBalance(channelId.value))
+
+/** 频道初始资金（展示“本场起点”，从 my_account / 频道详情里拿） */
+const initialFund = computed(() => channel.value?.initial_fund ?? null)
 
 /** 状态徽标文案与配色 */
 const statusBadge = computed(() => {
@@ -169,11 +222,41 @@ const tradeBlockedReason = computed(() => {
  */
 const canTradeNow = computed(() => channelStore.canTrade && !channelStore.isSpectator)
 
-/** 频道排行榜（按权益，取前 10） */
-const ranking = computed(() => channelStore.rankingByEquity.slice(0, 10))
+/**
+ * 频道排行榜（**按频道钱包余额**，走后端新接口）。
+ *
+ * ★★ 为什么改用 `/api/channel/{id}/leaderboard` 而不再从 `players` 派生：
+ *   两者口径不同（后端有意如此）：
+ *     · `players`（`/channel/{id}/players`）→ 按**权益**排，含浮盈（导演看“谁快爆了”）
+ *     · `leaderboard`                      → 按**频道钱包余额**排（玩家看“谁钱多”）
+ *   本页底部是**玩家看的排行榜**，应该是后者（与全局榜同一语义、同一展示）。
+ *   而且它就多一个请求，不依赖导演权限（players 接口是导演/成员向的）。
+ *
+ * ⚠️ 拿到之前先显示空（而不是拿 players 先顶一下）：
+ *   两套排序口径不同，先渲染一份再替换会让名次**跳一下** ——
+ *   而“榜上的名次突然变了”比“还没加载好”更容易被当成 bug。
+ */
+const channelBoard = ref<LeaderboardEntry[]>([])
+const boardLoading = ref(false)
 
-/** 我是否在排行榜里（用于高亮） */
-const myId = computed(() => userStore.profile?.id ?? null)
+async function fetchChannelBoard(): Promise<void> {
+  boardLoading.value = true
+  try {
+    const data = await getChannelLeaderboard(channelId.value, { limit: 10 })
+    // ★ 防串页：快速切频道时旧响应可能晚到
+    if (data.scope !== 'balance') return
+    channelBoard.value = data.items ?? []
+  } catch (error) {
+    // 排行榜失败不影响主界面（行情照常）
+    // eslint-disable-next-line no-console
+    console.warn('[channel] 频道排行加载失败：', error)
+  } finally {
+    boardLoading.value = false
+  }
+}
+
+// ★ 不再需要 myId：频道榜的“我”由后端在每个条目里直接标好（`entry.is_me`），
+//   前端不必自己拿 user_id 去比对。
 
 // ===========================================================================
 // 生命周期
@@ -182,6 +265,12 @@ const myId = computed(() => userStore.profile?.id ?? null)
 async function init(): Promise<void> {
   initializing.value = true
   loadFailed.value = false
+
+  // ★★ 声明白钱包域（频道资金独立）—— 必须在任何取数之前：
+  //   它会把本页的余额/持仓/规则/下单全部切到频道口径。
+  //   ⚠️ 正常路径下已在 setup 阶段设好（见上方），这里主要覆盖**路由参数变化**
+  //      （在频道间直接切换）——setScope 是幂等的，同值时不做任何事。
+  positionStore.setScope(channelId.value)
 
   const detail = await channelStore.fetchDetail(channelId.value)
   if (!detail) {
@@ -193,12 +282,13 @@ async function init(): Promise<void> {
   // ★ 连接频道行情（内部会让出全局行情源，见文件头说明 1）
   channelStore.connect(channelId.value)
 
-  // 并行拉取：玩家列表（排行榜）、新闻、持仓、品种表
+  // 并行拉取：玩家列表、新闻、持仓（**已按频道域**）、品种表、频道排行
   await Promise.all([
     channelStore.fetchPlayers(channelId.value),
     channelStore.fetchNews(channelId.value),
     positionStore.fetchPositions(),
     symbolStore.ensureLoaded(),
+    fetchChannelBoard(),
   ])
 
   initializing.value = false
@@ -211,6 +301,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   // ★★ 必须交还行情源 —— 否则回到交易大厅后全局行情一片空白（见文件头说明 1）
   channelStore.disconnect()
+  // ★★ 同时把钱包域交还大厅（频道资金独立）：
+  //   否则下一个页面（如交易大厅）会拿着“频道 5 的口径”去拉数据 ——
+  //   它会把频道余额当成大厅余额显示，或者对着一堆不存在的频道仓位操作。
+  //   ⚠️ 用 setScope(null) 而不是让它自己清空：换页后必然会重新拉取大厅数据。
+  positionStore.setScope(null)
 })
 
 // ---- 路由参数变化（在频道间直接切换）→ 重新初始化 ----
@@ -229,8 +324,10 @@ function onOrdered(result: OrderResult): void {
   if (result.symbol && result.symbol !== selectedSymbol.value) {
     selectedSymbol.value = result.symbol
   }
-  // 下单会改余额与持仓 → 刷新频道排行榜（别人也可能刚下过单）
+  // 下单会改**频道**余额与持仓 → 刷新频道排行与钱包汇总
   void channelStore.fetchPlayers()
+  void channelStore.fetchMyAccount(channelId.value)
+  void fetchChannelBoard()
 }
 
 /**
@@ -346,13 +443,20 @@ function reconnect(): void {
         </div>
 
         <div class="flex shrink-0 items-center gap-2">
-          <!-- 频道内余额也是全局余额（P20：频道账户不独立） -->
-          <span class="text-[11px] text-text-secondary">余额</span>
+          <!--
+            ★★ 频道内余额 = **频道钱包**（channel_accounts.balance），
+               不是大厅的 users.balance —— 两套钱包完全隔离（D3）。
+               ⚠️ 未加载到之前显示「—」而不是 0：0 会被误读为“我的钱没了”。
+          -->
+          <span class="text-[11px] text-text-secondary">频道余额</span>
           <span
             class="num-mono text-num-sm"
-            :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
+            :class="hasChannelBalance && channelBalance < 0 ? 'text-danger' : 'text-text-primary'"
+            :title="
+              initialFund !== null ? `本场初始资金 ${formatMoney(initialFund)}` : undefined
+            "
           >
-            {{ formatCompact(userStore.balance) }}
+            {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
           </span>
 
           <button
@@ -419,7 +523,8 @@ function reconnect(): void {
           </div>
 
           <div class="h-[180px] shrink-0">
-            <PositionList />
+            <!-- ★ 传频道域：持仓列表只展示本频道的仓，余额也读频道钱包 -->
+            <PositionList :channel-id="channelId" />
           </div>
         </section>
 
@@ -429,8 +534,17 @@ function reconnect(): void {
           注意：用相对定位容器包住，遮罩只覆盖面板区域，不影响其它布局。
         -->
         <div class="relative flex w-order-panel shrink-0">
+          <!--
+            ★★ `:channel-id` 必传（频道资金独立）：
+               它在 placeOrder 的请求体里带上 channel_id，
+               后端据此把保证金从**频道钱包**扣、把持仓建在**该频道**下。
+               ⚠️ 漏传的后果（改造前就是这个状态）：订单不带 channel_id →
+                  后端按 Mode A 处理 → 仓位落在大厅、钱从大厅扣，
+                  而本页面显示的是频道行情。两套账对不上且**不报任何错**。
+          -->
           <OrderPanel
             :default-symbol="selectedSymbol"
+            :channel-id="channelId"
             class="flex w-full"
             @update:symbol="selectedSymbol = $event"
             @ordered="onOrdered"
@@ -468,9 +582,9 @@ function reconnect(): void {
             <span class="shrink-0 text-[10px] text-text-secondary">余额</span>
             <span
               class="num-mono truncate-1 text-num-sm"
-              :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
+              :class="hasChannelBalance && channelBalance < 0 ? 'text-danger' : 'text-text-primary'"
             >
-              {{ formatCompact(userStore.balance) }}
+              {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
             </span>
           </div>
           <div class="flex min-w-0 items-baseline gap-1.5">
@@ -489,9 +603,19 @@ function reconnect(): void {
       </div>
 
       <!-- ================= 底部：频道排行榜 ================= -->
+      <!--
+        ★ 数据源：`/api/channel/{id}/leaderboard`（按**频道钱包余额**）。
+          与侧边栏的“资金排行”（读大厅余额）是两个完全不同的口径 ——
+          同一个人在两个榜上的名次本来就可以不一样（两套钱包隔离）。
+        ★ 上榜资格沿用全局规则：**导演与匿名玩家不上榜** ——
+          因此这里要能解释“我明明在名单里却看不到自己”（见下方空态文案）。
+      -->
       <footer class="shrink-0 border-t border-border bg-bg-secondary">
         <div class="flex h-7 items-center justify-between px-3">
-          <h3 class="text-title-sm text-text-primary">频道排行（按权益）</h3>
+          <h3 class="text-title-sm text-text-primary">
+            频道排行
+            <span class="ml-1 text-[10px] font-normal text-text-disabled">按频道余额</span>
+          </h3>
           <router-link
             :to="{ name: 'channel-leaderboard', params: { id: String(channelId) } }"
             class="text-[11px] text-accent hover:underline"
@@ -502,35 +626,23 @@ function reconnect(): void {
 
         <ul class="scrollbar-thin max-h-[104px] overflow-y-auto border-t border-border/60">
           <li
-            v-if="ranking.length === 0"
+            v-if="channelBoard.length === 0"
             class="px-3 py-2 text-[11px] text-text-disabled"
           >
-            暂无玩家数据
+            {{ boardLoading ? '正在加载排行…' : '暂无排行数据（导演与匿名玩家不上榜）' }}
           </li>
           <li
-            v-for="(player, index) in ranking"
-            :key="player.user_id"
-            class="grid grid-cols-[2rem_1fr_6rem_6rem] items-center gap-2 border-b border-border/40 px-3 py-1 text-[11px]"
-            :class="player.user_id === myId ? 'bg-accent/[0.08]' : ''"
+            v-for="entry in channelBoard"
+            :key="entry.user_id"
+            class="grid grid-cols-[2rem_1fr_8rem] items-center gap-2 border-b border-border/40 px-3 py-1 text-[11px]"
+            :class="entry.is_me ? 'bg-accent/[0.08]' : ''"
           >
-            <span class="num-mono text-text-secondary">{{ index + 1 }}</span>
-            <span class="truncate-1" :class="player.user_id === myId ? 'text-accent' : 'text-text-primary'">
-              {{ player.username ?? '匿名玩家' }}
-              <span
-                v-if="player.is_online"
-                class="ml-1 rounded-tag border border-up/40 px-1 text-[9px] text-up"
-              >
-                在线
-              </span>
+            <span class="num-mono text-text-secondary">{{ entry.rank }}</span>
+            <span class="truncate-1" :class="entry.is_me ? 'text-accent' : 'text-text-primary'">
+              {{ entry.display_name }}
             </span>
-            <span class="num-mono text-right text-text-secondary">
-              {{ formatCompact(player.balance) }}
-            </span>
-            <span
-              class="num-mono text-right"
-              :class="player.unrealized_pnl > 0 ? 'text-up' : player.unrealized_pnl < 0 ? 'text-down' : 'text-text-disabled'"
-            >
-              {{ formatCompact(player.unrealized_pnl) }}
+            <span class="num-mono text-right text-text-primary">
+              {{ formatCompact(entry.value) }}
             </span>
           </li>
         </ul>
@@ -561,8 +673,10 @@ function reconnect(): void {
         height="auto"
         @update:model-value="(open) => { if (!open && mobilePane === 'order') mobilePane = null }"
       >
+        <!-- ★ `:channel-id` 必传（同桌面端，见那里的长说明） -->
         <OrderPanel
           :default-symbol="selectedSymbol"
+          :channel-id="channelId"
           class="block"
           @update:symbol="selectedSymbol = $event"
           @ordered="onMobileOrdered"
@@ -577,25 +691,25 @@ function reconnect(): void {
         @update:model-value="(open) => { if (!open && mobilePane === 'positions') mobilePane = null }"
       >
         <div class="h-[60vh]">
-          <PositionList />
+          <!-- ★ 传频道域（同桌面端） -->
+          <PositionList :channel-id="channelId" />
         </div>
       </AppDrawer>
 
-      <!-- 抽屉：贷款（与 Home.vue 一致，底部导航新增的 Tab） -->
-      <AppDrawer
-        :model-value="mobilePane === 'loan'"
-        title="贷款"
-        height="auto"
-        @update:model-value="(open) => { if (!open && mobilePane === 'loan') mobilePane = null }"
-      >
-        <LoanForm size="md" />
-      </AppDrawer>
+      <!--
+        ★★ 贷款抽屉**不渲染**（D1：频道内不支持贷款）。
+        后端在服务层会直接拒（LOAN_NOT_AVAILABLE_IN_CHANNEL），
+        但把按钮摆出来再报错是最差的体验 —— 所以前端也不给入口。
+        ⚠️ 侧边栏的贷款面板同样会隐藏（它读 positionStore.isChannelWallet，
+           而本页在挂载时已经 setScope(channelId)）。
+      -->
 
-      <!-- 底部导航 -->
+      <!-- 底部导航（hide-loan：频道内没有贷款这个 Tab） -->
       <MobileBottomNav
         :open-pane="mobilePane"
         :order-disabled="!canTradeNow"
         :order-disabled-reason="tradeBlockedReason ?? '当前不可下单'"
+        hide-loan
         @select="onMobileNav"
       />
     </template>

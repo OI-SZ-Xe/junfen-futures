@@ -49,6 +49,7 @@ from app.services.position import (
     total_margin,
     total_unrealized_pnl,
 )
+from app.services.wallet import get_balance
 
 logger = logging.getLogger(__name__)
 
@@ -129,13 +130,28 @@ async def list_positions(
     session: DbSession,
     symbol: Annotated[Optional[str], Query(max_length=16, description="按品种过滤")] = None,
     include_closed: Annotated[bool, Query(description="是否包含已平仓的历史持仓")] = False,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="钱包域：不传 = Mode A（大厅）；传频道 ID = 只看该频道的仓"),
+    ] = None,
 ) -> PositionListResponse:
     """持仓列表 + 账户汇总。
 
     汇总字段（合计保证金 / 浮盈 / 权益 / 保证金率）**只统计未平仓持仓**，
     因为已平仓的持仓不再占用保证金、也没有浮动盈亏。
+
+    :param channel_id: ★★ 钱包域（频道资金独立）：
+        · 不传（Mode A）→ 只返回 `channel_id IS NULL` 的仓与**大厅余额**；
+        · 传频道 ID → 只返回该频道的仓与该**频道钱包余额**。
+        旧实现不筛域、且余额固定读 `users.balance`，于是频道页会把
+        “大厅的仓 + 大厅的钱”当成“频道账户”展示 —— 每一列都有值，全是错的。
+        （若需要跨域总览，那是另一个接口的事，不在本接口默默兼职。）
     """
     conditions = [Position.user_id == user.id]
+    # ★ 钱包域筛选（与余额、汇总同域）
+    conditions.append(
+        Position.channel_id.is_(None) if channel_id is None else Position.channel_id == channel_id
+    )
     if not include_closed:
         conditions.append(Position.status == PositionStatus.OPEN)
     if symbol:
@@ -159,15 +175,21 @@ async def list_positions(
 
     # 账户汇总只基于未平仓持仓（见 docstring 说明）
     open_positions = [position for position in rows if position.is_open]
-    equity = account_equity(user, open_positions)
-    margin_ratio_value = calc_margin_ratio(user, open_positions) if open_positions else None
+    # ★★ 余额与权益都用**本域钱包**：
+    #   account_equity 默认读 user.balance；不传 balance 的话，
+    #   频道页会显示“频道持仓 + 大厅余额”的混合权益（不报错，只是没意义）。
+    balance = await get_balance(session, user, channel_id)
+    equity = account_equity(user, open_positions, balance=balance)
+    margin_ratio_value = (
+        calc_margin_ratio(user, open_positions, balance=balance) if open_positions else None
+    )
 
     return PositionListResponse(
         items=items,
         count=len(items),
         total_margin=total_margin(open_positions),
         total_unrealized_pnl=total_unrealized_pnl(open_positions),
-        balance=money(user.balance),
+        balance=balance,
         account_equity=equity,
         margin_ratio=margin_ratio_value,
     )

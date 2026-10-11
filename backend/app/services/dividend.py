@@ -355,6 +355,14 @@ class DividendResult:
     symbols: Tuple[str, ...]
     ts: int
     total_dividend: Decimal
+    #: ★★ 钱包域（频道资金独立）：None = Mode A（大厅）；数字 = 该频道。
+    #:   为什么放在结果里而不是单独传给调用方：
+    #:     调用方（dividend_task）拿到 result 后要干两件跟域有关的事：
+    #:       ① 决定通知发到哪个“域”（信封 channel_id）；
+    #:       ② 写日志时区分“这场发的是哪个钱包”。
+    #:     把域放在结果里，这两件事就不可能忘（结果自带上下文）。
+    #:   ⚠️ 默认值为 None（Mode A）：保证测试与旧调用点不需要改。
+    channel_id: Optional[int] = None
     recipients: Dict[int, Decimal] = field(default_factory=dict)   # user_id -> 收到金额
     plan: Optional[FundingPlan] = None
     position_count: int = 0  # 参与分红的持仓笔数
@@ -370,6 +378,7 @@ class DividendResult:
     def as_dict(self) -> Dict[str, Any]:
         return {
             "scope": self.scope,
+            "channel_id": self.channel_id,
             "symbols": list(self.symbols),
             "ts": self.ts,
             "total_dividend": float(self.total_dividend),
@@ -398,6 +407,8 @@ async def distribute_dividend(
     scope: str = "all",
     symbols: Optional[Sequence[str]] = None,
     now: Optional[int] = None,
+    *,
+    channel_id: Optional[int] = None,
 ) -> DividendResult:
     """执行一次分红（设计文档 9）。
 
@@ -405,7 +416,19 @@ async def distribute_dividend(
     :param scope:   class / pe / all
     :param symbols: 直接指定派息品种，覆盖 scope
     :param now:     epoch 毫秒时间戳（写入审计日志与结果）
-    :return: DividendResult
+    :param channel_id: None = **Mode A**；数字 = 该频道。
+
+    ★★ 为什么必须按域分别调用（不能一次把全部持仓捞进来）——
+      分红的钱是**从钱包里进出**的：
+        · 收：按持仓派息 → “持仓在哪个域，钱就进哪个钱包”；
+        · 扣：亏损者分摊 → “亏在哪个域，从哪个钱包扣”。
+      旧实现把所有域的持仓混在一起算，再把 result 打给 `users.balance` ——
+      改造后那就会变成“频道里的仓分红发到大厅钱包”以及
+      “拿大厅的钱去替频道的亏損买单”（违反 D3：两套钱包不可互转）。
+      因此本函数只处理**一个域**，由调用方（tasks/dividend_task）逐个域调用。
+
+    ⚠️ `channel_id=None` 时**只算 Mode A**（`channel_id IS NULL`），
+       不再是“全部域” —— 这是本改造有意改变的行为，且是**正确性要求**。
 
     执行顺序（顺序很重要）：
       1) 先算出每位持有者的应收分红与总额
@@ -416,8 +439,15 @@ async def distribute_dividend(
     target: Tuple[str, ...] = tuple(symbols) if symbols is not None else symbols_for_scope(scope)
     stamp = int(now) if now is not None else now_ms()
 
-    # ---- 1. 取全部未平仓持仓（一次查询，后续全部基于它计算）----
-    stmt = select(Position).where(Position.status == PositionStatus.OPEN)
+    # ---- 1. 取**本域**全部未平仓持仓（一次查询，后续全部基于它计算）----
+    # ★ scope 条件：None → IS NULL（Mode A）；数字 → 等于该频道
+    scope_condition = (
+        Position.channel_id.is_(None) if channel_id is None else Position.channel_id == channel_id
+    )
+    stmt = select(Position).where(
+        Position.status == PositionStatus.OPEN,
+        scope_condition,
+    )
     open_positions: List[Position] = list((await session.execute(stmt)).scalars().all())
 
     result = DividendResult(
@@ -425,6 +455,8 @@ async def distribute_dividend(
         symbols=target,
         ts=stamp,
         total_dividend=Decimal("0.0000"),
+        # ★ 把钱包域写进结果（见 DividendResult.channel_id 的说明）
+        channel_id=channel_id,
     )
     if not open_positions:
         result.plan = allocate_funding(Decimal("0"), {})
@@ -469,17 +501,24 @@ async def distribute_dividend(
     }
 
     # ---- 6. 执行转帐：扣亏损者 → 发给持有者 ----
+    # ★★ 全部走钱包抽象层，且**带着本域的 channel_id**：
+    #    分红必须进/出“持仓所在的那个钱包”，不能溡到大厅（D3）。
+    #    ⚠️ 用返回值而不是回头读 user.balance：频道域下后者是大厅的钱。
+    #    ⚠️ 先扣后发（与旧实现一致）：先扣能保证“系统补”的金额与
+    #       实际收到的钱一致；若先发再扣，中途失败会留下凭空多出的钱。
+    from app.services.wallet import add_balance  # 延迟导入：避免与 position 循环
+
     for user_id, amount in plan.deductions.items():
         user = users.get(user_id)
         if user is None or amount <= 0:
             continue
-        user.balance = money(user.balance - amount)
+        await add_balance(session, user, -amount, channel_id=channel_id)
 
     for user_id, amount in recipients.items():
         user = users.get(user_id)
         if user is None or amount <= 0:
             continue
-        user.balance = money(user.balance + amount)
+        await add_balance(session, user, amount, channel_id=channel_id)
 
     # ---- 7. 写审计日志（每人一条，便于复盘「谁因为什么扣了钱」）----
     for user_id in sorted(involved):
@@ -496,6 +535,9 @@ async def distribute_dividend(
                     "deducted": float(deducted),
                     "total_dividend": float(total_dividend),
                     "system_covered": float(plan.system_covered),
+                    # ★ 审计必须标注钱包域：频道与大厅各有一份分红流水，
+                    #   不带这个字段事后无法复盘“这 50 块到底进了哪个钱包”。
+                    "channel_id": channel_id,
                     "ts": stamp,
                 },
             )

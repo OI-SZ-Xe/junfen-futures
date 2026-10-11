@@ -43,6 +43,8 @@ from app.models.position import Position
 from app.schemas.ws import WsMessageType, build_message, now_ms
 from app.services import market
 from app.services.broadcast import to_jsonable
+# ★ 频道钱包：频道 WS 首帧的 player_update 必须发**频道**余额（见下方说明）
+from app.services.wallet import get_balance
 from app.ws.deps import (
     WsDb,
     authenticate_ws,
@@ -173,6 +175,14 @@ async def channel_ws(
         )
 
         positions = await _open_positions_snapshot(session, user.id, channel_id)
+        # ★★ 余额用**频道钱包**（频道资金独立）：
+        #   这是 CONNECT 时发给前端的**首帧 player_update**，
+        #   前端用它初始化顶栏/侧边栏的余额显示。
+        #   旧实现揠的是 `users.balance`（大厅的钱）——
+        #   于是玩家一进频道就看到大厅的余额，而在频道里下完单后余额又突然变成
+        #   频道钱包的数（下一个 player_update 来自交易路径）——
+        #   “数字自己跳了一下”这类现象最难排查，根因就在这里。
+        channel_balance = await get_balance(session, user, channel_id)
         await manager.send_to(
             channel_id,
             user.id,
@@ -180,7 +190,9 @@ async def channel_ws(
                 WsMessageType.PLAYER_UPDATE,
                 {
                     "user_id": user.id,
-                    "balance": to_jsonable(user.balance),
+                    "balance": to_jsonable(channel_balance),
+                    # ★ 告诉前端这个余额属于哪个钱包（前端据此决定往哪个 store 写）
+                    "channel_id": channel_id,
                     "positions": positions,
                 },
                 channel_id=channel_id,

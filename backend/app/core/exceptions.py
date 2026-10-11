@@ -87,11 +87,22 @@ class ErrorCode:
     LOAN_OVERDUE: Final[str] = "LOAN_OVERDUE"
     # 已有未结清的贷款：业务规则「必须先还完上一笔才能再借」
     LOAN_ALREADY_ACTIVE: Final[str] = "LOAN_ALREADY_ACTIVE"
+    # 频道内不支持贷款（用户拍板 D1）。
+    # ★ 为什么不复用 LOAN_NOT_FOUND / FORBIDDEN：
+    #   · 前者是「你没有贷款」，与「这里不能借」是两件事；
+    #   · 后者是权限问题，而这是**功能范围**问题（整个频道玩法就不含贷款）——
+    #     API 层据此返回 400（不是 403），前端据此显示「频道内不支持贷款」而不是“你没权限”。
+    LOAN_NOT_AVAILABLE_IN_CHANNEL: Final[str] = "LOAN_NOT_AVAILABLE_IN_CHANNEL"
 
     # ---------- 频道 ----------
     CHANNEL_NOT_FOUND: Final[str] = "CHANNEL_NOT_FOUND"
     CHANNEL_JOIN_FAILED: Final[str] = "CHANNEL_JOIN_FAILED"
     CHANNEL_KICKED: Final[str] = "CHANNEL_KICKED"
+    # 频道钱包不存在（数据不一致：玩家在频道里但没有 channel_accounts 行）。
+    # ★ 为什么单独一个码：它不是「频道不存在」（CHANNEL_NOT_FOUND），
+    #   而是「频道在、你也加入了，但你的钱包行丢了」——排查方向完全不同：
+    #   前者是邀请码问题，后者是**数据完整性问题**（迁移/清库/手工删表）。
+    CHANNEL_ACCOUNT_NOT_FOUND: Final[str] = "CHANNEL_ACCOUNT_NOT_FOUND"
 
     # ---------- 超级导演后台 ----------
     DIRECTOR_APPLICATION_NOT_FOUND: Final[str] = "DIRECTOR_APPLICATION_NOT_FOUND"
@@ -488,6 +499,28 @@ class LoanOverdueError(AppException):
     code: str = ErrorCode.LOAN_OVERDUE
     message: str = "借款超过 100000，必须在 1 小时内还清"
     status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class LoanNotAvailableInChannelError(AppException):
+    """频道内不支持贷款（用户拍板规则 D1）。
+
+    ★ 为什么是 400 而不是 403：
+      403 的含义是「你没资格」，会让前端显示“权限不足，请联系管理员”之类的文案；
+      而真实原因是**这个玩法里就没有贷款这个功能**（频道是隔离的沙盒，
+      没有贷款也就没有逾期强平那套叙事）。因此 400 + 专用错误码，
+      前端据此显示「频道内不支持贷款」并隐藏借款入口。
+
+    ⚠️ 这条规则同时意味着：频道域下“总欠款”恒为 0（不扣贷款本息），
+       因此频道的纯资金 = 频道余额 − 浮盈 —— 由 services.trade.get_pure_capital 实现。
+    """
+
+    code: str = ErrorCode.LOAN_NOT_AVAILABLE_IN_CHANNEL
+    message: str = "频道内不支持贷款"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(self, message: str = "频道内不支持贷款", *, channel_id: Optional[int] = None) -> None:
+        # detail 带上 channel_id：多个频道并行时，日志里能看出是哪一次请求被拒
+        super().__init__(message, detail={"channel_id": channel_id})
 
 
 # ===========================================================================

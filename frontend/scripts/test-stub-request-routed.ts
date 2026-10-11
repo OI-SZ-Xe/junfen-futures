@@ -35,7 +35,7 @@ export interface RecordedCall {
   path: string
   /** post/put 的 body */
   data?: unknown
-  /** get 的查询参数 */
+  /** get 的查询参数（post 也可以从 options.params 带，见下方 request.post） */
   params?: unknown
 }
 
@@ -123,10 +123,17 @@ async function run(method: string, path: string, data?: unknown, params?: unknow
 
 export const request = {
   get: (path: string, params?: unknown) => run('GET', path, undefined, params),
-  post: (path: string, data?: unknown) => run('POST', path, data),
-  put: (path: string, data?: unknown) => run('PUT', path, data),
-  patch: (path: string, data?: unknown) => run('PATCH', path, data),
-  delete: (path: string) => run('DELETE', path),
+  // ★ post/put/patch/delete 的**第三个参数**（options）里可能带 `params`：
+  //   本项目有几处用 `request.post(url, undefined, { params })` 传查询参数
+  //   （如 /trade/close-all?channel_id=5 —— 后端把域放在 query 而不是 body 里）。
+  //   不读它就无法断言“请求真的带上了域”，而那种断言正是本轮要测的东西。
+  post: (path: string, data?: unknown, options?: { params?: unknown }) =>
+    run('POST', path, data, options?.params),
+  put: (path: string, data?: unknown, options?: { params?: unknown }) =>
+    run('PUT', path, data, options?.params),
+  patch: (path: string, data?: unknown, options?: { params?: unknown }) =>
+    run('PATCH', path, data, options?.params),
+  delete: (path: string, params?: unknown) => run('DELETE', path, undefined, params),
   raw: () => {
     throw new Error('测试的假 HTTP 层未实现 request.raw')
   },

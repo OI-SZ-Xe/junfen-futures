@@ -3,8 +3,9 @@
  * 用途: 排行榜接口封装 —— 资金榜、盈利榜。
  *
  * 对应后端：backend/app/api/leaderboard.py
- *   GET /api/leaderboard/balance → Leaderboard
- *   GET /api/leaderboard/profit  → Leaderboard
+ *   GET /api/leaderboard/balance        → Leaderboard
+ *   GET /api/leaderboard/profit         → Leaderboard
+ *   GET /api/channel/{id}/leaderboard   → Leaderboard（**频道榜**，本轮新增）
  *
  * ★ 三条必须知道的后端契约
  *
@@ -69,11 +70,44 @@ export function getProfitLeaderboard(options?: {
   return getLeaderboard('profit', options)
 }
 
+/**
+ * 频道榜（按**频道钱包余额**倒序）。
+ *
+ * :param channelId 频道 ID
+ *
+ * ★★ 与全局榜的三处差异（都是后端有意的，前端不要“纠正”它）：
+ *   1) 数据源：读 `channel_accounts.balance`（频道钱包），**不是** `users.balance`。
+ *      → 同一个人在两个榜上的名次**本来就可以不一样**（两套钱包隔离）。
+ *   2) 入围范围：只统计**本频道成员**。
+ *   3) 上榜资格沿用全局规则（导演与匿名玩家不上榜）。
+ *      ⚠️ 可见后果：**匿名玩家在频道里也看不到自己**（`me` 为 null）。
+ *         这是把现有规则沿用到新场景，不是新发明（见 docs/08 A169）。
+ *
+ * ★ 返回结构与全局榜**完全相同**（都是 LeaderboardResponse），
+ *   所以两个榜可以复用同一个展示组件（Leaderboard.vue）。
+ *
+ * ⚠️ 与 `/leaderboard/*` 一样：后端用 OptionalUser，**未登录也能看**；
+ *    本函数因此不要求登录态（但实际入口在频道页，那里已需要登录）。
+ */
+export function getChannelLeaderboard(
+  channelId: number,
+  options?: { limit?: number; offset?: number },
+): Promise<Leaderboard> {
+  const params: Record<string, unknown> = {}
+  if (options?.limit !== undefined) params.limit = options.limit
+  if (options?.offset !== undefined) params.offset = options.offset
+
+  return request.get<Leaderboard>(`/channel/${channelId}/leaderboard`, params, {
+    _silent: true,
+  })
+}
+
 /** 排行榜接口集合 */
 export const leaderboardApi = {
   getLeaderboard,
   getBalanceLeaderboard,
   getProfitLeaderboard,
+  getChannelLeaderboard,
 }
 
 export default leaderboardApi

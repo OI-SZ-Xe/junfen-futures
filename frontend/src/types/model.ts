@@ -461,6 +461,38 @@ export interface ChannelPlayers {
   online_count: number
 }
 
+/**
+ * 我在某个频道的账户（ChannelAccountOut）—— 对应 `GET /api/channel/{id}/my_account`。
+ *
+ * ★★ 与 `PositionList`（大厅账户汇总）的字段名很像，但读的是**两个完全不同的钱包**：
+ *     · `/api/position/list`            → `users.balance` + Mode A 持仓
+ *     · `/api/channel/{id}/my_account`  → `channel_accounts.balance` + 本频道持仓
+ *   频道页必须用后者；用前者会显示大厅的余额（而玩家明明在频道里）。
+ *
+ * ⚠️ 因此在频道页给玩家看余额时，**一律从这一支取初值**，
+ *    再叠加频道 WS 的 player_update（那种推送已带 `channel_id`，见 stores/game.ts）。
+ */
+export interface ChannelAccount {
+  /** 频道 ID（用于前端校验“这份数据确实是这个频道的”，防串页） */
+  channel_id: number
+  /** 频道内可用余额（初始值 = 频道初始资金） */
+  balance: number
+  /** 频道账户是否冻结（仅展示/会话状态，不禁止交易；当前后端无写入方） */
+  frozen: boolean
+  /** 频道内账户权益 = 频道余额 + 占用保证金 + 浮动盈亏 */
+  equity: number
+  /** 本频道占用保证金合计 */
+  margin_used: number
+  /** 本频道未平仓浮动盈亏合计 */
+  unrealized_pnl: number
+  /** 本频道未平仓持仓数 */
+  position_count: number
+  /** 本频道保证金率；无持仓时为 null（后端把 Infinity 转成了 null） */
+  margin_ratio?: number | null
+  /** 频道初始资金（展示“本场起点”用） */
+  initial_fund: number
+}
+
 /** 离开频道的结果（ChannelLeaveResponse） */
 export interface ChannelLeaveResult {
   ok: boolean

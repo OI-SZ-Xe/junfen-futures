@@ -158,11 +158,39 @@ class ChannelPlayerOut(OrmModel):
 
 class ChannelPlayersResponse(OrmModel):
     """GET /api/channel/:id/players 的返回。"""
-
     channel_id: int
     players: List[ChannelPlayerOut] = Field(default_factory=list)
     total: int = Field(description="玩家总数（含离线）")
     online_count: int = Field(description="在线玩家数")
+
+
+class ChannelAccountOut(OrmModel):
+    """GET /api/channel/:id/my_account 的返回。
+
+    = 当前用户在该频道钱包 + 该频道持仓汇总。
+
+    ★★ 与 `/api/position/list`（大厅账户汇总）的关键区别：
+      两个接口的字段名很像，但读的是**两个完全不同的钱包**（D3）：
+        · /api/position/list       → users.balance + Mode A 持仓
+        · /api/channel/{id}/my_account → channel_accounts.balance + 本频道持仓
+      前端在频道页必须用后者；用前者会显示大厅的余额（而玩家明明在频道里）。
+      `channel_id` 字段就是为了让前端能校验“这个数字确实是这个频道的”（防串）。
+    """
+
+    channel_id: int = Field(description="频道 ID（用于前端校验响应与当前频道一致）")
+    balance: Money = Field(description="频道内可用余额（初始值 = 频道初始资金）")
+    frozen: bool = Field(
+        description="频道账户是否冻结（仅展示/会话状态，不禁止交易；当前无写入方）"
+    )
+    equity: Money = Field(description="频道内账户权益 = 频道余额 + 占用保证金 + 浮动盈亏")
+    margin_used: Money = Field(description="本频道占用保证金合计")
+    unrealized_pnl: Money = Field(description="本频道未平仓浮动盈亏合计")
+    position_count: int = Field(description="本频道未平仓持仓数")
+    margin_ratio: Optional[float] = Field(
+        default=None,
+        description="本频道保证金率；无持仓时为 null（后端把 Infinity 转成了 null）",
+    )
+    initial_fund: Money = Field(description="频道初始资金（参考值，用于展示“本场起点”）")
 
 
 class ChannelListResponse(OrmModel):

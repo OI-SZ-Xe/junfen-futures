@@ -26,16 +26,32 @@ import type { Position, PositionList, SettlementList } from '@/types/model'
 /**
  * 持仓列表 + 账户汇总。
  *
+ * :param options.channelId 钱包域（频道资金独立）：
+ *   · 不传 / undefined → **Mode A（交易大厅）**，行为与改造前逐字一致；
+ *   · 传数字 → 该频道（后端只返回 `channel_id = 该频道` 的仓，
+ *     并把 `balance` 换成**频道钱包余额**）。
+ *
+ * ★★ 为什么必须传对（而不是让它默认查全部）：
+ *   后端不传时按 Mode A 处理。若在频道页忘了传，界面会显示
+ *   “大厅的余额 + 大厅的仓”当作频道账户 —— 每一列都有值，全是错的。
+ *   因此频道页统一由 `positionStore.setScope(id)` 设好域，本函数从那里取。
+ *
  * `_silent: true`：持仓面板自己会在容器里显示错误与重试按钮，
  * 弹全局 toast 会在「行情频繁刷新 + 每条持仓都失败」时叠成一片。
  */
 export function getPositions(options?: {
   symbol?: string
   includeClosed?: boolean
+  /** 钱包域；不传 = Mode A。传 undefined 与不传等价 */
+  channelId?: number | null
 }): Promise<PositionList> {
   const params: Record<string, unknown> = {}
   if (options?.symbol) params.symbol = options.symbol
   if (options?.includeClosed !== undefined) params.include_closed = options.includeClosed
+  // ★ 只在**明确是频道**时才带 channel_id：
+  //   传 null/undefined 都是 Mode A，但把它们拼成 `channel_id=null` 这种字符串
+  //   会让 FastAPI 解析失败（可选 int 收到 'null' → 422）。
+  if (typeof options?.channelId === 'number') params.channel_id = options.channelId
 
   return request.get<PositionList>('/position/list', params, { _silent: true })
 }

@@ -33,7 +33,13 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { createChannel, getMyChannels } from '@/api/channel'
+import {
+  CHANNEL_INITIAL_FUND_DEFAULT,
+  CHANNEL_INITIAL_FUND_MAX,
+} from '@/utils/constants'
 import { CHANNEL_MODE_LABELS, CHANNEL_STATUS_LABELS } from '@/utils/format'
+// ★ 数字输入框统一取值入口（同时接受 string 与 number）+ 数字输入的 ref 类型
+import { isBlankInput, parseNumberInput, type NumberInputValue } from '@/utils/numberInput'
 import { useUserStore } from '@/stores'
 import type { Channel } from '@/types/model'
 
@@ -51,15 +57,47 @@ const lastError = ref<string | null>(null)
 // 创建弹窗
 // ===========================================================================
 const dialogVisible = ref(false)
-const form = ref({ name: '', mode: 'C' as 'B' | 'C', initialFund: 100000 })
+
+/**
+ * 创建表单。
+ *
+ * ★★ `initialFund` 的声明类型是 `NumberInputValue`（string | number），
+ *   而不是 `number`。原因见 utils/numberInput.ts 文件头——
+ *   Vue 对 `<input type="number">` 的 v-model 会**自动把值转成 number**，
+ *   但用户清空输入框时值会变成**空字符串**：
+ *     ref<number>(100000) → 用户全选删除 → ''  →  对 number 类型是谎言。
+ *   声明成 `NumberInputValue` 让类型与运行期一致，取值一律走 parseNumberInput()。
+ *
+ *   ⚠️ 这里**不再用 `v-model.number`**：它会在每次按键时转换，
+ *      导致“输到一半的 1”被当成完整输入（而玩家其实要打 100000）。
+ *      改成普通 v-model + 提交时解析，输入过程完全不受干扰。
+ */
+const form = ref<{
+  name: string
+  mode: 'B' | 'C'
+  initialFund: NumberInputValue
+}>({ name: '', mode: 'C', initialFund: CHANNEL_INITIAL_FUND_DEFAULT })
+
+/** 解析后的初始资金（未填/非法时为 null） */
+const parsedFund = computed(() => parseNumberInput(form.value.initialFund))
 
 /** 弹窗里的即时校验 */
 const formError = computed(() => {
   const name = form.value.name.trim()
   if (!name) return '请输入频道名称'
   if (name.length > 64) return '频道名称不能超过 64 个字'
-  if (!Number.isFinite(form.value.initialFund) || form.value.initialFund <= 0) {
-    return '初始资金必须大于 0'
+
+  // ★ 空值单独提示（而不是报“必须大于 0”）：
+  //   玩家清空了输入框，告诉他“要填”比“数字不对”更有指导性。
+  if (isBlankInput(form.value.initialFund)) return '请输入初始资金'
+
+  const fund = parsedFund.value
+  if (fund === null) return '初始资金必须是数字'
+  if (fund <= 0) return '初始资金必须大于 0'
+  // ★ 上限（用户确认规则 > 0 且 <= 1,000,000）：
+  //   没有上限时，手滑多打两个 0 会让整局的风险尺度直接消失（人人都是百万富翁）。
+  if (fund > CHANNEL_INITIAL_FUND_MAX) {
+    return `初始资金不能超过 ${CHANNEL_INITIAL_FUND_MAX.toLocaleString('en-US')}`
   }
   return null
 })
@@ -96,7 +134,7 @@ async function load(): Promise<void> {
 }
 
 function openCreateDialog(): void {
-  form.value = { name: '', mode: 'C', initialFund: 100000 }
+  form.value = { name: '', mode: 'C', initialFund: CHANNEL_INITIAL_FUND_DEFAULT }
   dialogVisible.value = true
 }
 
@@ -106,12 +144,20 @@ async function handleCreate(): Promise<void> {
     return
   }
 
+  // ★ 提交前再解析一次并把 null 排掉：上面已校验过，这里只是给 TS 一个保证
+  //   （与“后端才是真源”一致：前端校验只是提前给出友好提示）
+  const fund = parsedFund.value
+  if (fund === null) {
+    ElMessage.warning('初始资金必须是数字')
+    return
+  }
+
   creating.value = true
   try {
     const channel = await createChannel({
       name: form.value.name.trim(),
       mode: form.value.mode,
-      initial_fund: form.value.initialFund,
+      initial_fund: fund,
     })
 
     ElMessage.success(`频道「${channel.name}」已创建，邀请码 ${channel.invite_code}`)
@@ -350,16 +396,26 @@ onMounted(() => {
           <label class="mb-1 block text-caption text-text-secondary" for="ch-fund">
             初始资金
           </label>
+          <!--
+            ⚠️ **不要**写 `v-model.number`（也不用 `type="number"`）：
+              · `v-model.number` 会在每次按键时转换，输到一半的“1”会被当成完整输入；
+              · `type="number"` 在部分浏览器上还会因滚动轮/上下键静默改值。
+            这里用普通 text + inputmode="decimal"（手机端弹数字键盘）+ 提交时解析，
+            解析统一走 utils/numberInput.parseNumberInput（它同时接受 string/number，
+            还会剔除千分位逗号、归一全角数字 —— 见该文件头）。
+          -->
           <input
             id="ch-fund"
-            v-model.number="form.initialFund"
-            type="number"
-            min="1"
-            step="10000"
+            v-model="form.initialFund"
+            type="text"
+            inputmode="decimal"
+            autocomplete="off"
             class="num-mono mb-1 w-full rounded-input border border-border bg-bg-primary px-2.5 py-2 text-body text-text-primary outline-none focus:border-accent"
           />
           <p class="mb-3 text-[10px] text-text-disabled">
-            加入频道的玩家会以这个金额开局（默认 100000）。
+            加入频道的玩家会以这个金额开局（默认
+            {{ CHANNEL_INITIAL_FUND_DEFAULT.toLocaleString('en-US') }}，
+            最大 {{ CHANNEL_INITIAL_FUND_MAX.toLocaleString('en-US') }}）。
           </p>
 
           <!-- 提示：Mode A 不能建频道 -->

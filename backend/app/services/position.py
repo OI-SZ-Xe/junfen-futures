@@ -71,6 +71,7 @@ __all__ = [
     "clear_price_cache",
     # 持仓查询
     "fetch_open_positions",
+    "fetch_open_positions_in_scope",
     "open_only",
     # 持仓计算
     "pnl_for_quantity",
@@ -317,7 +318,12 @@ def position_maintenance_margin(position: Position) -> Decimal:
     return Decimal(str(locked))
 
 
-def positions_at_risk(user: User, positions: Iterable[Position]) -> list[Position]:
+def positions_at_risk(
+    user: User,
+    positions: Iterable[Position],
+    *,
+    balance: Any = None,
+) -> list[Position]:
     """返回「**自身门槛已被击穿**」的持仓（按亏损最大优先）。
 
     ★ 为什么是“按持仓各自的门槛”而不是“全账户一个门槛”：
@@ -336,12 +342,15 @@ def positions_at_risk(user: User, positions: Iterable[Position]) -> list[Positio
 
     排序用与强平相同的口径（浮盈升序、亏损最大在前；亏损相同时保证金大的先平），
     但**不调用 liquidation.sort_by_loss_desc** —— 那会造成 position ↔ liquidation 循环导入。
+
+    :param balance: 钱包余额；None 表示 Mode A。频道域必须传频道余额（否则会用
+        Mode A 的钱去对频道的仓，得到一个无关的门槛判定）。
     """
     open_positions = open_only(positions)
     if not open_positions:
         return []
 
-    ratio = calc_margin_ratio(user, open_positions)
+    ratio = calc_margin_ratio(user, open_positions, balance=balance)
     breached = [p for p in open_positions if ratio <= position_maintenance_margin(p)]
     # 与 liquidation.sort_by_loss_desc 同一口径（见上方说明）
     breached.sort(key=lambda p: (unrealized_pnl(p), -p.margin))
@@ -403,14 +412,59 @@ def price_overrides() -> Dict[str, Decimal]:
 # 持仓查询
 # ===========================================================================
 async def fetch_open_positions(session: AsyncSession, user_id: int) -> list[Position]:
-    """查询某用户当前**未平仓**的全部持仓。
+    """查询某用户当前**未平仓**的全部持仓（**跨钱包域**）。
 
     只查 status='open'：已平仓的持仓保留在库里（历史记录），
     但绝不参与权益、保证金率、爆仓的计算。
+
+    ⚠️⚠️ 本函数返回**所有域**（Mode A + 全部频道）的持仓。
+       自「频道资金独立」改造起，绝大多数场景应该用
+       `fetch_open_positions_in_scope()` —— 因为权益/保证金率/爆仓
+       都必须在**一个钱包域内**计算：Mode A 的余额不应与频道的持仓相遇。
+
+       保留本函数（而不是改成“默认只查 Mode A”）的原因：
+       “默认值改变”是一类会静默扩散的破坏 —— 调用方看不出自己拿到的
+       集合变少了。因此保留原语义，让每个调用点**显式选择**。
+       仅当确实需要跨域统计（如“这个人在本系统的全部敞口”这类
+       管理类查询）才用它。
     """
     stmt = select(Position).where(
         Position.user_id == user_id,
         Position.status == PositionStatus.OPEN,
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def fetch_open_positions_in_scope(
+    session: AsyncSession,
+    user_id: int,
+    channel_id: Optional[int] = None,
+) -> list[Position]:
+    """查询某用户**在指定钱包域内**的未平仓持仓。
+
+    :param channel_id: None = Mode A（`channel_id IS NULL`）；数字 = 该频道
+
+    ★★ 为什么必须有这个函数（而不是让调用方自己加 where）
+       「哪个钱包 ↔ 哪些持仓」是一对**不可拆**的约定：
+         Mode A 的权益 = users.balance + Mode A 持仓的保证金与浮盈
+         频道的权益 = channel_accounts.balance + 该频道持仓的保证金与浮盈
+       如果某处用「Mode A 的余额 + 全部持仓」去算保证金率，
+       分子分母来自两个域 —— 结果**不会报错**，只是一个没意义的数，
+       而它会被用来决定“要不要爆仓”（把钱平掉）。
+       因此把配对关系固定在这里，调用方只说“我在哪个域”。
+
+    ★ 为什么用 `IS NULL` 的两种写法：
+      SQLAlchemy 的 `== None` 会被编译成 `IS NULL`，但对**可为空的
+      外键列**显式写 `is_(None)` 更不易误读（与 `== None` 语义相同）。
+    """
+    scope_condition = (
+        Position.channel_id.is_(None) if channel_id is None else Position.channel_id == channel_id
+    )
+    stmt = select(Position).where(
+        Position.user_id == user_id,
+        Position.status == PositionStatus.OPEN,
+        scope_condition,
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())
@@ -487,8 +541,18 @@ def total_margin(positions: Iterable[Position]) -> Decimal:
     return money(total)
 
 
-def account_equity(user: User, positions: Iterable[Position]) -> Decimal:
+def account_equity(
+    user: User,
+    positions: Iterable[Position],
+    *,
+    balance: Any = None,
+) -> Decimal:
     """账户权益（**净值**）= 可用余额 + Σ 占用保证金 + Σ 浮动盈亏。
+
+    :param balance: 可用余额；None 表示取 `user.balance`（Mode A）。
+        ★ 频道域**必须**传入 `channel_accounts.balance`（经 services.wallet.get_balance）。
+          传错不会报错 —— 只会用 Mode A 的钱去对频道的仓，得到一个
+          看似合理但完全无关的保证金率，而它决定「要不要爆仓」。
 
     ★★★ 为什么必须把「占用保证金」加回来（本函数是保证金率秒爆 P0 的修复点）★
 
@@ -527,8 +591,13 @@ def account_equity(user: User, positions: Iterable[Position]) -> Decimal:
 
     ⚠️ 与“余额”的区别：余额（可用资金）只在成交时变动；
        权益随行情实时变动，且含已冻结的保证金。
+
+    ⚠️ 本函数**仍是纯函数**（不查库、不异步）：余额由调用方取好传进来。
+       这是刻意的 —— 保证金率的计算在 tick 热路径上被高频调用，
+       而它必须可被单测直接验公式（不经数据库）。
     """
-    return money(user.balance + total_margin(positions) + total_unrealized_pnl(positions))
+    cash = money(user.balance) if balance is None else money(balance)
+    return money(cash + total_margin(positions) + total_unrealized_pnl(positions))
 
 
 def margin_ratio(equity: Any, total_margin_value: Any) -> Decimal:
@@ -553,13 +622,20 @@ def margin_ratio(equity: Any, total_margin_value: Any) -> Decimal:
     return (equity_value - margin_value) / margin_value
 
 
-def risk_snapshot(user: User, positions: Iterable[Position]) -> Dict[str, Any]:
+def risk_snapshot(
+    user: User,
+    positions: Iterable[Position],
+    *,
+    balance: Any = None,
+) -> Dict[str, Any]:
     """风险快照（专门给**日志**用）：下单与强平时打点。
 
     :return: `{balance, equity, total_margin, margin_ratio}`
              · balance —— 可用资金（**已扣**保证金）
              · equity  —— 账户净值（含保证金与浮盈）
              · margin_ratio —— 无持仓时为 None（Infinity 不好直接进日志/JSON）
+
+    :param balance: 钱包余额；None 表示 Mode A。频道域必须传频道余额。
 
     ★ 为什么值得专门抽一个函数：
       这四个数必须**同时**看才有意义 —— 只看 `balance` 很容易误判，
@@ -570,21 +646,38 @@ def risk_snapshot(user: User, positions: Iterable[Position]) -> Dict[str, Any]:
     """
     position_list = list(positions)
     margin_value = total_margin(position_list)
+    cash = money(user.balance) if balance is None else money(balance)
     snapshot: Dict[str, Any] = {
-        "balance": float(money(user.balance)),
-        "equity": float(account_equity(user, position_list)),
+        "balance": float(cash),
+        "equity": float(account_equity(user, position_list, balance=cash)),
         "total_margin": float(margin_value),
+        # 无持仓时给 None（Infinity 不好直接进日志/JSON）；
+        # 这里复用 calc_margin_ratio（同一函数，不在本地重算公式）
         "margin_ratio": (
-            float(calc_margin_ratio(user, position_list)) if margin_value > 0 else None
+            float(calc_margin_ratio(user, position_list, balance=cash))
+            if margin_value > 0
+            else None
         ),
     }
     return snapshot
 
 
-def calc_margin_ratio(user: User, positions: Iterable[Position]) -> Decimal:
-    """便捷版：直接从 user + positions 算保证金率。"""
+def calc_margin_ratio(
+    user: User,
+    positions: Iterable[Position],
+    *,
+    balance: Any = None,
+) -> Decimal:
+    """便捷版：直接从 user + positions 算保证金率。
+
+    :param balance: 钱包余额；None 表示 Mode A。频道域必须传频道余额。
+    """
     position_list = list(positions)
-    return margin_ratio(account_equity(user, position_list), total_margin(position_list))
+    cash = money(user.balance) if balance is None else money(balance)
+    return margin_ratio(
+        account_equity(user, position_list, balance=cash),
+        total_margin(position_list),
+    )
 
 
 def projected_margin_ratio(
@@ -635,7 +728,12 @@ def projected_margin_ratio(
     return (equity - total_m) / total_m
 
 
-def is_liquidation_triggered(user: User, positions: Iterable[Position]) -> bool:
+def is_liquidation_triggered(
+    user: User,
+    positions: Iterable[Position],
+    *,
+    balance: Any = None,
+) -> bool:
     """是否应当爆仓：**任意一笔**持仓的自身门槛被击穿（`ratio ≤ 该笔门槛`）。
 
     门槛按**开仓时的杠杆**分档并锁定在持仓上，因此不同持仓可以有不同的门槛 ——
@@ -643,8 +741,10 @@ def is_liquidation_triggered(user: User, positions: Iterable[Position]) -> bool:
 
     纯判断函数，不产生副作用（不写库、不平仓），
     便于在 tick 任务里高频调用做巡检。
+
+    :param balance: 钱包余额；None 表示 Mode A。频道巡检必须传频道余额。
     """
-    return bool(positions_at_risk(user, positions))
+    return bool(positions_at_risk(user, positions, balance=balance))
 
 
 # ===========================================================================
@@ -770,6 +870,12 @@ async def close_position(
     #         反向导入会形成循环依赖（与 event_task↔scheduler 一类问题）。
     #    函数内导入每次只是 dict 查表（sys.modules 缓存），代价可忽略。
     from app.services.trade import compute_fee  # 延迟导入：避免循环依赖（见上）
+    # ★★ 钱包抽象层也用**函数内延迟导入**，原因与上面那条完全相同：
+    #   wallet.py 在模块顶层 `from app.services.position import money`
+    #   （它必须复用同一个 money()，不能自己再写一份量化逻辑）。
+    #   若这里在顶层反向导入 wallet，就先卡在“position 尚未定义 money”上 ——
+    #   导入直接报 ImportError。函数内导入每次只是 dict 查表（sys.modules 缓存）。
+    from app.services.wallet import add_balance
 
     open_fee = compute_fee(position.entry_price, qty)
 
@@ -782,7 +888,16 @@ async def close_position(
     reason_value = reason.value if isinstance(reason, SettlementReason) else str(reason)
 
     # ---- 7. 更新余额 ----
-    user.balance = money(user.balance + pnl - fee + released_margin)
+    # ★★ 走钱包抽象层（channel_id = 本笔记持仓所属频道）：
+    #   Mode A 持仓（channel_id=None）→ 改 users.balance（行为与改制前完全一致）；
+    #   频道持仓 → 改 channel_accounts.balance，**大厅余额一行不动**。
+    #   ⚠️ 必须用 position.channel_id（本笔记自己的域），而不是调用方传进来的东西 ——
+    #      平仓的钱回到哪个钱包，只取决于这笔仓属于哪个域。
+    #   ⚠️ 下面所有需要余额的地方都用 new_balance（返回值），
+    #      不再读 user.balance —— 频道域下那是 Mode A 的钱。
+    new_balance = await add_balance(
+        session, user, pnl - fee + released_margin, channel_id=position.channel_id
+    )
 
     # ---- 8. 更新持仓 ----
     is_full_close = qty == position.quantity
@@ -840,7 +955,10 @@ async def close_position(
             "profit_pct": max(pnl_ratio(pnl, released_margin), Decimal("0.0000")),
             "loss_pct": max(-pnl_ratio(pnl, released_margin), Decimal("0.0000")),
             "leverage": position.leverage,
-            "balance": user.balance,
+            # ★ 用**本域**的新余额（见第 7 步）：
+            #   频道平仓的盈亏影响的是频道余额，成就不应该拿大厅的钱去判。
+            #   Mode A 下 new_balance == user.balance，与改制前完全一致。
+            "balance": new_balance,
             "symbol": position.symbol,
             "side": side_value,
             "reason": reason_value,

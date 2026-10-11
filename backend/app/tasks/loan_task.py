@@ -24,6 +24,29 @@
 #   2) 逾期扫描间隔按用户要求为 1 小时（OVERDUE_CHECK_INTERVAL_S），
 #      而 due_at 恰好是「借款 + 1 小时」，因此最坏情况可能晚扫描近 1 小时
 #      才触发强平。若要准时，把该常量改为 30（与利息任务同频）即可。
+#
+# 【★ 频道资金独立（第二批）：本文件为什么**一行都不用改**】
+#   需求文档写的是「tasks/loan_task.py：只处理 Mode A（channel_id IS NULL）的贷款」。
+#   实测结论：**本文件本来就只处理 Mode A**，而且不是靠 if 判断，
+#   是靠**表结构**保证的：
+#     · `loans` 表**没有 channel_id 列**（见 models/loan.py）——
+#       贷款从建模起就是大厅专有的业务；
+#     · 因此 `select(Loan).where(Loan.status == ACTIVE)` 拿到的每一笔
+#       都天然是 Mode A 的。
+#   而 D1（频道内不支持贷款）在**服务层**卡住入口（services/loan.borrow
+#   的第一行），所以也不可能产生频道贷款。
+#
+#   ⚠️ 因此这里**刻意不加** `where(Loan.channel_id.is_(None))` 这种条件：
+#      加一个永远为真、且引用不存在列的条件是**假防护** ——
+#      它看上去在防一件事，实际上写错也发现不了（列不存在会直接报错，
+#      或者更糟：将来真加了列却忘了同步这里）。
+#      “没有频道贷款”这件事由上面两条（表结构 + 服务层守卫）保证，
+#      并已在 tests/test_channel_account.py 里测了服务层那一半。
+#
+#   ★ 真正受频道影响的是**强平**：逾期强平（services/liquidation
+#     .force_liquidate_for_loan）会把该用户的**全部**持仓平掉 ——
+#     包括频道里的仓。这是有意的：还债靠的是总资产，属于整局叙事，
+#     不是某个沙盒房间的事（详见该函数的说明）。
 
 from __future__ import annotations
 

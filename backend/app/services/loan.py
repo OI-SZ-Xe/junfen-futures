@@ -52,6 +52,8 @@ from app.core.exceptions import (
     LoanAlreadyActiveError,
     LoanLimitExceededError,
     LoanNotFoundError,
+    # ★ D1：频道内不支持贷款（borrow / repay / get_loan_status 三个入口都会抛它）
+    LoanNotAvailableInChannelError,
     LoanRepayExceededError,
 )
 from app.models.audit import AuditLog
@@ -363,12 +365,17 @@ async def borrow(
     user: User,
     amount: Any,
     *,
+    channel_id: Optional[int] = None,
     ip: Optional[str] = None,
     notify: bool = True,
 ) -> BorrowResult:
     """借款（设计文档 10.1）。
 
+    :param channel_id: ⚠️ **只接受 None（Mode A）**。
+        频道内不支持贷款（用户拍板规则 D1）—— 传非 None 直接报错。
+
     校验顺序（先便宜的、再贵的；错误信息尽量具体）：
+      0) 频道域 → 直接拒（D1）
       1) 金额为正
       2) 金额 ≤ settings.LOAN_MAX（200000）
       3) 当前没有未还清的贷款（同一时刻最多一笔）
@@ -378,12 +385,22 @@ async def borrow(
     :param ip:     来源 IP（写审计用）
     :param notify: 是否推送成就解锁（测试 / 批处理可关）
     :return: BorrowResult
+    :raises LoanNotAvailableInChannelError: channel_id 非 None（D1）
     :raises AppException:             金额非法
     :raises LoanLimitExceededError:   超过 200000
     :raises LoanAlreadyActiveError:   已有未结清贷款
 
     只 flush，不 commit（规则 T5）。
+
+    ★★ 为什么把频道校验放在**函数内部的第一位**（而不是只写在 API 层）：
+      与“断线冻结不再拦下单”同一类教训 —— **守卫写在调用点就会漏**。
+      借款有三个入口（REST 接口、贷款任务、将来的批处理/脚本），
+      只写在 API 层的话，从任务或脚本调进来就能在频道里借到大厅的钱。
+      放在服务层，三个入口全部自动受保护（且不会报错、只是拒绝）。
     """
+    if channel_id is not None:
+        raise LoanNotAvailableInChannelError(channel_id=channel_id)
+
     wanted = _coerce_amount(amount, field_name="借款金额")
     limit = money(settings.LOAN_MAX)
 
@@ -428,7 +445,13 @@ async def borrow(
     session.add(loan)
 
     # ---- 6. 余额到账 ----
-    user.balance = money(user.balance + wanted)
+    # ★ 走钱包抽象层（本函数已保证 channel_id is None，即大厅钱包）——
+    #   保留显式 channel_id=channel_id 而不直接写 user.balance，
+    #   是为了让“借款只能落在大厅钱包”这件事在代码里看得见；
+    #   将来若真要给频道加贷款，改的就是这一处（而它现在会拒）。
+    from app.services.wallet import add_balance  # 延迟导入：避免与 position 循环
+
+    new_balance = await add_balance(session, user, wanted, channel_id=channel_id)
 
     await session.flush()  # 取到 loan.id
 
@@ -440,7 +463,7 @@ async def borrow(
         detail={
             "loan_id": loan.id,
             "amount": float(wanted),
-            "balance_after": float(user.balance),
+            "balance_after": float(new_balance),
             "due_at": due_at.isoformat() if due_at else None,
             "large": due_at is not None,
         },
@@ -454,7 +477,7 @@ async def borrow(
         EVENT_LOAN,
         {
             "amount": wanted,
-            "balance": user.balance,
+            "balance": new_balance,
             "principal": wanted,
             "loan_id": loan.id,
         },
@@ -465,13 +488,13 @@ async def borrow(
         user.id,
         loan.id,
         wanted,
-        user.balance,
+        new_balance,
         due_at,
     )
     return BorrowResult(
         loan=loan,
         amount=wanted,
-        balance_after=money(user.balance),
+        balance_after=money(new_balance),
         due_at=due_at,
         unlocked=unlocked,
     )
@@ -485,6 +508,7 @@ async def repay(
     user: User,
     amount: Any,
     *,
+    channel_id: Optional[int] = None,
     ip: Optional[str] = None,
     notify: bool = True,
 ) -> RepayResult:
@@ -496,7 +520,12 @@ async def repay(
       · 还款金额 > 总欠款 → LoanRepayExceededError
       · 余额不足 → InsufficientBalanceError
 
+    :param channel_id: ⚠️ **只接受 None（Mode A）**。频道内既借不到也还不成（D1）：
+      还款的钱只能来自**大厅钱包** —— 否则会出现“用频道里的钱去还大厅的债”，
+      而这条资金通道正是 D3（两套钱包不可互转）明确禁止的。
+
     :return: RepayResult
+    :raises LoanNotAvailableInChannelError: channel_id 非 None（D1）
     :raises LoanNotFoundError:       没有未结清贷款
     :raises AppException:            金额非法
     :raises LoanRepayExceededError:  还款超过总欠款
@@ -504,6 +533,9 @@ async def repay(
 
     只 flush，不 commit（规则 T5）。
     """
+    if channel_id is not None:
+        raise LoanNotAvailableInChannelError(channel_id=channel_id)
+
     wanted = _coerce_amount(amount, field_name="还款金额")
     now = now_utc()
 
@@ -526,7 +558,11 @@ async def repay(
         )
 
     # ---- 4. 余额校验（还款的钱来自账户余额）----
-    balance = money(user.balance)
+    # ★ 走 wallet（channel_id 已保证为 None，即大厅钱包）；
+    #   下面所有需要余额的地方都用 new_balance，不再读 user.balance。
+    from app.services.wallet import add_balance, get_balance  # 延迟导入：避免与 position 循环
+
+    balance = await get_balance(session, user, channel_id)
     if balance < wanted:
         # 注意 InsufficientBalanceError 的关键字参数是 required / available
         # （定义在 core/exceptions.py），不要传 detail —— 它的 __init__ 不接受。
@@ -545,7 +581,7 @@ async def repay(
 
     loan.remaining = money(loan.remaining - paid_principal)
     loan.interest = money(loan.interest - paid_interest)
-    user.balance = money(balance - wanted)
+    new_balance = await add_balance(session, user, -wanted, channel_id=channel_id)
 
     # ---- 6. 本金归零 → 利息冻结 + 结清 ----
     is_cleared = loan.remaining <= 0
@@ -576,7 +612,7 @@ async def repay(
             "amount": float(wanted),
             "paid_principal": float(paid_principal),
             "paid_interest": float(paid_interest),
-            "balance_after": float(user.balance),
+            "balance_after": float(new_balance),
             "is_cleared": is_cleared,
             "interest_frozen": float(interest_frozen),
             "remaining": float(loan.remaining),
@@ -594,7 +630,7 @@ async def repay(
             "amount": wanted,
             "paid_principal": paid_principal,
             "paid_interest": paid_interest,
-            "balance": user.balance,
+            "balance": new_balance,
             "principal": loan.principal,
             # 用「还款前」的累计利息判定「利息超过本金」——
             # 滚雪球是在欠着的时候发生的，还完之后再比就没有意义了
@@ -612,7 +648,7 @@ async def repay(
         wanted,
         paid_principal,
         paid_interest,
-        user.balance,
+        new_balance,
         is_cleared,
     )
     return RepayResult(
@@ -620,7 +656,7 @@ async def repay(
         amount=wanted,
         paid_principal=paid_principal,
         paid_interest=paid_interest,
-        balance_after=money(user.balance),
+        balance_after=money(new_balance),
         is_cleared=is_cleared,
         interest_frozen=interest_frozen,
         unlocked=unlocked,
@@ -707,6 +743,15 @@ async def check_overdue(
         # 这里补一次事件判定：虽然 liquidation 模块自身也会挂钩，
         # 但那条路径只覆盖 finalize_liquidation 内部；逾期这条路径同样需要走一遍，
         # 否则「逾期导致的爆仓」会漏掉部分成就。
+        # ★ 余额通过 wallet 读取（Mode A：channel_id=None）——
+        #   本路径只会处理**大厅贷款**，所以显式传 None，
+        #   而不是靠“读 user.balance 也是对的”这个巧合。
+        #   ⚠️ 必须放在 `if notify` **外面**：下面的 OverdueItem 也要用它；
+        #      放进去的话 notify=False 时这一行未定义 → NameError（写时就踩过一次）。
+        from app.services.wallet import get_balance
+
+        debt_balance = await get_balance(session, user, None)
+
         if notify:
             await _safe_check_achievements(
                 session,
@@ -714,7 +759,7 @@ async def check_overdue(
                 EVENT_LIQUIDATION,
                 {
                     "pnl": liquidation.total_pnl,
-                    "balance": user.balance,
+                    "balance": debt_balance,
                     "reason": "loan_overdue",
                 },
             )
@@ -728,7 +773,7 @@ async def check_overdue(
             user_id=user.id,
             loan_id=loan.id,
             closed_count=len(liquidation.closed),
-            balance_after=money(user.balance),
+            balance_after=money(debt_balance),
             action_code=action_code,
             rooftop_id=rooftop_id,
             due_at=due_at_before,
@@ -752,12 +797,29 @@ async def check_overdue(
 # ===========================================================================
 # 状态查询
 # ===========================================================================
-async def get_loan_status(session: AsyncSession, user: User) -> LoanStatusInfo:
+async def get_loan_status(
+    session: AsyncSession,
+    user: User,
+    *,
+    channel_id: Optional[int] = None,
+) -> LoanStatusInfo:
     """查询当前贷款状态（纯读取，设计文档 10.5）。
 
     利息用「当前时间」重算：定时任务每 30 秒跑一次，两次之间查询到的
     loan.interest 可能是旧值；重算一次才能保证玩家看到的永远是此刻真实应付金额。
+
+    :param channel_id: ⚠️ **只接受 None（Mode A）**。
+        频道内不支持贷款（D1），因此也没有“贷款状态”可查 ——
+        传非 None 直接拒，而不是返回一个 has_loan=False 的空状态。
+        ★ 这一点很重要：空状态在界面上看起来与「还没借过款」
+          完全一样，于是前端会正常显示借款按钮 —— 而那个按钮背后是禁止的。
+          报错才能让“频道里没有贷款这回事”变成一件看得见的事。
+
+    :raises LoanNotAvailableInChannelError: channel_id 非 None（D1）
     """
+    if channel_id is not None:
+        raise LoanNotAvailableInChannelError(channel_id=channel_id)
+
     loan = await get_active_loan(session, user.id)
     now = now_utc()
 

@@ -72,6 +72,8 @@ from app.services.position import (
     calc_margin_ratio,
     close_position,
     fetch_open_positions,
+    # ★ 按钱包域查持仓（频道资金独立）：巡张必须只看“本域”的仓
+    fetch_open_positions_in_scope,
     is_liquidation_triggered,
     money,
     open_only,
@@ -192,6 +194,30 @@ def _ratio_to_json(value: Decimal) -> Optional[float]:
 
 
 # ===========================================================================
+# 钱包域解析（频道资金独立）
+# ===========================================================================
+async def _resolve_wallet_balance(
+    session: AsyncSession,
+    user: User,
+    channel_id: Optional[int],
+) -> Decimal:
+    """取**指定钱包域**的可用余额（频道资金独立）。
+
+    :param channel_id: None = Mode A（读 `users.balance`）；数字 = 该频道钱包。
+
+    ★ 为什么这个本地小助手（而不每处直接调 wallet）：
+      本模块有 5 处需要余额（巡检、强平前、逐笔、收尾、通知），
+      每一处都写一遍 `channel_id is None ? ... : ...` 就是 5 份容易漏改的复制。
+      ⚠️ 它**不重写取值逻辑** —— 只是一个延迟导入的转发（避免模块顶层
+         与 services.position 形成循环：wallet → position.money → ...）。
+          真正的“域 → 钱包”映射仍然只在 services/wallet.py 里。
+    """
+    from app.services.wallet import get_balance  # 延迟导入：避免循环依赖
+
+    return await get_balance(session, user, channel_id)
+
+
+# ===========================================================================
 # 排序工具
 # ===========================================================================
 def sort_by_loss_desc(positions: Sequence[Position]) -> List[Position]:
@@ -214,8 +240,14 @@ async def liquidate(
     session: AsyncSession,
     user: User,
     positions: Optional[Sequence[Position]] = None,
+    *,
+    channel_id: Optional[int] = None,
 ) -> LiquidationResult:
     """强制平仓（设计文档 8.3）。
+
+    :param channel_id: None = Mode A（大厅）；数字 = 该频道。
+        ★★ 必传且必须与 `positions` **同一个域** —— 否则会用大厅的余额
+           去对频道的仓算保证金率，然后据此把钱平掉。
 
     流程：
       1) 取全部未平仓持仓，按「亏损最大优先」排序
@@ -223,18 +255,31 @@ async def liquidate(
       3) 每平一个就重新计算保证金率；该笔自己的门槛不再被击穿则跳过它
       4) 全部平完后判定爆仓后去向；若判定为 rooftop 则写上天台记录
 
-    :param positions: 已查出的持仓；None 表示自行查询
+    :param positions: 已查出的持仓；None 表示自行按 channel_id 查询
     :return: LiquidationResult
 
-    注意「恢复即停」的判定用的是**剩余持仓**的保证金率：
-    已被平掉的持仓 status 已变 closed，会被 open_only() 自动排除。
+    ★★ 「去向判定」只对 Mode A 做（频道域跳过）：
+       `handle_after_liquidation` 用的是「总资产 vs 总欠款」判 buji/stay/rooftop，
+       而频道里没有贷款（D1），于是频道爆仓必然算出“无欠款” → 永远 stay/rooftop。
+       更重要的是：**频道里的亏损不应该把玩家请上天台** ——
+       “上天台”是对玩家在这局游戏里整体处境的重叙（设计文档 9.2），
+       而频道只是沙盒里的一个房间（用户拍板 D2：频道数据不参全局排行）。
+       因此频道强平只平仓，不判去向、不写 rooftop_records。
+       （真实余额/欠款状态不受影响，玩家回大厅后该怎样还怎样。）
     """
     if positions is None:
-        positions = await fetch_open_positions(session, user.id)
+        positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
+
+    # ★ 本域余额：下面所有 ratio / 快照 / 结果里的 balance_after 都靠它
+    balance = await _resolve_wallet_balance(session, user, channel_id)
 
     # ---- 1. 强平前状态 ----
     open_positions = open_only(positions)
-    ratio_before = calc_margin_ratio(user, open_positions) if open_positions else Decimal("Infinity")
+    ratio_before = (
+        calc_margin_ratio(user, open_positions, balance=balance)
+        if open_positions
+        else Decimal("Infinity")
+    )
 
     # ★ 强平前风险快照日志。
     #   这是排查保证金率类问题最有用的一条 —— 它把
@@ -243,19 +288,21 @@ async def liquidate(
     #
     # ★ A145 起门槛按持仓分档，因此额外打出**逐笔门槛**：
     #   否则出现“为什么平了它、却没平另一笔”时无法回答。
+    # ★ 本轮新增 channel=%s：多个频道并行时，日志必须能区分是哪一场爆仓。
     logger.warning(
-        "强平开始 user=%s 快照ratio=%s 逐笔门槛=%s | %s",
+        "强平开始 user=%s channel=%s 快照ratio=%s 逐笔门槛=%s | %s",
         user.id,
+        channel_id,
         ratio_before,
         {p.id: str(position_maintenance_margin(p)) for p in open_positions},
-        risk_snapshot(user, open_positions),
+        risk_snapshot(user, open_positions, balance=balance),
     )
 
     result = LiquidationResult(
         triggered=True,
         margin_ratio_before=ratio_before,
         margin_ratio_after=ratio_before,
-        balance_after=money(user.balance),
+        balance_after=money(balance),
     )
 
     # ---- 2. 逐个强平 ----
@@ -290,7 +337,7 @@ async def liquidate(
         remaining = open_only(positions)
         if not remaining:
             break  # 已无持仓，无需再平
-        if calc_margin_ratio(user, remaining) > position_maintenance_margin(position):
+        if calc_margin_ratio(user, remaining, balance=balance) > position_maintenance_margin(position):
             continue
 
         close_result = await close_position(
@@ -300,9 +347,16 @@ async def liquidate(
             reason=SettlementReason.LIQUIDATED,
         )
         result.closed.append(close_result)
+        # ★★ 每平一笔就**更新本域余额**：
+        #   平仓会把「盈亏 − 手续费 + 释放的保证金」加回钱包，
+        #   而下一轮的 `calc_margin_ratio` 必须看到这个新余额 ——
+        #   否则“恢复即停”会拿旧余额反复判，可能把不该平的仓也平掉。
+        #   （旧实现读 user.balance，而它是同一个 ORM 对象、会被就地更新，
+        #     所以看不出差别；改成显式变量后必须自己维护。）
+        balance = await _resolve_wallet_balance(session, user, channel_id)
 
     # ---- 4. 强平后状态 + 爆仓后去向 ----
-    return await finalize_liquidation(session, user, result, positions)
+    return await finalize_liquidation(session, user, result, positions, channel_id=channel_id)
 
 
 async def finalize_liquidation(
@@ -310,18 +364,25 @@ async def finalize_liquidation(
     user: User,
     result: LiquidationResult,
     positions: Sequence[Position],
+    *,
+    channel_id: Optional[int] = None,
 ) -> LiquidationResult:
     """强平收尾：统计强平后状态 → 判定去向 → 必要时记录上天台。
 
     由 liquidate()（爆仓强平）与 force_liquidate_for_loan()（贷款逾期强平）共用，
     保证两条路径的「去向判定 + 上天台落库」逻辑完全一致。
+
+    :param channel_id: None = Mode A；数字 = 该频道（此时**不判去向、不写天台**，见下）
     """
     # ---- 强平后状态 ----
+    balance = await _resolve_wallet_balance(session, user, channel_id)
     remaining = open_only(positions)
     result.remaining_count = len(remaining)
-    result.balance_after = money(user.balance)
+    result.balance_after = money(balance)
     result.margin_ratio_after = (
-        calc_margin_ratio(user, remaining) if remaining else Decimal("Infinity")
+        calc_margin_ratio(user, remaining, balance=balance)
+        if remaining
+        else Decimal("Infinity")
     )
     result.total_pnl = money(sum((item.pnl for item in result.closed), Decimal("0")))
     result.total_fee = money(sum((item.fee for item in result.closed), Decimal("0")))
@@ -335,8 +396,9 @@ async def finalize_liquidation(
     #   说明“恢复即停”的判定可能有偏差，日志里一眼能看出来。
     #   ⚠️ 剩余为空时 margin_ratio 会是 None（Infinity 不进日志），这是正常的。
     logger.warning(
-        "强平完成 user=%s 平仓 %s 笔 剩余 %s 笔 已实现盈亏=%s 平仓手续费=%s 开仓手续费=%s 净额=%s 平仓后余额=%s | %s",
+        "强平完成 user=%s channel=%s 平仓 %s 笔 剩余 %s 笔 已实现盈亏=%s 平仓手续费=%s 开仓手续费=%s 净额=%s 平仓后余额=%s | %s",
         user.id,
+        channel_id,
         len(result.closed),
         len(remaining),
         result.total_pnl,
@@ -346,10 +408,31 @@ async def finalize_liquidation(
         # 免得事后对账的人自己减（而少减一项正是本轮的起因）。
         result.total_pnl - result.total_fee - result.total_open_fee,
         result.balance_after,
-        risk_snapshot(user, remaining),
+        risk_snapshot(user, remaining, balance=balance),
     )
 
     # ---- 爆仓后去向（设计文档 9.2，决策 #3 已确认以此为准）----
+    #
+    # ★★ 频道域**不判去向、不写天台**（频道资金独立的必然结论）：
+    #   "上天台 / 离开鹏城实验 / 留在深圳实验"是对玩家**整局处境**的叙事
+    #   （设计文档 9.2），依据是「总资产 vs 总欠款」。而频道是沙盒里的一个房间：
+    #     · 频道里没有贷款（D1）→ 总欠款恒为 0，判定树形同虚设；
+    #     · 频道余额亏到 0 也不代表玩家在大厅的处境 ——
+    #       若在这里写一条 rooftop_records，玩家回大厅会看到一张“天台”记录，
+    #       而他大厅账户里可能还有十万。
+    #   因此频道强平到止：平完仓就结束，**不返回 action**。
+    #   ⚠️ 前端在频道页也因此不会显示“上天台”按钮（action 为 None，
+    #      与“频道内不能贷款”是同一层的设计：频道的叙事边界在于盈亏本身）。
+    if channel_id is not None:
+        logger.info(
+            "频道 %s 强平完成（不判去向、不写天台）：user=%s 平仓 %s 笔",
+            channel_id,
+            user.id,
+            len(result.closed),
+        )
+        result.action = None
+        return result
+
     action = await handle_after_liquidation(session, user)
     result.action = action
     if action.code == "rooftop":
@@ -370,7 +453,8 @@ async def finalize_liquidation(
         EVENT_LIQUIDATION,
         {
             "pnl": result.total_pnl,
-            "balance": user.balance,
+            # ★ 用本域余额（上面已取好）；Mode A 下它等于 user.balance
+            "balance": balance,
             "closed_count": len(result.closed),
             "is_insolvent": result.is_insolvent,
             "action_code": action.code,
@@ -383,7 +467,7 @@ async def finalize_liquidation(
             user,
             EVENT_ROOFTOP,
             {
-                "balance": user.balance,
+                "balance": balance,
                 "total_assets": action.total_assets,
                 "total_debt": action.total_debt,
             },
@@ -410,18 +494,32 @@ async def force_liquidate_for_loan(
 
     :param positions: 已查出的持仓；None 表示自行查询
     :return: LiquidationResult（closed 为被平掉的全部持仓）
+
+    ★ 本函数**只服务 Mode A**（不接 channel_id 参数，也不默认跨域）：
+      它的触发源是「贷款逾期」，而贷款本身就是 Mode A 专有（规则 D1：
+      频道内不支持贷款）。因此它读用户**全部**贷款对应的那一个钱包，
+      也就是大厅钱包。
+      ⚠️ 但这意味着它会把大厅与频道的仓**一起平掉**（因为逾期还钱靠的是
+         总资产）—— 这是**符合语义**的：还债属于整局叙事，不是某个沙盒房间的事。
+         若将来要改成“逾期只平大厅仓位”，请新开编号裁定，
+         并想清楚“钱不够还债时怎么办”。
     """
     if positions is None:
         positions = await fetch_open_positions(session, user.id)
 
+    balance = money(user.balance)  # 逾期强平只走 Mode A，直接读大厅余额
     open_positions = open_only(positions)
-    ratio_before = calc_margin_ratio(user, open_positions) if open_positions else Decimal("Infinity")
+    ratio_before = (
+        calc_margin_ratio(user, open_positions, balance=balance)
+        if open_positions
+        else Decimal("Infinity")
+    )
 
     result = LiquidationResult(
         triggered=True,
         margin_ratio_before=ratio_before,
         margin_ratio_after=ratio_before,
-        balance_after=money(user.balance),
+        balance_after=money(balance),
     )
 
     # 仍然按「亏损最大优先」顺序平，保证先释放最拖后腿的亏损仓，
@@ -440,8 +538,10 @@ async def check_liquidation(
     session: AsyncSession,
     user: User,
     positions: Optional[Sequence[Position]] = None,
+    *,
+    channel_id: Optional[int] = None,
 ) -> Optional[LiquidationResult]:
-    """爆仓巡检：保证金率 ≤ 0.5% 时执行强平（设计文档 8.3）。
+    """爆仓巡检：保证金率 ≤ 该笔门槛时执行强平（设计文档 8.3）。
 
     :return: 触发了强平 → LiquidationResult；未触发 → None
 
@@ -449,21 +549,33 @@ async def check_liquidation(
     `if await check_liquidation(...):` 这样的真值判断，又能拿到被平了哪些仓的明细
     （广播「XX 爆仓」事件需要这些数据）。
 
-    :param positions: 已查出的持仓；None 表示自行查询
+    :param positions: 已查出的持仓（**必须是同一域**）；None 表示自行按 channel_id 查询
+    :param channel_id: None = Mode A；数字 = 该频道。
+
+    ★★ 为什么要按域分别巡检（channel_id 参数的存在意义）：
+      钱包隔离以后，两套账户的“爆仓”是**两件独立的事**：
+        大厅爆仓 → 可能同步“上天台”叙事；
+        频道爆仓 → 只影响那个频道的余额。
+      若合并成一次巡检（拿两套钱共用一个余额去算一个 ratio），
+      结果是：大厅的钱多就能替频道垫着 → 频道的仓永远不爆（反之亦然）。
+      因此调用方（tasks/tick_task）必须按 (user, channel) 分组分别调本函数。
     """
     # 无持仓时直接返回：没有仓位就不可能爆仓，也避免对空集求保证金率
     if positions is None:
-        positions = await fetch_open_positions(session, user.id)
+        positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
 
     open_positions = open_only(positions)
     if not open_positions:
         return None
 
+    # ★ 本域余额：门槛判定必须用本域的钱（见函数说明）
+    balance = await _resolve_wallet_balance(session, user, channel_id)
+
     # 用纯判断函数做门槛检查，逻辑集中在 position.is_liquidation_triggered
-    if not is_liquidation_triggered(user, open_positions):
+    if not is_liquidation_triggered(user, open_positions, balance=balance):
         return None
 
-    return await liquidate(session, user, open_positions)
+    return await liquidate(session, user, open_positions, channel_id=channel_id)
 
 
 # ===========================================================================
@@ -509,6 +621,11 @@ def decide_outcome_code(total_assets: Decimal, total_debt: Decimal) -> str:
 async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLiquidation:
     """根据资产与欠款判定爆仓后去向（设计文档 9.2）。
 
+    ⚠️ **本函数只服务 Mode A**（大厅钱包）：它读的是 `user.balance` 与
+       大厅的活跃贷款。频道域**不调它** —— 频道强平在 `finalize_liquidation`
+       里就提前 return 了（见那里的说明：上天台叙事不属于沙盒房间）。
+       因此这里不需要（也不应该）加 channel_id 参数。
+
     ⚠️ **本函数是只读的**：只读 `user.balance` 与进行中的贷款，
        不修改任何状态（落库「上天台记录」是在 `liquidate()` 里做的）。
        正因为它只读，重置流程（`reset_account`）也直接复用它，
@@ -516,6 +633,8 @@ async def handle_after_liquidation(session: AsyncSession, user: User) -> AfterLi
 
     :return: AfterLiquidation（code / label / 资产 / 欠款 / 是否资不抵债）
     """
+    # Mode A 专用余额（见上方说明）—— 不要改成 wallet.get_balance，
+    # 否则频道也会拿到“大厅还没爆”的结论，但调用方本就不该在频道里调它。
     total_assets = money(user.balance)
 
     loan = await get_active_loan(session, user.id)
@@ -569,6 +688,8 @@ async def trigger_rooftop(
     复盘与成就统计就拿不到当时的真实数字了。
     """
     if total_assets is None:
+        # Mode A 专用默认值（与 handle_after_liquidation 同一理由：
+        # 当前只有大厅爆仓会写天台）。若将来频道也要写，必须改为显式传入快照。
         total_assets = user.balance
     if total_debt is None:
         loan = await get_active_loan(session, user.id)

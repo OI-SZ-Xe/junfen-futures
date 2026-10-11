@@ -57,9 +57,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import UserRole
+from app.models.channel import ChannelAccount, ChannelMember
 from app.models.settlement import Settlement
 from app.models.user import User
 from app.schemas.leaderboard import LeaderboardEntry, LeaderboardResponse
+from app.services.wallet import get_channel_account
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,7 @@ __all__ = [
     "get_balance_leaderboard",
     "get_profit_leaderboard",
     "get_leaderboard",
+    "get_channel_leaderboard",
 ]
 # 排行维度
 SCOPE_BALANCE: str = "balance"
@@ -382,6 +385,140 @@ async def get_balance_leaderboard(
 ) -> LeaderboardResponse:
     """资金排行。"""
     return await get_leaderboard(session, SCOPE_BALANCE, limit, offset, me_id)
+
+
+# ===========================================================================
+# 频道榜（频道资金独立）
+# ===========================================================================
+async def get_channel_leaderboard(
+    session: AsyncSession,
+    channel_id: int,
+    limit: int = DEFAULT_LIMIT,
+    offset: int = 0,
+    me_id: Optional[int] = None,
+) -> LeaderboardResponse:
+    """频道内的排行榜：按**频道钱包余额**（`channel_accounts.balance`）倒序。
+
+    :param channel_id: 频道 ID
+    :param me_id:      当前登录用户（用于标注 is_me 与补全自己的名次）
+    :return: LeaderboardResponse（与全局榜**同一结构**，前端可复用同一组件）
+
+    ★★ 与全局榜的三处差异（都是有意的）
+      1) **数据源不同**：全局榜读 `users.balance`，频道榜读 `channel_accounts.balance`
+         （用户拍板 D2：频道数据不参全局排行，有独立频道排行）。
+         → 同一个人在两个榜上的排名**本来就应该不一样**。
+      2) **入围范围不同**：只统计**本频道成员**（join channel_members）。
+         没加入频道的人没有钱包行，也不可能出现在这里。
+      3) **榜单起点不叠加重置逻辑**：全局盈利榜会按 `users.stats_reset_at`
+         切割统计区间（“清空排行榜”），而那是 Mode A 的“重新开始”语义。
+         频道是个**存档制**的沙盒（D4：再次进入保留余额），
+         把大厅的重置时刻拿来当频道的统计起点会让频道余额与榜单矛盾。
+
+    ★ 「谁有资格上榜」沿用了全局榜的规则（`role=player` 且 `username IS NOT NULL`）：
+      即**导演与匿名玩家不上榜**（文字版 4.2 / 4.3）。
+      ⚠️ 这是**把现有规则沿用到新场景**，而不是新发明一条规则；
+         但它确实有一个可见后果：**匿名玩家在频道里也看不到自己**。
+         若拍摄场景需要匿名玩家上榜，请告诉我 —— 那是一条新裁定（要开编号）。
+
+    ★ 观察者（spectator）**会**上榜：他是本频道成员、也有钱包，
+      只是不能下单（设计文档 11.7）。榜单排的是“手里有多少钱”，
+      而不是“能不能交易”—— 把他排掉反而会让人以为“这个人不在频道里”。
+    """
+    safe_limit = _clamp_limit(limit)
+    safe_offset = max(0, int(offset))
+
+    # ---- 入围条件：本频道成员 + 全局上榜资格 ----
+    member_ids = select(ChannelMember.user_id).where(ChannelMember.channel_id == channel_id)
+
+    eligibility = [
+        User.id.in_(member_ids),
+        *_eligible_condition(),
+    ]
+
+    # ⚠️ 这里**不**统计“频道总人数”：
+    #   `LeaderboardResponse` 里没有 total 字段（只有 count = 本次返回人数），
+    #   多算一次 COUNT 只是白花一次查询。
+    #   （全局榜里那个 total 变量也因此是个死变量 —— 那是它自己的问题，
+    #     不在本轮修改范围；不在新代码里重复这个模式。）
+
+    # ---- 名次列表 ----
+    # ⚠️ 必须 `join ChannelAccount` 而不是 `outerjoin`：
+    #   外连接会把“没钱包的成员”也带进来（余额为 NULL），
+    #   而那种行是整个榜单里最难解释的东西（“他是 0 还是没数据？”）。
+    #   频道榜的语义是“谁在这一场里有多少钱”，没钱包就不该在一场里。
+    stmt = (
+        select(User, ChannelAccount.balance)
+        .join(ChannelAccount, ChannelAccount.user_id == User.id)
+        .where(ChannelAccount.channel_id == channel_id)
+        .where(*eligibility)
+        # 余额相同时按注册先后（id 升序）稳定排序，与全局榜同一做法
+        .order_by(ChannelAccount.balance.desc(), User.id.asc())
+        .limit(safe_limit)
+        .offset(safe_offset)
+    )
+    rows = [(row[0], row[1]) for row in (await session.execute(stmt)).all()]
+
+    items = [
+        _build_entry(user, Decimal(str(value or 0)), safe_offset + index + 1, me_id)
+        for index, (user, value) in enumerate(rows)
+    ]
+
+    me_entry: Optional[LeaderboardEntry] = None
+    if me_id is not None:
+        me_entry = next((item for item in items if item.user_id == me_id), None)
+        if me_entry is None:
+            me_entry = await _find_me_in_channel(session, channel_id, me_id)
+
+    return LeaderboardResponse(
+        # scope 固定为 balance：频道榜的口径就是“频道钱包余额”（见函数说明 3）
+        scope=SCOPE_BALANCE,
+        items=items,
+        count=len(items),
+        me=me_entry,
+        updated_at_ms=None,
+    )
+
+
+async def _find_me_in_channel(
+    session: AsyncSession,
+    channel_id: int,
+    me_id: int,
+) -> Optional[LeaderboardEntry]:
+    """查“我”在频道榜上的名次（不在当前页时用）。
+
+    :return: 有资格上榜则返回条目；不是本频道成员 / 无上榜资格 / 无钱包 → None
+
+    ★ 名次 = **严格大于自己余额的人数 + 1**，与全局榜同一算法。
+      两处必须同算法，否则会出现“我明明比榜上第 5 名多 100 块，却显示第 9 名”。
+    """
+    account = await get_channel_account(session, me_id, channel_id)
+    if account is None:
+        return None  # 不是本频道成员（或钱包被删）——明确返回 None，不给假名次
+
+    user = (await session.execute(select(User).where(User.id == me_id))).scalars().first()
+    if user is None:
+        return None
+    if user.role != UserRole.PLAYER or user.username is None:
+        return None
+
+    value = Decimal(str(account.balance or 0))
+    member_ids = select(ChannelMember.user_id).where(ChannelMember.channel_id == channel_id)
+    better = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(User)
+                .join(ChannelAccount, ChannelAccount.user_id == User.id)
+                .where(ChannelAccount.channel_id == channel_id)
+                .where(ChannelAccount.balance > account.balance)
+                .where(User.id.in_(member_ids))
+                .where(*_eligible_condition())
+            )
+        ).scalar()
+        or 0
+    )
+
+    return _build_entry(user, value, better + 1, me_id)
 
 
 async def get_profit_leaderboard(

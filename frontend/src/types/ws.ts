@@ -185,6 +185,17 @@ export interface WsPlayerUpdateData {
   user_id: number
   balance: number
   positions: Position[]
+  /**
+   * ★ 钱包域（频道资金独立）：null / 缺省 = Mode A（大厅）；数字 = 该频道。
+   *
+   * 为什么必顶要区分：前端把余额按域存在 user store 的 `balances` 表里
+   * （`'global'` / `'5'`）。不带这个字段就无法知道“这笔钱该进哪个格子”，
+   * 而写错格子是**不会报错**的 —— 只是数字慢慢变得没道理。
+   *
+   * ⚠️ 全局 WS（/ws/game）的加载里**没有**这个字段（后端不发）→ undefined，
+   *    前端统一 `?? null` 当归到大厅。
+   */
+  channel_id?: number | null
 }
 
 /** liquidation：强平通知（只发给当事玩家） */
@@ -240,6 +251,19 @@ export interface WsLiquidationData {
   closed?: WsLiquidationClosedItem[]
   /** 强平后是否资不抵债（余额 < 0） */
   is_insolvent?: boolean
+
+  /**
+   * ★ 钱包域（频道资金独立）：null / 缺省 = Mode A（大厅）；数字 = 该频道。
+   *
+   * 为什么强平通知必须带它：同一个人可能同时开着大厅与频道两个页面
+   * （两条 WS 连接）。后端发给的是**他本人的所有连接** ——
+   * 不分域的话两个页面都会弹窗，而玩家可能只是在大厅爆了一笔。
+   * 前端按它过滤（见 stores/position.handleLiquidation）。
+   *
+   * ⚠️ 频道强平的 `action_code` **恒为 null**（频道不判去向，docs/08 A165）——
+   *    因此频道页的弹窗不会出现“上天台 / 去布吉”按钮。
+   */
+  channel_id?: number | null
 
   /**
    * 爆仓后去向。

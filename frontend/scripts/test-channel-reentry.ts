@@ -53,6 +53,35 @@ import {
 } from './test-stub-request-routed'
 import { messages, resetElementStub } from './test-stub-element-plus'
 
+/**
+ * 登记「频道钱包」路由（频道资金独立改造后新增的请求）。
+ *
+ * ★★ 为什么必须登记（而不是“反正测试还是绿的”）：
+ *   本测试的假 HTTP 层对**未登记路由大声报错**，而
+ *   `stores/channel.fetchMyAccount` 会**吞掉异常并记一条 warn**（设计如此：
+ *   余额拉不到不该把频道页打挂）。两者相遇的结果是：
+ *     · 断言仍然全绿（本测试不关心余额）；
+ *     · 但 stderr 里刷出好几段完整堆栈。
+ *   而**噪音会掩盖真正的失败** —— 下次真出问题时，那几行会淹在堆栈里。
+ *   因此这里把 join / fetchDetail 会触发的请求登记掉，让噪音归零。
+ *
+ * ⚠️ 返回值必须带 `channel_id`：store 用它与请求的 id 比对来防串页
+ *   （不一致时宁可不写，否则会把 A 频道的钱包写成 B 频道的余额）。
+ */
+function allowMyAccount(id: number): void {
+  setRoute('GET', `/channel/${id}/my_account`, () => ({
+    channel_id: id,
+    balance: 100000,
+    frozen: false,
+    equity: 100000,
+    margin_used: 0,
+    unrealized_pnl: 0,
+    position_count: 0,
+    margin_ratio: null,
+    initial_fund: 100000,
+  }))
+}
+
 const CHECKS: Array<{ ok: boolean; label: string; extra?: string }> = []
 
 function check(ok: boolean, label: string, extra = ''): void {
@@ -264,6 +293,7 @@ async function main(): Promise<void> {
     resetRoutes()
     resetElementStub()
     setRoute('GET', '/channel/9', () => makeChannel(9, '平行班'))
+    allowMyAccount(9)
 
     // ---- B1：不在频道 → 正常显示输入框 ----
     const b1 = await mount(ChannelJoin, '/channel/join')
@@ -355,6 +385,7 @@ async function main(): Promise<void> {
       resetRoutes()
       resetElementStub()
       setRoute('POST', '/channel/join', () => makeChannel(9, '平行班'))
+      allowMyAccount(9)
       const b4 = await mount(ChannelJoin, '/channel/join')
       const input = b4.container.find('input')[0]
       await typeInto(input, 'ABC123')
@@ -387,6 +418,7 @@ async function main(): Promise<void> {
         throw joinConflictError(7, 'trader')
       })
       setRoute('GET', '/channel/7', () => makeChannel(7, '差班'))
+      allowMyAccount(7)
 
       const c1 = await mount(ChannelJoin, '/channel/join')
       await typeInto(c1.container.find('input')[0], 'XYZ789')
@@ -477,6 +509,7 @@ async function main(): Promise<void> {
         throw inviteCodeMissingError('SECOND')
       })
       setRoute('GET', '/channel/7', () => makeChannel(7, '差班'))
+      allowMyAccount(7)
 
       const c4 = await mount(ChannelJoin, '/channel/join')
       await typeInto(c4.container.find('input')[0], 'XYZ789')

@@ -536,6 +536,7 @@ backend/
 │   ├── schemas/                # Pydantic 模型（含 WebSocket 消息协议）
 │   ├── services/               # 业务服务（engine / market / trade / position / liquidation /
 │   │                          #   loan / achievement / dividend / broadcast / channel_engine）
+│   │                          # ★ wallet.py = 钱包抽象层（Mode A 与频道两套钱包的唯一读写入口）
 │   ├── tasks/                  # 定时任务（tick / event / dividend / loan / health / presence）
 │   ├── ws/                     # WebSocket（manager / deps / game / channel / director）
 │   └── main.py                 # FastAPI 入口

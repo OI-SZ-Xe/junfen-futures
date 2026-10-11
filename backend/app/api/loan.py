@@ -19,13 +19,28 @@
 # 【成就解锁的返回】
 #   借款/还款返回体里带上本次新解锁的成就（unlocked 字段），
 #   前端可以直接弹成就 toast，不必依赖 WebSocket 推送到达的时序。
+#
+# 【★ 频道资金独立：本层为什么要接 channel_id】
+#   用户拍板规则 D1：**频道内不支持贷款**。三个接口都接受一个**可选**的
+#   `channel_id` 查询参数，非空时直接拒（`LOAN_NOT_AVAILABLE_IN_CHANNEL`）。
+#
+#   ★★ 为什么参数要收（而不是靠前端不传就没事）：
+#      如果接口静默忽略 channel_id，那客户端**以为**发起了频道内的借款、
+#      而服务端把贷款发到了**大厅钱包** —— 玩家在频道里借到了只能在大厅用的钱，
+#      且他自己看不懂发生了什么（余额在另一个页面变了）。
+#      显式拒绝才能让“频道里没有贷款这回事”变成一件看得见的事。
+#
+#   ⚠️ 守卫本身在**服务层**（services/loan.borrow / repay / get_loan_status
+#      的第一行）—— 本层只负责把参数传下去。
+#      理由：“守卫写在调用点就会漏”（分期交付的教训）：借款还有任务与脚本入口，
+#      只护住 REST 等于没护。
 
 from __future__ import annotations
 
 import logging
-from typing import List
+from typing import Annotated, List, Optional
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Query, Request, status
 from pydantic import Field
 
 from app.api.deps import CurrentUser, DbSession, get_client_ip
@@ -106,13 +121,19 @@ def _to_unlocked(items) -> List[UnlockedOut]:  # noqa: ANN001
 async def loan_status(
     user: CurrentUser,
     session: DbSession,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="频道 ID；频道内不支持贷款，传非空值会被拒"),
+    ] = None,
 ) -> LoanStatusResponse:
     """查询贷款状态（纯读取）。
 
     利息口径与定时任务、与还款时的实际扣款完全一致（都走 services.loan.calculate_interest），
     因此前端展示的数字不会与到期实际扣款出现偏差。
+
+    :raises LoanNotAvailableInChannelError: channel_id 非空（D1）
     """
-    info = await loan_service.get_loan_status(session, user)
+    info = await loan_service.get_loan_status(session, user, channel_id=channel_id)
 
     max_amount = money(settings.LOAN_MAX)
     due_threshold = money(settings.LOAN_DUE_THRESHOLD)
@@ -151,11 +172,16 @@ async def borrow(
     user: CurrentUser,
     session: DbSession,
     request: Request,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="频道 ID；频道内不支持贷款，传非空值会被拒"),
+    ] = None,
 ) -> LoanBorrowResponse:
     """借款。
 
     :raises LoanLimitExceededError:  金额超过 settings.LOAN_MAX
     :raises LoanAlreadyActiveError:  已有未结清贷款
+    :raises LoanNotAvailableInChannelError: 频道内不支持贷款（D1）
     :raises AppException:            金额非法（非正数）
 
     服务层只 flush；这里在成功后才 commit，保证「余额到账 + 贷款入库 + 审计 + 成就」
@@ -165,6 +191,7 @@ async def borrow(
         session,
         user,
         payload.amount,
+        channel_id=channel_id,
         ip=get_client_ip(request),
     )
     await session.commit()
@@ -192,18 +219,24 @@ async def repay(
     user: CurrentUser,
     session: DbSession,
     request: Request,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="频道 ID；频道内不支持贷款，传非空值会被拒"),
+    ] = None,
 ) -> LoanRepayOut:
     """还款。
 
     :raises LoanNotFoundError:        当前没有未结清贷款
     :raises LoanRepayExceededError:   还款金额超过应还总额
     :raises InsufficientBalanceError: 余额不足
+    :raises LoanNotAvailableInChannelError: 频道内不支持贷款（D1）
     :raises AppException:             金额非法（非正数）
     """
     result = await loan_service.repay(
         session,
         user,
         payload.amount,
+        channel_id=channel_id,
         ip=get_client_ip(request),
     )
     await session.commit()

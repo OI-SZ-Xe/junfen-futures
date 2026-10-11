@@ -130,6 +130,18 @@ export const usePositionStore = defineStore('position', () => {
   /** 是否已至少成功加载过一次（用于区分「首次加载」与「刷新」） */
   const loaded = ref(false)
 
+  /**
+   * 钱包域（频道资金独立）；见文件头长说明。`null` = Mode A（大厅）。
+   *
+   * ★★ 默认值必须是 `null`：全仓所有旧调用点（Home.vue、GamePositions.vue、
+   *   GameTrade.vue、侧边栏……）都不传参数，默认 null 保证它们行为**完全不变**。
+   *
+   * ⚠️ 它由**页面**声明（ChannelPlay 在 setup 阶段调 setScope(id)），
+   *   而不是由每个取数函数各带一个 channelId 参数 ——
+   *   后者会让“改一个地方、所有请求同时换域”变成“改六处、漏一处就串账”。
+   */
+  const scopeChannelId = ref<number | null>(null)
+
   // =========================================================================
   // getters
   // =========================================================================
@@ -138,6 +150,19 @@ export const usePositionStore = defineStore('position', () => {
 
   /** 是否有持仓 */
   const hasPositions = computed(() => positions.value.length > 0)
+
+  /**
+   * 当前页面展示的是不是**频道**钱包。
+   *
+   * ★ 用途（两个）：
+   *   1) 频道页隐藏贷款入口（D1：频道内不支持贷款）；
+   *   2) 断言语义 —— 任何“只在 Mode A 有意义”的功能都应先看它。
+   *
+   * ⚠️ 它不是“玩家是否加入了某个频道”（那是 channelStore.current），
+   *    而是“**当前这个页面**的账户是哪个钱包”。
+   *    玩家可以加入频道而人在交易大厅 —— 那时他应该能借款（大厅钱包）。
+   */
+  const isChannelWallet = computed(() => scopeChannelId.value !== null)
 
   /** 当前杠杆上限（规则未加载时回退 100，即最低档，宁保守不冒险） */
   const leverageMax = computed(() => rules.value?.leverage_max ?? 100)
@@ -218,10 +243,26 @@ export const usePositionStore = defineStore('position', () => {
   /** 限价单有效期（秒） */
   const limitOrderTtlS = computed(() => rules.value?.limit_order_ttl_s ?? 180)
 
-  /** 账户余额（优先取用户档案里的实时值，回退到汇总） */
-  const balance = computed<number | null>(
-    () => userStore.profile?.balance ?? summary.value?.balance ?? null,
-  )
+  /**
+   * 账户余额（**按当前钱包域**：优先用户 store 里的实时值，回退到汇总）。
+   *
+   * ★★ 为什么必须按域取（频道资金独立）：
+   *   本 getter 被下单面板、持仓列表、交易大厅顶部直接消费。
+   *   若恒读大厅价，频道页就会出现“持仓面板的余额是大厅的”
+   *   （而持仓是频道的）—— 两者同屏且互相矛盾。
+   *   改成按域取之后，上面三个组件**自动**显示对那个钱包的钱，
+   *   不需要每个组件各传一遍 channelId。
+   *
+   * ⚠️ 用 hasBalance 区分“还没拉到”与“真的是 0”：
+   *   前者回退到 summary.balance（上一次接口的值，总比 0 准），
+   *   后者直接用 0（玩家真的把钱花光了）。
+   */
+  const balance = computed<number | null>(() => {
+    if (userStore.hasBalance(scopeChannelId.value)) {
+      return userStore.getBalance(scopeChannelId.value)
+    }
+    return summary.value?.balance ?? null
+  })
 
   /**
    * 账户权益（= 可用余额 + 占用保证金 + 全部持仓浮盈，即**净值**）。
@@ -256,6 +297,13 @@ export const usePositionStore = defineStore('position', () => {
    * 是否资不抵债（余额 < 0）—— 即「上天台」的前提，也是重置的允许条件。
    *
    * 与后端 services/account.can_reset 完全同一判据（严格小于 0；等于 0 不行）。
+   *
+   * ⚠️ 它读的是**当前域**的余额（见 balance 的说明），因此：
+   *   · 大厅页 → 大厅钱包为负（真正的“轮到你上天台”）
+   *   · 频道页 → 频道钱包为负（**不构成任何结局**，见 docs/08 A165）
+   *   频道域下这个值为 true 是**正常**的（频道钱包可以被打成负数），
+   *   因此界面**不得**用它来显示“上天台”类的入口 —— 那类入口只在 Mode A 出现。
+   *   （目前全仓没有消费者：留下它是因为它是账户状态的一部分且已被导出。）
    */
   const isInsolvent = computed(() => {
     const value = balance.value
@@ -287,14 +335,47 @@ export const usePositionStore = defineStore('position', () => {
   // actions：查询
   // =========================================================================
   /**
+   * 声明当前页面的**钱包域**（频道资金独立）。
+   *
+   * :param channelId null = Mode A（大厅）；数字 = 该频道
+   * :return 是否真的发生了域变化（调用方据此决定要不要重新拉数据）
+   *
+   * ★★ 为什么换域时必须**清空**上一位域的数据：
+   *   positions / summary / rules 都是“属于某个钱包”的快照。
+   *   不清就会在切回大厅的那一瞬把频道的数据当成大厅的展示 ——
+   *   而这类错误不会报错，只是数字不对，最难查。
+   *   宁可闪一下“加载中”，也不要让人看到别人的账。
+   *
+   * ⚠️ 不动 `pendingLiquidation`（强平弹窗）：那是**事件**而不是“当前域的数据”，
+   *    玩家还没看过的爆仓通知不该因为切了一页就消失。
+   *
+   * ⚠️ 幂等：同值时直接返回 false。频道页会在 setup 与 init() 里各调一次
+   *    （后者覆盖路由参数变化），不能因为重复调用就把数据清两遍。
+   */
+  function setScope(channelId: number | null): boolean {
+    if (scopeChannelId.value === channelId) return false
+
+    scopeChannelId.value = channelId
+    positions.value = []
+    summary.value = null
+    rules.value = null
+    loaded.value = false
+    lastError.value = null
+    return true
+  }
+
+  /**
    * 拉取交易规则（纯资金 + 杠杆上限）。
    *
    * 失败**不抛**：规则拉不到时面板回退到最保守的 100 倍上限并允许下单，
    * 由后端做最终校验（后端才是真源，前端只是提前给出友好提示）。
+   *
+   * ★ 按**当前域**取（频道页的纯资金/负债/杠杆上限与大厅完全无关）：
+   *   · 不传 → 大厅口径；传频道 ID → 频道口径（频道内 total_debt 恒为 0，D1）。
    */
   async function fetchRules(): Promise<void> {
     try {
-      const data = await apiGetRules()
+      const data = await apiGetRules({ channelId: scopeChannelId.value })
 
       // 记录「上限下降」以便提示（见文件头说明）
       const previousMax = rules.value?.leverage_max
@@ -310,24 +391,31 @@ export const usePositionStore = defineStore('position', () => {
   }
 
   /**
-   * 拉取持仓列表与账户汇总。
+   * 拉取持仓列表与账户汇总（**按当前钱包域**）。
    *
    * 同时刷新规则：因为纯资金依赖浮盈，而浮盈随行情变化 ——
    * 只刷持仓不刷规则，会出现「持仓浮盈涨了，但杠杆上限还是旧的」。
+   *
+   * ★★ 余额必须写回**它自己的域**（频道资金独立）：
+   *   接口返回的 `balance` 是“当前域那个钱包”的余额。
+   *   旧实现一律写进 `users.balance`（大厅）—— 于是频道页拉一次持仓，
+   *   就把**大厅余额改成了频道余额**，玩家回大厅一看钱不对了。
+   *   现在按 scopeChannelId 路由：Mode A 写 global，频道写 channelId。
    */
   async function fetchPositions(): Promise<void> {
     loadingPositions.value = true
     try {
       // 静态引入 api/position（不在函数体里动态 import ——
       // 那会触发 Vite 的「动态/静态混用」构建警告，见 api/position.ts 文件头说明）
-      const data = await apiGetPositions()
+      const data = await apiGetPositions({ channelId: scopeChannelId.value })
       positions.value = data.items ?? []
       summary.value = data
       loaded.value = true
 
-      // 余额可能与本地缓存不一致（结算/分红/手续费都会改它），顺手校准顶栏
+      // 余额可能与本地缓存不一致（结算/分红/手续费都会改它），顺手校准
+      // ★ 按域写回（见上方说明）
       if (typeof data.balance === 'number') {
-        userStore.patchProfile({ balance: data.balance })
+        userStore.setBalance(data.balance, scopeChannelId.value)
       }
     } catch (error) {
       lastError.value = describeTradeError(error)
@@ -425,7 +513,8 @@ export const usePositionStore = defineStore('position', () => {
     lastError.value = null
 
     try {
-      const result = await apiCloseAll()
+      // ★ 只平**当前域**的仓（频道页不应把大厅的仓一起平掉，反之亦然）
+      const result = await apiCloseAll({ channelId: scopeChannelId.value })
       await fetchPositions()
       return result
     } catch (error) {
@@ -450,11 +539,39 @@ export const usePositionStore = defineStore('position', () => {
    *   他会以为「我的仓位还在」，这是最危险的一种界面状态。
    */
   function handleLiquidation(data: WsLiquidationData): void {
+    /**
+     * ★★ 只处理**属于当前域**的强平通知（频道资金独立）。
+     *
+     * 后端会在信封与载荷里带 `channel_id`（None → 信封为全局频道 0）。
+     * 同一个人可能同时开着大厅与频道两个页面（两条 WS 连接）——
+     * 不分域的话两个页面都会因为收到同一个通知而弹窗，
+     * 而玩家可能只是在大厅爆了一笔，频道页不该弹“你爆仓了”。
+     *
+     * ⚠️ 判据用 `?? null` 把 undefined / null 归一：
+     *   Mode A 的通知里 channel_id 可能是 null，也可能因后端信封为 0 而被转成 null ——
+     *   两种写法都必须当成“大厅”，否则大厅的强平弹窗会**永远不弹**。
+     *   （0 也要归一到 null：后端信封里 Mode A 用的是 GLOBAL_CHANNEL_ID = 0。）
+     */
+    const noticeChannelId = data.channel_id ?? null
+    if (noticeChannelId !== scopeChannelId.value) {
+      // 不属于本页面的钱包 → 不弹窗。
+      // ⚠️ 但仍要**刷新当前域的数据**：同一用户不同域的数据互不影响，
+      //    但下一个 tick 的行情会重算持仓；而且玩家可能刚好在切页。
+      //    这里不刷也不影响正确性（接口本来就会在下一次刷新时对上），
+      //    因此只记一条调试日志，不做额外请求。
+      // eslint-disable-next-line no-console
+      console.debug(
+        `[position] 忽略其它钱包域的强平通知（channel=${noticeChannelId} 当前=${scopeChannelId.value}）`,
+      )
+      return
+    }
+
     pendingLiquidation.value = { ...data, at: Date.now() }
 
     // 余额若随通知带来，先同步（让顶栏立刻正确，不必等接口回来）
+    // ★ 按域写：频道爆仓的 balance_after 是**频道钱包**的余额，写进大厅就错了
     if (typeof data.balance_after === 'number') {
-      userStore.patchProfile({ balance: data.balance_after })
+      userStore.setBalance(data.balance_after, noticeChannelId)
     }
 
     // 强制刷新持仓与规则（掉线也不怕：fetchPositions 内部会处理失败）
@@ -576,9 +693,12 @@ export const usePositionStore = defineStore('position', () => {
    *   而保证金率是玩家判断“离爆仓还有多远”的唯一依据，
    *   一个停滞的保证金率比没有还危险（它会让人以为还安全）。
    *
-   * ★ 余额取 `balance` getter（优先用户档案里的实时值）：
-   *   分红/结算/贷款会改余额，且由 player_update 直接推进 profile，
+   * ★ 余额取**当前域**的实时值（见本函数说明）：
+   *   分红/结算/贷款会改余额，且由 player_update 直接推进 user store，
    *   比 summary.balance（上一次列表请求时的值）更新。
+   *   ⚠️ 必须传 `scopeChannelId.value`：频道页算权益要用**频道钱包**的钱，
+   *      用大厅余额一相加，就能得到一个与频道毫无关系的权益与保证金率，
+   *      而保证金率是玩家判断“离爆仓还有多远”的唯一依据。
    *
    * ⚠️ 无持仓时保证金率给 null（与后端把 Infinity 转成 null 一致），
    *    界面据此显示「无持仓」而不是 0%（0% 会被误读为已爆仓）。
@@ -598,8 +718,10 @@ export const usePositionStore = defineStore('position', () => {
     const totalMarginValue = round4(marginSum)
     const totalPnlValue = round4(pnlSum)
 
-    // 可用余额：优先用档案里的实时值（见上方说明）
-    const available = balance.value ?? current.balance
+    // 可用余额：优先用 user store 里的实时值（**按当前域**，见上方说明）
+    const available = userStore.hasBalance(scopeChannelId.value)
+      ? userStore.getBalance(scopeChannelId.value)
+      : current.balance
     const equity = round4(available + totalMarginValue + totalPnlValue)
 
     summary.value = {
@@ -752,6 +874,10 @@ export const usePositionStore = defineStore('position', () => {
     pendingLiquidation.value = null
     rooftopNotice.value = null
     loaded.value = false
+    // ★ 钱包域也回到 Mode A：登出后不该停在“频道 5 的口径”上 ——
+    //   否则下一个账号登录后，第一帧就会拿频道域去拉数据
+    //   （而那个账号可能根本不在频道 5 里 → 403 / 空数据）。
+    scopeChannelId.value = null
   }
 
   return {
@@ -765,6 +891,8 @@ export const usePositionStore = defineStore('position', () => {
     submitting,
     lastError,
     loaded,
+    // ★ 钱包域（频道资金独立）：页面声明它，其余取数函数从这里读
+    scopeChannelId,
     // ★ 面板要靠它显示「上限下降了」的提示（见文件头说明）。
     //   第一版漏了导出，模板引用时报 TS2339 —— 这类「忘了放进 return」的错误
     //   在 setup store 里很常见，因为 TS 只能从返回类型推断 store 的成员。
@@ -774,6 +902,8 @@ export const usePositionStore = defineStore('position', () => {
     // getters
     positionCount,
     hasPositions,
+    // ★ 「当前页面展示的是频道钱包吗」——频道页据此隐藏贷款入口（D1）
+    isChannelWallet,
     leverageMin,
     leverageMax,
     pureCapital,
@@ -795,6 +925,8 @@ export const usePositionStore = defineStore('position', () => {
     isInsolvent,
     nextTier,
     // actions
+    // ★ 声明钱包域（频道资金独立）：ChannelPlay 在挂载时调，卸载/登出时回 null
+    setScope,
     fetchRules,
     fetchPositions,
     fetchOrders,

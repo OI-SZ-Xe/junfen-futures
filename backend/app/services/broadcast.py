@@ -217,6 +217,7 @@ async def broadcast_liquidation(
     reason: str = "liquidation_insufficient",
     detail: Optional[Mapping[str, Any]] = None,
     ts: Optional[int] = None,
+    channel_id: Optional[int] = None,
 ) -> int:
     """把强平通知发给**当事玩家**（type=liquidation）。
 
@@ -224,6 +225,18 @@ async def broadcast_liquidation(
     detail 里额外带上平仓笔数与去向按钮文案（前端强平弹窗需要）。
 
     只发给本人 —— 别人的爆仓不该出现在你的屏幕上。
+
+    :param channel_id: 钱包域（频道资金独立）。
+        · None → 信封 channel_id = GLOBAL_CHANNEL_ID（0），**与改制前逐字节一致**；
+        · 数字 → 信封带上该频道 ID。
+        ★ 为什么要在信封上写清楚：
+          一个人可能同时开着大厅与频道两个页面（两个 WS 连接）。
+          不分域的话，两个页面都会因为收到同一个通知而弹窗 ——
+          而玩家只是在大厅爆了一笔，频道页不该弹“你爆仓了”。
+          前端按信封 channel_id 过滤即可（批次 3 做）。
+        ⚠️ **发送机制不变**：仍然是 send_to_user（发给他本人的所有连接）。
+           信封只负责告诉每个页面“这属于哪个域”，而不是改变发送范围 ——
+           改成只发给某一条连接需要连接级别路由，超出本改动的必要范围。
     """
     payload: Dict[str, Any] = {
         "user_id": int(user_id),
@@ -236,7 +249,7 @@ async def broadcast_liquidation(
     message = build_message(
         WsMessageType.LIQUIDATION,
         payload,
-        channel_id=GLOBAL_CHANNEL_ID,
+        channel_id=GLOBAL_CHANNEL_ID if channel_id is None else channel_id,
         timestamp=now_ms() if ts is None else ts,
     )
     return await _safe_broadcast("liquidation", manager.send_to_user(user_id, message))
@@ -327,6 +340,7 @@ async def notify_dividend(
     received: Any = None,
     ts: Optional[int] = None,
     event_type: str = "dividend",
+    channel_id: Optional[int] = None,
 ) -> int:
     """把一条「分红相关的个人通知」推给**单个玩家**（type=news，kind=signal）。
 
@@ -342,6 +356,10 @@ async def notify_dividend(
     :param ts:       epoch 毫秒
     :param event_type: 分级用的分类。默认 `dividend`（到账）；
                       **分红分摊（被扣款）用 `dividend_deducted`**（见下）
+    :param channel_id: ★ 钱包域（频道资金独立）：
+        None → 信封 channel_id = GLOBAL_CHANNEL_ID（0），与改制前一致；
+        数字 → 信封带上该频道 ID，前端据此把这条通知归到对应页面。
+        ⚠️ 载荷里也会带 `channel_id`（供只读 payload 的客户端）。
     :return: 入队成功的连接数
 
     ★★ 为什么必须**单发**（`send_to_user`）而不能用 `broadcast_news`：
@@ -383,13 +401,19 @@ async def notify_dividend(
         # ---- 结构化字段（便于前端将来做“分红明细”页，不用解析文案）----
         "amount": to_jsonable(amount),
         "scope": str(scope),
+        # ★ 钱包域：前端据此判断这条分红属于大厅还是某个频道
+        "channel_id": channel_id,
     }
     if deducted is not None:
         payload["deducted"] = to_jsonable(deducted)
     if received is not None:
         payload["received"] = to_jsonable(received)
 
-    message = build_message(WsMessageType.NEWS, payload, channel_id=GLOBAL_CHANNEL_ID)
+    message = build_message(
+        WsMessageType.NEWS,
+        payload,
+        channel_id=GLOBAL_CHANNEL_ID if channel_id is None else channel_id,
+    )
     return await _safe_broadcast(str(event_type), manager.send_to_user(user_id, message))
 
 

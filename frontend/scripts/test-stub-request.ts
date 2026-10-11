@@ -53,6 +53,14 @@ export const ERROR_CODES = {
   //   分支永远命中不到，会把「你已在该频道内」归到“操作失败”里（假阴性）。
   CHANNEL_JOIN_FAILED: 'CHANNEL_JOIN_FAILED',
   CHANNEL_KICKED: 'CHANNEL_KICKED',
+  // ★ 本步补上（频道资金独立改造新增的两个错误码）：
+  //   · CHANNEL_ACCOUNT_NOT_FOUND      你在频道里但钱包行丢了（数据不一致）
+  //   · LOAN_NOT_AVAILABLE_IN_CHANNEL  频道内不支持贷款（D1）
+  //   ⚠️ 若本桩漏掉它们，api/channel.ts 的 describeChannelError 里两个 case
+  //      会变成 `case undefined` —— **永远不命中**，静默落到默认文案。
+  //      那类“错误文案被静默降级”的缺陷在本项目已出现过（docs/09 S2）。
+  CHANNEL_ACCOUNT_NOT_FOUND: 'CHANNEL_ACCOUNT_NOT_FOUND',
+  LOAN_NOT_AVAILABLE_IN_CHANNEL: 'LOAN_NOT_AVAILABLE_IN_CHANNEL',
   DIRECTORS_ONLY: 'DIRECTORS_ONLY',
 } as const
 

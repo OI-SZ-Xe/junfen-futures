@@ -74,7 +74,9 @@ from app.services.position import (
     MIN_QUANTITY,
     ZERO_LEVERAGE_EFFECTIVE,
     effective_leverage as _effective_leverage,
-    fetch_open_positions,
+    # ★ 按钱包域查持仓（频道资金独立）：下单/预检/撮合都必须只看到“本域”的仓，
+    #   否则会用 Mode A 的余额去对频道的仓算杠杆与保证金率。
+    fetch_open_positions_in_scope,
     fee_rate,
     get_current_price,
     maintenance_margin,
@@ -287,22 +289,66 @@ async def get_pure_capital(
     session: AsyncSession,
     user: User,
     positions: Optional[Sequence[Position]] = None,
+    *,
+    channel_id: Optional[int] = None,
+    balance: Any = None,
 ) -> Decimal:
     """纯资金 = 账户余额 − 贷款本金 − 未还利息 − 浮盈（文字版 6.1）。
 
     :param positions: 已查出的持仓（可选）。传入可避免在一次下单流程里重复查库。
-                      注意「浮盈」按**未平仓持仓**的浮动盈亏合计计算。
+                      ⚠️ 必须是与 `channel_id` **同一个域**的持仓（用
+                      `position.fetch_open_positions_in_scope`）。
+    :param channel_id: None = Mode A；数字 = 该频道。
+    :param balance:    钱包余额；None 表示自行按 channel_id 取（需要 session）。
 
     注意减号方向：浮盈**越高**纯资金**越低**（盈利被视作不可再放大敞口的收益），
     浮亏则会**抬高**纯资金。这是文字版明确写的口径，照实现。
+
+    ★★ 频道域的「总欠款为什么恒为 0」：
+      用户拍板的规则 D1 是「频道内**不支持贷款**」—— 借不到，也就不会欠。
+      所以频道域的纯资金 = 频道余额 − 浮盈，不需要也不能去减 Mode A 的欠款：
+      那个欠款属于大厅那个钱包，拿它去压低频道里的杠杆上限是另一套玩法的事。
+      （反过来说，大厅的纯资金也只看大厅的贷款 —— 两边彻底隔离。）
     """
-    if positions is None:
-        positions = await fetch_open_positions(session, user.id)
+    scope_positions = (
+        positions
+        if positions is not None
+        else await fetch_open_positions_in_scope(session, user.id, channel_id)
+    )
 
-    floating_pnl = total_unrealized_pnl(positions)   # 浮盈为正、浮亏为负
-    debt = await get_total_debt(session, user.id)    # 剩余本金 + 未还利息
+    floating_pnl = total_unrealized_pnl(scope_positions)   # 浮盈为正、浮亏为负
 
-    return money(user.balance - debt - floating_pnl)
+    if channel_id is None:
+        debt = await get_total_debt(session, user.id)      # 剩余本金 + 未还利息
+    else:
+        # 见上方说明：频道内没有贷款（D1），所以欠款恒为 0
+        debt = Decimal("0")
+
+    cash = await _resolve_balance(session, user, channel_id, balance)
+    return money(cash - debt - floating_pnl)
+
+
+async def _resolve_balance(
+    session: AsyncSession,
+    user: User,
+    channel_id: Optional[int],
+    balance: Any = None,
+) -> Decimal:
+    """取钱包余额（已传入则直接用，否则走 wallet 抽象层）。
+
+    ★ 为什么允许调用方“带余额进来”：
+      同一个下单流程里会多次用到余额（校验、预检、快照），
+      每次重新查一次 channel_accounts 是多余的（而且在一个流程里
+      有被判为不一致的风险）。因此入口处取一次，往下传。
+      ⚠️ 但**传进来的必须是 wallet.get_balance 的结果**，
+         不要在外面自己写 `if channel_id is None: user.balance else ...` ——
+         那就是把「域 → 钱包」的映射复制到调用点，本模块的存在意义就没了。
+    """
+    if balance is not None:
+        return money(balance)
+    from app.services.wallet import get_balance  # 延迟导入：wallet 顶层 import 了本模块的 money 使用方
+
+    return await get_balance(session, user, channel_id)
 
 
 # ===========================================================================
@@ -455,8 +501,15 @@ async def place_order(
     current_price = get_current_price(symbol)
 
     # ---- 5. 纯资金 → 杠杆档位校验 ----
-    positions = await fetch_open_positions(session, user.id)
-    pure_capital = await get_pure_capital(session, user, positions)
+    #    ★★ 必须**按钱包域**取持仓与余额（频道资金独立）：
+    #       Mode A 的纯资金只看大厅的仓与大厅的钱；
+    #       频道的纯资金只看该频道的仓与频道钱包里的钱。
+    #       混用不会报错 —— 只会用别人的钱去算你的杠杆上限。
+    positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
+    balance = await _resolve_balance(session, user, channel_id)
+    pure_capital = await get_pure_capital(
+        session, user, positions, channel_id=channel_id, balance=balance
+    )
     leverage_value = validate_leverage(leverage, pure_capital)
 
     # ---- 6. 价格：市价用当前价，限价用委托价 ----
@@ -477,12 +530,13 @@ async def place_order(
 
     # ---- 8. 资金校验 ----
     # 设计文档 8.1 伪代码：if user.balance < margin + fee → 保证金不足
-    if user.balance < required:
+    # ★ 频道的钱在 channel_accounts.balance（balance 变量已按域取好，见第 5 步）
+    if balance < required:
         raise InsufficientMarginError(
             f"保证金不足：需要 {required}（保证金 {margin} + 手续费 {fee}），"
-            f"当前余额 {user.balance}",
+            f"当前余额 {balance}",
             required=float(required),
-            available=float(user.balance),
+            available=float(balance),
         )
 
     # ---- 8.5 开仓即爆拦截（本轮新增）----
@@ -511,6 +565,8 @@ async def place_order(
             required=required,
             symbol=symbol,
             channel_id=channel_id,
+            # 传本域余额：预检里的“开仓后余额”与“占用比例”都靠它
+            balance=balance,
         )
 
     # ---- 9. 创建订单 ----
@@ -545,13 +601,14 @@ async def place_order(
         # 风险快照日志（挂单不扣款，所以四个数与下面前完全一致 —— 但仍有价值：
         # 它能证明“挂单不会改变风险”这个约定确实成立）。
         logger.info(
-            "限价挂单 symbol=%s side=%s qty=%s lev=%s 委托价=%s | %s",
+            "限价挂单 symbol=%s side=%s qty=%s lev=%s 委托价=%s channel=%s | %s",
             symbol,
             order_side.value,
             qty,
             leverage_value,
             exec_price,
-            risk_snapshot(user, positions),
+            channel_id,
+            risk_snapshot(user, positions, balance=balance),
         )
         return OrderResult(
             order=order,
@@ -581,7 +638,13 @@ async def place_order(
     session.add(trade)
 
     # 扣款：保证金 + 手续费（手续费开仓时收一次）
-    user.balance = money(user.balance - required)
+    # ★★ 走 wallet 抽象层（频道资金独立）：
+    #   channel_id=None → 扣 users.balance（Mode A 行为与改制前完全一致）；
+    #   数字 → 扣 channel_accounts.balance，大厅的钱一行不动。
+    #   ⚠️ 用返回值 `balance`，不要再去读 user.balance（频道域下那是大厅的钱）
+    from app.services.wallet import add_balance  # 延迟导入：避免与 position 循环
+
+    balance = await add_balance(session, user, -required, channel_id=channel_id)
 
     # 建仓：方向 buy→long / sell→short（设计文档 8.1）
     position = Position(
@@ -625,7 +688,7 @@ async def place_order(
     #   不补进去的话 total_margin 少一笔，日志里会显示“没持仓却扣了保证金”
     #   —— 那正是最容易把人带偏的那种日志。
     logger.info(
-        "下单成交 symbol=%s side=%s qty=%s lev=%s(有效 %s) margin=%s fee=%s | %s",
+        "下单成交 symbol=%s side=%s qty=%s lev=%s(有效 %s) margin=%s fee=%s channel=%s | %s",
         symbol,
         order_side.value,
         qty,
@@ -633,7 +696,8 @@ async def place_order(
         effective_leverage(leverage_value),
         margin,
         fee,
-        risk_snapshot(user, list(positions) + [position]),
+        channel_id,
+        risk_snapshot(user, list(positions) + [position], balance=balance),
     )
 
     # ---- 12. 成就判定（杠杆类：小赌怡情 10倍 / 大赌伤身 100倍 / 梭哈 1000倍）----
@@ -651,6 +715,9 @@ async def place_order(
             "symbol": symbol,
             "notional": money(exec_price * qty),
             "position_id": position.id,
+            # ★ 余额也用**本域**的（频道下单时不该拿大厅余额去判定成就）
+            #   Mode A 下 balance == user.balance，与改制前完全一致。
+            "balance": balance,
         },
     )
 
@@ -684,8 +751,14 @@ def _assert_not_instantly_liquidated(
     required: Any,
     symbol: str,
     channel_id: Optional[int],
+    balance: Any,
 ) -> None:
     """拦住「开仓后保证金率就已低于强平线」的单（一开仓必被强平）。
+
+    :param balance: **本域**的可用余额（Mode A = users.balance / 频道 = channel_accounts.balance）。
+        ⚠️ 必传。旧实现直接读 `user.balance`，在频道域下会拿大厅的钱
+           去算“这笔单会占用多少比例、开完会不会立即爆”—— 结论完全无关，
+           而它会直接决定放行还是拦截。
 
     ★ 为什么这是一笔**必然的亏损**，而不是“玩家自己选的风险”：
       正常的高杠杆是“价格反向波动 X% 才爆”——玩家承担的是市场风险。
@@ -724,7 +797,7 @@ def _assert_not_instantly_liquidated(
         user=user,
         positions=positions,
         new_position=new_position,
-        new_balance=money(user.balance - money(required)),
+        new_balance=money(balance - money(required)),
     )
 
     if ratio_after > threshold:
@@ -741,9 +814,10 @@ def _assert_not_instantly_liquidated(
     # 占用比例 = 本单实际花掉的钱 ÷ 下单前可用资金。
     # （花掉的钱 = 保证金 + 手续费，与 place_order 的扣款口径一致；
     #   只看保证金会低估占用，而玩家感受到的正是“钱没了多少”。）
+    # ★ 分母用**本域**余额（见上方 balance 参数说明）
     used_ratio = (
-        float(money(required) / Decimal(str(user.balance)))
-        if Decimal(str(user.balance)) > 0
+        float(money(required) / Decimal(str(balance)))
+        if Decimal(str(balance)) > 0
         else None
     )
     used_text = f"{used_ratio * 100:.1f}%" if used_ratio is not None else "几乎全部"
@@ -758,6 +832,8 @@ def _assert_not_instantly_liquidated(
         price=price,
         leverage=leverage,
         threshold=threshold,
+        balance=balance,
+        channel_id=channel_id,
     )
     if suggested is not None and suggested >= MIN_QUANTITY:
         tail = f"建议手数减至 {suggested} 以内"
@@ -774,6 +850,8 @@ def _assert_not_instantly_liquidated(
         max_quantity=float(suggested) if suggested is not None else None,
         used_ratio=used_ratio,
         leverage=effective_leverage(leverage),
+        # 带上域信息：多个频道并行时，日志/排查能看出是哪一次请求被拦
+        channel_id=channel_id,
     )
 
 
@@ -785,6 +863,8 @@ def _estimate_safe_quantity(
     price: Any,
     leverage: int,
     threshold: Any = None,
+    balance: Any = None,
+    channel_id: Optional[int] = None,
 ) -> Optional[Decimal]:
     """估算「不会一开仓就被强平」的最大手数（**仅用于报错文案**，不参与任何校验）。
 
@@ -792,6 +872,9 @@ def _estimate_safe_quantity(
         ★ 必须传入**同一笔单自己的门槛** —— 用固定 0.5% 估出来的手数，
           在低杠杆下会偏离真实安全线（因为低杠杆门槛是 0.10%，与全局 0.5% 差 5 倍），
           于是“建议值本身会被拦” —— 那比不给建议更糟。
+    :param balance:   本域可用余额；None 表示 Mode A。频道域必须传频道余额，
+        否则估算会拿大厅的钱去算“频道里能开多少手”。
+    :param channel_id: 本域频道；None = Mode A。用于复核时的取价（见下）。
 
     推导（设 q 为手数、eff 为有效杠杆、r 为费率、mm 为维持保证金门槛）：
         开仓后余额 = B − m − f，其中 m = 价×q/eff、f = 价×q×r
@@ -836,7 +919,8 @@ def _estimate_safe_quantity(
             return None
 
         # 可用预算 = 余额 + 现有浮盈 − 现有持仓已占用的门槛部分
-        budget = user.balance + existing_pnl - existing_margin * threshold
+        cash = money(user.balance) if balance is None else money(balance)
+        budget = cash + existing_pnl - existing_margin * threshold
         if budget <= 0:
             return None
 
@@ -852,7 +936,11 @@ def _estimate_safe_quantity(
         candidate_fee = compute_fee(price_value, candidate)
         check_position = Position(
             user_id=user.id,
-            channel_id=None,
+            # ★ 必须传**本域**的 channel_id：复核路径会调 unrealized_pnl →
+            #   get_current_price(symbol, position.channel_id)。写成固定 None 的话，
+            #   频道域下会用 Mode A 的全局价去算频道持仓的浮盈 ——
+            #   算出来的“安全手数”与频道里的真实行情无关。
+            channel_id=channel_id,
             # ⚠️ 必须传**真实 symbol**：复核路径会调 unrealized_pnl → get_current_price(symbol)，
             #    传空串会抛 SymbolNotFoundError，而它会被本函数的 except 吞掉 ——
             #    表现为“建议值永远是 None”（实测踩过，不会报错，只是静默失效）。
@@ -870,7 +958,7 @@ def _estimate_safe_quantity(
             user=user,
             positions=positions,
             new_position=check_position,
-            new_balance=money(user.balance - candidate_margin - candidate_fee),
+            new_balance=money(cash - candidate_margin - candidate_fee),
         )
         if check_ratio <= threshold:
             return None  # 验不过就不给建议（宁可不说，也不说错的）
@@ -928,11 +1016,17 @@ async def fill_limit_order(
         raise InvalidPriceError(f"成交价必须为正，收到 {exec_price}")
 
     # ---- 3. 资金校验（P4：不足则撤单，不成交、不扣款）----
+    # ★ 用**本单所属域**的钱包（order.channel_id）：
+    #   限价单的 channel_id 在挂单时就写好了，成交时不能改 ——
+    #   否则会出现“在大厅挂的单用频道的钱成交”这种串账。
+    from app.services.wallet import add_balance, get_balance  # 延迟导入：避免循环
+
+    balance = await get_balance(session, user, order.channel_id)
     margin = compute_margin(exec_price, order.quantity, order.leverage)
     fee = compute_fee(exec_price, order.quantity)
     required = money(margin + fee)
 
-    if user.balance < required:
+    if balance < required:
         order.status = OrderStatus.CANCELLED
         order.cancelled_at = now_utc()
         await session.flush()
@@ -953,7 +1047,7 @@ async def fill_limit_order(
     # ★ 为什么撤单而不是留在 pending：
     #   它达价了却不能安全开仓，留着只会每 tick 重建一次又失败，直到 3 分钟过期；
     #   而 P4 已经确立了“成交不了就撤”的先例，行为一致才可预测。
-    positions = await fetch_open_positions(session, user.id)
+    positions = await fetch_open_positions_in_scope(session, user.id, order.channel_id)
     try:
         _assert_not_instantly_liquidated(
             user=user,
@@ -967,6 +1061,7 @@ async def fill_limit_order(
             required=required,
             symbol=order.symbol,
             channel_id=order.channel_id,
+            balance=balance,
         )
     except LiquidationImminentError as exc:
         order.status = OrderStatus.CANCELLED
@@ -998,7 +1093,8 @@ async def fill_limit_order(
     session.add(trade)
 
     # ---- 5. 扣款：保证金 + 手续费（开仓收一次）----
-    user.balance = money(user.balance - required)
+    # ★ 走钱包抽象层（本单所属域）；用返回值而非 user.balance（频道域下后者是大厅的钱）
+    await add_balance(session, user, -required, channel_id=order.channel_id)
 
     # ---- 6. 建仓 ----
     # ★ 与 place_order 逐项一致（包括锁定的维持保证金率）——

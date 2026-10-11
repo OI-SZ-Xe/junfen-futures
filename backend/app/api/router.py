@@ -79,7 +79,6 @@ api_router.include_router(loan.router)
 # ---- 排行与成就 ----
 api_router.include_router(leaderboard.router)
 api_router.include_router(achievement.router)
-
 # 分红（规则 / 我的分红明细 / 下次倒计时）——
 # 分红直接改余额、不进结算单，此前**没有任何途径**能让玩家看到自己的分红记录。
 api_router.include_router(dividend.router)
@@ -89,6 +88,13 @@ api_router.include_router(dividend.router)
 # 两者路径前缀不同（/channel vs /director），本身不冲突；
 # 这里保持「先玩家侧、后导演侧」的阅读顺序。
 api_router.include_router(channel.router)
+# ★ 频道榜：路径在 /channel 命名空间下（/api/channel/{id}/leaderboard），
+#   但实现在 api/leaderboard.py（它属于“排行榜”职责）。
+#   ⚠️ 必须在 channel.router **之后**注册：
+#      channel.router 里先定义的 /{channel_id}/my_account 等具体子路径优先匹配，
+#      而本 router 的子路径段数为 2（/{channel_id}/leaderboard），与它们互不冲突；
+#      放后面是为了让“频道接口”在 OpenAPI 里维持成块，而不是被排行插在中间。
+api_router.include_router(leaderboard.channel_router)
 api_router.include_router(director.router)
 
 # ---- 超级导演后台（最末一级权限，放在最后注册）----

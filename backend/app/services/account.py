@@ -1,6 +1,5 @@
 # 文件路径: backend/app/services/account.py
-# 用途: 账号重置（设计文档 9.3 reset_account）—— 「重新开始」。
-#
+# 用途: 账号重置（设计文档 9.3 reset_account）—— 「重新开始」。#
 # 本文件为什么存在
 # ------------------------------------------------------------------
 #   `services/liquidation.py` 的注释里写着：
@@ -35,6 +34,11 @@
 #   一条规则反过来鼓励玩家去爆仓，属于方向性错误。
 #   而且用户最初的需求写的就是「随时可重置，会清空排行榜/资金/负债，但不清成就」。
 #   因此现在的门槛是：只要没被封禁就能重置（详见 can_reset）。
+#
+#
+#   ★ 频道资金独立（本次）后的边界：重置只作用于**大厅**。
+#     频道是存档制的沙盒（D4），它的仓、钱包、成员关系都不因“重新开始”而变 ——
+#     详见 reset_account 里第 1 步的长说明（旧实现会误删频道仓位）。
 #
 # 【为什么绝对不能在重置时清掉 banned（安全）】
 #   与 users 模型把 frozen / banned 拆开是**同一个原因**（见 models/user.py 文件头）：
@@ -84,6 +88,7 @@ from app.services.achievement import EVENT_RESET, safe_check_achievements
 #   本模块**不重新实现**（两处各写一遍 = 两个真源，必然分叉）。
 from app.services.liquidation import evaluate_run_outcome
 from app.services.position import money
+from app.services.wallet import get_balance
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +203,12 @@ async def reset_account(
         )
 
     stamp = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    result = ResetResult(user_id=user.id, balance_before=money(user.balance))
+    result = ResetResult(
+        user_id=user.id,
+        # ★ 大厅余额（本函数只重置大厅）：显式传 None 表明域 ——
+        #   而不是靠“user.balance 就是 Mode A”这个巧合（那正是本次要清理的写法）。
+        balance_before=money(await get_balance(session, user, None)),
+    )
 
     # ------------------------------------------------------------------
     # 0) 【必须在任何修改之前】记录「本轮以什么结局结束」
@@ -219,16 +229,29 @@ async def reset_account(
     result.outcome_insolvent = outcome.is_insolvent
 
     # ------------------------------------------------------------------
-    # 1) 清除未平仓持仓
+    # 1) 清除未平仓持仓（**仅限大厅** — 频道资金独立）
     # ------------------------------------------------------------------
     # 直接删除而不是标记 closed：
     #   · 持仓表没有历史价值（成交记录 trades 才是历史）
     #   · settlements.position_id 是 ON DELETE SET NULL，删持仓不会破坏结算历史
     #     （见 models/settlement.py 的注释：「重置账号时会删除持仓，但结算单要留着」）
+    #
+    # ★★ 为什么必须加上 `channel_id IS NULL`（本次改造发现并修正的缺口）：
+    #   旧实现把**全部域的持仓**都删了 —— 而重置是**大厅**的叙事行为
+    #   （“上天台 → 重新开始”），它只该重置大厅那一局。
+    #   而频道是**存档制**的沙盒（D4：再次进入保留余额），
+    #   玩家在频道里的仓、钱包、成员关系属于另一个账户。
+    #   不加这个条件的话，把大厅重置一次会**静默把频道仓位全部删掉**，
+    #   而频道钱包里的钱却还在（钱与仓对不上），玩家完全无法理解发生了什么。
+    #
+    # ⚠️ 同一道理适用于本函数里所有“清场”动作：全部只作用于大厅。
+    #    频道余额本身**不重置**（它归导演的初始资金管，不归“重新开始”管）：
+    #    若将来要“重置频道存档”，那是另一个动作，要新开编号裁定。
     open_positions = (
         await session.execute(
             select(Position).where(
                 Position.user_id == user.id,
+                Position.channel_id.is_(None),
                 Position.status == PositionStatus.OPEN,
             )
         )
@@ -239,7 +262,7 @@ async def reset_account(
     result.closed_positions = len(open_positions)
 
     # ------------------------------------------------------------------
-    # 2) 取消挂单中的限价单
+    # 2) 取消挂单中的限价单（**仅限大厅**，理由同第 1 步）
     # ------------------------------------------------------------------
     # 保留行（标记 cancelled），因为「我的订单」列表要能看到历史撤单；
     # 若直接删除，玩家会觉得记录莫名其妙少了几条。
@@ -247,6 +270,7 @@ async def reset_account(
         await session.execute(
             select(Order).where(
                 Order.user_id == user.id,
+                Order.channel_id.is_(None),
                 Order.status == OrderStatus.PENDING,
             )
         )
@@ -287,7 +311,12 @@ async def reset_account(
     # ------------------------------------------------------------------
     # 4) 重置余额与次数，解冻（★ 不解封，见文件头说明）
     # ------------------------------------------------------------------
-    user.balance = INITIAL_BALANCE
+    # ★ 只重置**大厅**余额（users.balance）。频道钱包（channel_accounts）
+    #   属于另一个账户，不属于“重新开始”的范围（见第 1 步的长说明）。
+    #   通过 wallet 抽象层写入，保持“余额只能从一处改”的约束。
+    from app.services.wallet import set_balance  # 延迟导入：避免与 position 循环
+
+    await set_balance(session, user, INITIAL_BALANCE, channel_id=None)
     user.reset_count = (user.reset_count or 0) + 1
     # ★ 统计起点 = 本次重置时刻。盈利榜只统计它之后的结算单，
     #   从而实现「重置清空排行榜」的需求（而结算单本身保留，见 models/user.py 说明）。

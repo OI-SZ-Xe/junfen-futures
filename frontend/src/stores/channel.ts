@@ -41,6 +41,7 @@ import {
   getChannel,
   getChannelNews,
   getChannelPlayers,
+  getMyChannelAccount,
   joinChannel as apiJoinChannel,
   leaveChannel as apiLeaveChannel,
   describeChannelError,
@@ -235,6 +236,53 @@ export const useChannelStore = defineStore('channel', () => {
   )
 
   // =========================================================================
+  // actions：钱包（频道资金独立）
+  // =========================================================================
+  /**
+   * 拉取并缓存**我在当前频道的钱包**（余额/权益/保证金）。
+   *
+   * ★★ 为什么必须有这一步：
+   *   后端的余额是两套钱包（`users.balance` / `channel_accounts.balance`）。
+   *   前端如果只拉“账户信息”，拿到的是**大厅**那个 —— 而频道页要显示的是频道钱包。
+   *   本函数把它写进 user store 的余额表（键 = channelId），
+   *   此后频道页的 getBalance(channelId) 就有值了。
+   *
+   * ★ 调用的三个时机（缺一不可）：
+   *   1) `join()` 成功后 —— 第一次进这个频道，钱包刚刚被后端创建；
+   *   2) `fetchDetail()` 成功后 —— 直接打开 `/channel/:id/play`（刷新/书签）时
+   *      `current` 是空的，此时钱包必须自己去拉；
+   *   3) 离开频道后**不调** —— 但也不清（存档制 D4：回来时余额还在；
+   *      下次进频道再拉一次会拿到最新值）。
+   *
+   * ⚠️ 失败**不抛**（也只记日志）：拉不到钱包余额不应该把整个频道页打挂 ——
+   *    行情、K 线、持仓面板全部还能用（它们各自有接口），
+   *    而余额会退化为“显示 —”（见 userStore.hasBalance）。
+   *    静默失败在这里是可接受的：**它不会显示一个错的数字**，只是暂时空着。
+   */
+  async function fetchMyAccount(channelId?: number): Promise<void> {
+    const id = channelId ?? current.value?.id
+    if (!id) return
+
+    try {
+      const account = await getMyChannelAccount(id)
+      // ★ 防串页：后端在响应里带了 channel_id，两者不一致说明请求与响应不是同一场
+      //   （例如快速切频道时旧请求晚到）—— 这种时候**宁可不写**，
+      //   否则会把 A 频道的钱包写成 B 频道的余额。
+      if (account.channel_id !== id) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[channel] 钱包响应的频道不一致（请求 ${id} / 响应 ${account.channel_id}），已忽略`,
+        )
+        return
+      }
+      userStore.setBalance(account.balance, id)
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.warn('[channel] 频道钱包加载失败：', error)
+    }
+  }
+
+  // =========================================================================
   // actions：加入 / 离开
   // =========================================================================
   /**
@@ -252,6 +300,8 @@ export const useChannelStore = defineStore('channel', () => {
     try {
       const channel = await apiJoinChannel(inviteCode, role)
       current.value = channel
+      // ★ 加入成功 → 后端此时才创建了钱包，**立刻拉一次余额**
+      await fetchMyAccount(channel.id)
       return channel
     } catch (error) {
       lastError.value = describeChannelError(error)
@@ -299,6 +349,9 @@ export const useChannelStore = defineStore('channel', () => {
     try {
       const channel = await getChannel(channelId)
       current.value = channel
+      // ★ 直接打开频道页（刷新 / 书签 / 从侧边栏进来）时，store 里没有余额 ——
+      //   这里补拉一次，否则频道页顶部会一直显示「—」。
+      await fetchMyAccount(channelId)
       return channel
     } catch (error) {
       lastError.value = describeChannelError(error)
@@ -438,10 +491,18 @@ export const useChannelStore = defineStore('channel', () => {
       }
     })
 
-    // ---- 玩家状态：余额变化立即反映到顶栏 ----
+    // ---- 玩家状态：余额变化立即反映到**本频道**的余额（频道资金独立）----
     ws.on('player_update', (payload) => {
       if (typeof payload?.balance === 'number') {
-        userStore.patchProfile({ balance: payload.balance })
+        // ★★ 必须写进**频道钱包**那一格，不能写大厅：
+        //   这是频道 WS，推来的每一个余额都是该频道钱包的。
+        //   旧实现 `patchProfile({balance})` 恒写大厅 —— 于是：
+        //     玩家在频道里下单 → 推到“频道余额 49,919” → 当成大厅余额 →
+        //     回大厅（或刷新）一看又变回 10 万，玩家以为是“钱自己回来了”。
+        //   ⚠️ 用**闭包里的 channelId**（本连接所属频道）而不是 payload.channel_id：
+        //      这里是 /ws/channel/{id}，连接本身的频道才是真源；
+        //      万一后端漏发该字段，用 payload 会静默退化成大厅（错得更隐蔽）。
+        userStore.setBalance(payload.balance, channelId)
       }
       // 频道内别人进出/加仓都可能影响排行榜，顺手刷新（后台静默）
       void fetchPlayers(channelId)
@@ -527,6 +588,11 @@ export const useChannelStore = defineStore('channel', () => {
    *
    * 与 reset() 的区别：这里连连接与行情源一起处理，
    * 保证登出后不会留一条「没人管的频道连接」在后台跑。
+   *
+   * ★ 还要清掉**频道余额**（`userStore.clearChannelBalances`）：
+   *   频道 ID 是全局自增的，两个玩家完全可能都在频道 5 里。
+   *   若 A 登出、B 登录而余额表还留着 `'5'` 那一格，
+   *   B 会看到 **A 的钱** —— 这不是“可能发生”，而是“只要两人都加入频道 5 就必然发生”。
    */
   function fullReset(): void {
     if (client.value) {
@@ -536,6 +602,7 @@ export const useChannelStore = defineStore('channel', () => {
     connectionState.value = 'idle'
     connectionMessage.value = '未连接'
     lastCloseCode.value = undefined
+    userStore.clearChannelBalances()
   }
 
   return {
@@ -570,6 +637,7 @@ export const useChannelStore = defineStore('channel', () => {
     fetchDetail,
     fetchPlayers,
     fetchNews,
+    fetchMyAccount,
     connect,
     disconnect,
     pushNews,

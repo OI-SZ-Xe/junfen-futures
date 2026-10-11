@@ -47,7 +47,8 @@ from app.services.position import (
     MIN_QUANTITY,
     CloseResult,
     close_position,
-    fetch_open_positions,
+    # ★ 按钱包域查持仓（频道资金独立）：不传 channel_id 会拿到全部域的仓
+    fetch_open_positions_in_scope,
     fee_rate,
     maintenance_margin,
     maintenance_margin_tier_table,
@@ -55,6 +56,7 @@ from app.services.position import (
     open_only,
     total_unrealized_pnl,
 )
+from app.services.wallet import get_balance
 from app.services.trade import (
     LEVERAGE_TIERS,
     LIMIT_ORDER_TTL_S,
@@ -94,21 +96,40 @@ MAX_LIMIT: int = 200
 async def get_trade_rules(
     user: CurrentUser,
     session: DbSession,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="钱包域：不传 = Mode A（大厅）；传频道 ID = 该频道"),
+    ] = None,
 ) -> TradeRulesResponse:
     """交易规则 + 当前账户的杠杆上限。
 
     只读接口（不写库）：纯资金需要读贷款与持仓，但均为查询。
+
+    :param channel_id: 钱包域（频道资金独立）。
+        ★★ **必传才对得上眼前那个界面的钱**：
+           在大厅不传（Mode A）；在频道页必须传频道 ID。
+           不传而人在频道里时，前端会拿到大厅的纯资金/负债/杠杆上限 ——
+           那些数字与频道里能用的钱无关，而且看起来完全正常（不是 0、不是错）。
+        ★ 频道域下 `total_debt` 恒为 0（D1：频道内不支持贷款）。
     """
     # 只查一次持仓：get_pure_capital 与浮盈展示共用，避免重复查库
-    positions = open_only(await fetch_open_positions(session, user.id))
+    # ★ 按钱包域查（频道资金独立）
+    positions = open_only(
+        await fetch_open_positions_in_scope(session, user.id, channel_id)
+    )
+    # ★ 余额也按域取（供纯资金与响应体使用）
+    balance = await get_balance(session, user, channel_id)
 
-    pure_capital = await get_pure_capital(session, user, positions)
-    debt = await get_total_debt(session, user.id)
+    pure_capital = await get_pure_capital(
+        session, user, positions, channel_id=channel_id, balance=balance
+    )
+    # ★ 频道域没有贷款（D1）→ 欠款恒为 0；只有大厅才算真实的贷款欠款
+    debt = await get_total_debt(session, user.id) if channel_id is None else money(0)
     floating = total_unrealized_pnl(positions)
 
     return TradeRulesResponse(
         pure_capital=pure_capital,
-        balance=money(user.balance),
+        balance=balance,
         total_debt=debt,
         floating_pnl=floating,
         leverage_min=MIN_LEVERAGE,
@@ -252,13 +273,25 @@ async def close(
 async def close_all(
     user: CurrentUser,
     session: DbSession,
+    channel_id: Annotated[
+        Optional[int],
+        Query(description="钱包域：不传 = Mode A（大厅）；传频道 ID = 只平该频道的仓"),
+    ] = None,
 ) -> CloseAllResponse:
     """一键全平。
 
     无持仓时返回空结果而不是 404：前端「全部平仓」按钮在无持仓时被点击
     属于正常操作，报错反而让前端要额外处理一种分支。
+
+    :param channel_id: ★★ **必须传对**（频道资金独立）：
+        · 不传（Mode A）→ 只平 `channel_id IS NULL` 的仓，**不碰频道仓位**；
+        · 传频道 ID → 只平该频道的仓，**不碰大厅仓位**。
+        旧实现会一次把**所有人所有域**的仓都平掉 —— 那会让“在大厅点全平”
+        顺手清掉玩家在某个频道里的仓位（而他可能正在等那个仓位）。
     """
-    positions = open_only(await fetch_open_positions(session, user.id))
+    positions = open_only(
+        await fetch_open_positions_in_scope(session, user.id, channel_id)
+    )
 
     closed: List[CloseResultOut] = []
     total_pnl = money(0)
@@ -284,7 +317,8 @@ async def close_all(
         total_pnl=total_pnl,
         total_fee=total_fee,
         released_margin=released,
-        balance_after=money(user.balance),
+        # 平仓后余额：按域取（上面逐笔平仓已把钱放回对应钱包）
+        balance_after=await get_balance(session, user, channel_id),
         message="已全部平仓" if closed else "当前没有持仓",
     )
 

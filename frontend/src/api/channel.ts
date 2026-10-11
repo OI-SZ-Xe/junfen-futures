@@ -37,6 +37,7 @@
 import { request, isApiError, ERROR_CODES, type ApiError } from '@/utils/request'
 import type {
   Channel,
+  ChannelAccount,
   ChannelLeaveResult,
   ChannelNewsList,
   ChannelPlay,
@@ -138,10 +139,29 @@ export function getChannelNews(
   })
 }
 
+/**
+ * 我在某频道的账户（**频道钱包**）。
+ *
+ * ★★ 这是「频道资金独立」改造在前端的**入口接口**：
+ *   进频道（加入成功、或直接打开 `/channel/:id/play`）时拉一次，
+ *   把它写进 user store 的余额表（键 = channelId）。
+ *   之后频道内的一切余额变动都由频道 WS 的 `player_update` 推送（带 channel_id）。
+ *
+ * ⚠️ 与 `/api/position/list?channel_id=` 的区别：本接口返回**纯账户层**的数据
+ *    （余额/权益/保证金/持仓数），不含持仓明细。两者都存，不相互替代：
+ *      · 本接口 → 频道页顶部余额（最轻，进频道时只调一次）
+ *      · position/list → 持仓列表与账户汇总（持仓面板用）
+ */
+export function getMyChannelAccount(channelId: number): Promise<ChannelAccount> {
+  return request.get<ChannelAccount>(`/channel/${channelId}/my_account`, undefined, {
+    _silent: true,
+  })
+}
+
 // ===========================================================================
 // 类型再导出（调用方不必到处找）
 // ===========================================================================
-export type { Channel, ChannelPlay, ChannelPlayer, ChannelPlayers, ChannelNewsList }
+export type { Channel, ChannelPlay, ChannelPlayer, ChannelPlayers, ChannelNewsList, ChannelAccount }
 
 // ===========================================================================
 // 错误文案
@@ -176,6 +196,14 @@ export function describeChannelError(error: unknown): string {
     case ERROR_CODES.CHANNEL_KICKED:
       return '你已被移出该频道'
 
+    case ERROR_CODES.CHANNEL_ACCOUNT_NOT_FOUND:
+      // 频道账户丢失（数据不一致）：不自动补建，如实告知并给可操作的建议
+      return '你在该频道的账户不存在，请退出后重新加入频道'
+
+    case ERROR_CODES.LOAN_NOT_AVAILABLE_IN_CHANNEL:
+      // D1：频道内不支持贷款（后端 400，前端也会提前把入口藏起来）
+      return apiError.message || '频道内不支持贷款'
+
     case ERROR_CODES.FORBIDDEN:
       return apiError.message || '没有访问该频道的权限'
 
@@ -199,6 +227,7 @@ export const channelApi = {
   getChannel,
   getChannelPlayers,
   getChannelNews,
+  getMyChannelAccount,
   describeChannelError,
 }
 

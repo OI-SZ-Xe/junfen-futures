@@ -81,19 +81,19 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 ---
 
 ## 二、当前规模（可自校验）
-
 | 项 | 数量 |
 |:--|:--|
 | REST 路径 | **58** |
 | REST 操作（路径 × 方法） | **58**（当前无同路径多方法） |
-| OpenAPI schema | **111** |
+| OpenAPI schema | **113** |
 | 全局前缀 | `settings.API_PREFIX`（默认 **`/api`**）|
 | 分页上限 | `MAX_PAGE_LIMIT = 200` |
 | 默认每页 | `DEFAULT_PAGE_LIMIT = 50` |
 
 > ⚠️ 上面三个数字会随代码变化。**以 `/openapi.json` 为准**，不要照抄本节。
-> 本轮实测口径（2026-10-09）：58 / 58 / 111 —— 其中新增了
-> `POST /api/admin/events/trigger`（手动触发全局考试事件，超管限定，见 `docs/08` A128）。
+> 本轮实测口径（2026-10-11）：**60 / 60 / 113** —— 其中新增了两个端点：
+> `GET /api/channel/{id}/my_account`（我在该频道的账户）与
+> `GET /api/channel/{id}/leaderboard`（频道榜），见 `docs/08` 第四十一节。
 
 **模块一览**（`app/api/`，按 `router.py` 的注册顺序）：
 
@@ -106,10 +106,10 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | `trade.py` | `/trade` | 需登录 | 下单/平仓/订单/交易规则 |
 | `position.py` | `/position` | 需登录 | 持仓/结算单 |
 | `loan.py` | `/loan` | 需登录 | 借款/还款/状态 |
-| `leaderboard.py` | `/leaderboard` | **可选** | 资金榜/盈利榜（未登录也能看） |
+| `leaderboard.py` | `/leaderboard` | **可选** | 资金榜/盈利榜（未登录也能看）；**另带 `/channel` 前缀的频道榜** |
 | `achievement.py` | `/achievement` | 需登录 | 成就列表/已解锁 |
 | `dividend.py` | `/dividend` | 需登录 | 分红规则/我的分红/倒计时 |
-| `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻 |
+| `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻/**我的频道账户** |
 | `director.py` | `/director` | **导演** | 频道状态/改价/插针/事件/强平/改资金/公告/踢人/日志 |
 | `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览/**手动触发全局事件** |
 
@@ -131,9 +131,16 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | 6 | **「登录可选」只有排行榜** | `OptionalUser` —— 校园大屏/旁观场景要能直接看榜。其余需登录的接口一律 `CurrentUser` |
 | 7 | **路径匹配顺序有坑** | `/{position_id}` 必须注册在 `/settlements` **之后**，否则 `"settlements"` 会被当成 id 解析（见 `api/position.py` 文件头） |
 | 8 | **分页返回 `has_more`** | 不返回总页数（避免额外 count 查询）；列表按 `id` 兜底排序保证翻页不重不漏 |
-| 9 | **时间一律 naive UTC** | 前端负责转本地。**审计日志的时间筛选是闭区间**（含首尾），且前端须传 `toISOString()` |
-| 10 | **金额是 JSON 数字**（不是字符串） | `Money` 类型别名，避免前端做算术时变成字符串拼接 |
-| 11 | **`liquidation` 类接口需二次密码** | `director.py` 的强平/改资金要求请求体带 `confirm_password`；**没有独立的「验证密码」接口**（那会变成离线爆破的预言机，见 `docs/08` A65） |
+| 9 | ★ **频道资金独立（`channel_id` 参数）** | 改造后 Mode A 与频道是**两套并行钱包**（`users.balance` / `channel_accounts.balance`）。以下接口接受可选**查询参数** `channel_id`：`/api/trade/rules`、`/api/trade/close-all`、`/api/position/list`、`/api/loan/{borrow,repay,status}`。
+     · **不传 = Mode A（大厅）**，行为与改造前逐字一致；
+     · **传 = 该频道**（余额/持仓/负债全部只看那个钱包）；
+     · **不传而人在频道里**，会拿到大厅的数字（合法但无关）—— 所以前端在频道页**必须传**；
+     · `/api/loan/*` 传非空值 → **400 `LOAN_NOT_AVAILABLE_IN_CHANNEL`**（D1：频道内不支持贷款）；
+     · 频道域的 `total_debt` 恒为 `0`。依据：`docs/08` 第四十一节 |
+| 10 | ★ **下单的域在 `请求体` 里，不在查询参数** | `/api/trade/order` 用 body 的 `channel_id`（与上一条的查询参数形态**不一致**，是本项目的既有形态）。⚠️ 漏传 → 后端按 Mode A 处理 → **仓位落在大厅、钱从大厅钱包扣**，而前端可能正在展示频道行情 —— **不报任何错**。`/api/trade/close` 不用传（它从 `position_id` 反推域）。依据：`docs/08` A174 |
+| 11 | **时间一律 naive UTC** | 前端负责转本地。**审计日志的时间筛选是闭区间**（含首尾），且前端须传 `toISOString()` |
+| 12 | **金额是 JSON 数字**（不是字符串） | `Money` 类型别名，避免前端做算术时变成字符串拼接 |
+| 13 | **`liquidation` 类接口需二次密码** | `director.py` 的强平/改资金要求请求体带 `confirm_password`；**没有独立的「验证密码」接口**（那会变成离线爆破的预言机，见 `docs/08` A65） |
 
 ---
 

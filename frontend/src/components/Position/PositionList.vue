@@ -40,11 +40,33 @@
    ⚠️ 空态 / 加载态**留在滚动容器之外**：
       它们用 `h-full` 在剩余空间里垂直居中；若放进滚动容器，
       内容高度会超出容器一屏，凭空多出一条滚动条（实际没东西可滚）。
+
+   ★★ `channelId` prop 的**真实**作用（频道资金独立）
+   ------------------------------------------------------------------
+   本组件的取数（fetchPositions / closeAll）与展示（positionStore.balance、
+   positionStore.positions）全部走 store，而 store 的取数是按
+   `positionStore.scopeChannelId` 分域的。
+
+   因此这个 prop 不是“再传一遍参数”（那是重复且会分叉的真源），
+   而是**声明：本实例属于哪个钱包域**——作用有三个：
+     1) 父组件忘了调 `setScope` 时自动补上（否则会显示**大厅**的仓与余额，
+        而页面在频道里 —— 两边都有值、全都错，且不报错）；
+     2) 作为**接线自检**：与 store 当前域不一致时在控制台提醒（见下）；
+     3) 让组件能单独使用（不必依赖调用方记住一句隐形的初始化）。
+
+   ⚠️ **不传 = Mode A**（默认行为不变）：不传时本组件**不做任何声明**，
+      也不会去改 store 的域 —— Home.vue / GamePositions.vue 等旧调用点
+      因此完全不受影响。
+
+   ⚠️ 声明时机：只在 onMounted / prop 变化时设。
+      频道页在 `<script setup>` 顶部（**同步**）就设好了域，
+      所以这个补声明在正常路径下永远是个空操作；
+      一旦它真的生效了，下面的 warn 会指出来（接线错了却不报错最危险）。
 -->
 
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 
 import PositionItem from './PositionItem.vue'
 
@@ -53,10 +75,17 @@ import { formatMoney, formatPercent, formatSigned } from '@/utils/format'
 import { assessMarginRatio, riskColor, riskTextClass } from '@/utils/risk'
 import type { Position } from '@/types/model'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     /** 紧凑模式（预留给窄栏；目前不影响布局） */
     dense?: boolean
+    /**
+     * 钱包域（频道资金独立）：不传 = Mode A（**默认行为不变**）。
+     *
+     * ★ 它声明的是“本实例属于哪个钱包”，而不是“再传一遍 channel_id”——
+     *   真正的取数仍然只发生在 store 里（单一真源，见文件头长说明）。
+     */
+    channelId?: number
     /**
      * 可选的最大高度（CSS 长度）。
      *
@@ -72,10 +101,33 @@ withDefaults(
      */
     maxHeight?: string
   }>(),
-  { dense: false, maxHeight: 'none' },
+  { dense: false, maxHeight: 'none', channelId: undefined },
 )
 
 const positionStore = usePositionStore()
+
+/**
+ * 声明钱包域（仅当传了 channelId；不传时什么都不做，见文件头说明）。
+ *
+ * ⚠️ 为什么需要它：本组件的取数与展示全部走 store，
+ *    而 store 按 `scopeChannelId` 分域。若调用方忘了先 setScope，
+ *    这里会看到**大厅**的持仓与余额 —— 页面在频道里、数据是大厅的，
+ *    两边都有值、全都错，而且不报错。
+ */
+function declareScope(channelId: number | undefined): void {
+  if (channelId === undefined) return
+  if (positionStore.scopeChannelId === channelId) return
+
+  // eslint-disable-next-line no-console
+  console.warn(
+    `[position-list] 父组件未声明钱包域（当前 ${positionStore.scopeChannelId}，期望 ${channelId}）—— 已自动补上。` +
+      '频道页应在 setup 阶段同步调用 positionStore.setScope(id)。',
+  )
+  positionStore.setScope(channelId)
+}
+
+onMounted(() => declareScope(props.channelId))
+watch(() => props.channelId, (id) => declareScope(id))
 
 /**
  * 表格列宽模板。

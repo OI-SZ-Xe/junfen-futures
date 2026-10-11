@@ -2819,3 +2819,92 @@ D 常量与源码接线 · 另有**注入验证**（把修复改回旧行为 →
 
 > 测试只把**网络**换成假的（`scripts/test-stub-request-routed.ts`），
 > api 层 / store / 组件 / 路由表**全部真实** —— 因为这个 bug 的关键逻辑恰在 api 与 store 的接缝处。
+
+---
+
+## 三十三、频道资金独立（A161~A178）
+
+### 一句话
+
+Mode A（交易大厅）与频道是**两套完全并行的钱包**。
+后端已按域分开（`users.balance` / `channel_accounts.balance`），
+前端必须同样按域存与取 —— 否则就会出现「进频道下完单回大厅，发现大厅余额被改了」，
+而这类错误**不会报错**，只是数字慢慢变得没道理。
+
+### 前端怎么分域：一张表 + 一个声明
+
+| 机制 | 位置 | 作用 |
+|:--|:--|:--|
+| **余额表** | `stores/user.ts` 的 `balances: { global: 100000, '5': 50000 }` | 按域存余额；`getBalance(channelId?)` / `setBalance(amount, channelId?)` / `hasBalance()` |
+| **钱包域声明** | `stores/position.ts` 的 `scopeChannelId` + `setScope(id)` | 页面声明一次，**所有**取数（持仓/规则/全平）自动切域 |
+| **行情域声明** | `stores/game.ts` 的 `priceScopeChannelId` + `setPriceScope(id)` | 已有的机制（K 线/持仓重算用），两者必须同步 |
+
+```ts
+// 频道页（ChannelPlay.vue）在 <script setup> 同步阶段做的事
+positionStore.setScope(channelId.value)   // ← 必须同步，不能等 onMounted
+```
+
+⚠️ **为什么不能等 onMounted**：Vue 的**子组件 onMounted 先于父组件** ——
+等到父组件 onMounted 再设，子组件（PositionList / OrderPanel）会先看到**大厅**的持仓与余额。
+
+### ★★ 本批修的一个真实功能缺陷：频道页之前**没把 channel_id 传给下单面板**
+
+`ChannelPlay.vue` 渲染 `<OrderPanel :default-symbol=... />` 时漏了 `:channel-id`。
+→ 在频道页下单，请求体里没有 `channel_id` → 后端按 **Mode A** 处理 →
+**仓位落在大厅、钱从大厅钱包扣**，而页面显示的是频道行情。**不报任何错。**
+
+### 频道内**看不到**贷款入口（D1）
+
+| 位置 | 做法 |
+|:--|:--|
+| 手机底部导航 | `MobileBottomNav` 新增 `hideLoan` prop（频道页传 true → 4 个 Tab） |
+| 侧边栏贷款面板 | `v-if="!collapsed && !positionStore.isChannelWallet"` + 一条说明（不留空白） |
+| 频道页手机抽屉 | 删掉贷款抽屉 |
+
+★ 判据是**当前页面的钱包域**（`positionStore.isChannelWallet`），
+而不是“玩家是否加入了某个频道” —— 玩家可以**加入了频道而人在交易大厅**，
+那时他应该能借款（大厅钱包）。
+
+### 手动验证
+
+1. 进一个频道 → 顶部应显示 **「频道余额」**（不是大厅那个数）；侧边栏贷款面板应**消失**并提示“频道内不支持贷款”
+2. 频道内下单 → 余额减少的是**频道**余额；回交易大厅 → **大厅余额一分未变**
+3. 频道内平仓 → 保证金释放回**频道**余额（大厅仍不动）
+4. 离开频道再回来 → **频道余额保留**（不是重新发一份初始资金）
+5. 手机端（< 1024px）→ 底部导航应只有 **4 个 Tab**（没有「贷款」）
+6. 导演建频道 → 初始资金输 `2000000` → 应提示“不能超过 1,000,000”；输 `1,000,000` 可提交
+
+### 自动测试
+
+```bash
+npm run test:channel-wallet   # 60 项断言，约 15 秒，无需浏览器
+npm run test:ui               # loan + kline + tour + channel + channel-wallet 一起跑
+```
+
+八段：**A 余额表**（按域读写、大厅与频道互不影响、换账号不串账）·
+**B 按域取数**（请求真的带上了 / 没带上 `channel_id`）·
+**C 频道内下单**（请求带域 + **大厅余额一分未动**）·
+**D 频道内平仓**（释放回频道钱包）·
+**E 切回 Mode A**（余额与持仓回到大厅口径）·
+**F 切回频道**（余额仍是之前的，存档制 D4）·
+**G 频道内不显示贷款入口**（手机导航）·
+**H 侧边栏 + 排行榜接口 + 源码接线**。
+
+> ★★ **为什么必须断言“实际发出去的请求”而不是只看 store 状态**：
+> 本轮的 bug 全部是「参数没带上」这一类的。它在 store 状态上**看不出来**
+> （状态看起来完全正常），只有抓住 `calls` 才能确证。
+>
+> ★ 另有**注入验证**：把余额按域读/写改回旧行为 → 7 项变红，
+> 失败点正是被注入的行为（含 `C6 大厅余额一分未动` 变成 `49919.992`）。
+
+### 与后端的分工（对照表）
+
+| 场景 | 后端 | 前端 |
+|:--|:--|:--|
+| 进频道 | `join` 时建钱包（`initial_fund`） | `fetchMyAccount` 拉一次写入余额表 |
+| 下单/平仓 | 按 `channel_id` 路由钱包 | 请求体带 `channel_id`（**本批才补上**） |
+| 余额变动 | WS `player_update` 带 `channel_id` | 按域写余额表 |
+| 频道爆仓 | 不判去向、不写天台（A165） | 按信封 `channel_id` 归域，只弹本页的 |
+| 贷款 | 服务层直接拒（400） | **入口不显示**（D1 双保险） |
+| 频道榜 | 读 `channel_accounts.balance` | 调 `/api/channel/{id}/leaderboard` |
+| 「重新开始」 | **只清大厅**（A166） | 余额表里只重置 `global` |

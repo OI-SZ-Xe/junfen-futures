@@ -35,6 +35,22 @@
         `channel_members` 的主键是 (channel_id, user_id)，**玩家可以属于多个频道**，
         而输入邀请码页是进入第二个频道的**唯一**入口。
         若只有「返回当前频道」，这个能力就被锁死了。
+
+  ★★ 贷款面板在**频道页隐藏**（频道资金独立 / 规则 D1）
+     频道内不支持贷款（后端服务层直接拒 → 400 `LOAN_NOT_AVAILABLE_IN_CHANNEL`）。
+     而侧边栏是全局布局（频道页也带着它），所以必须在这里藏起来 ——
+     否则玩家会看到一个能填能提交、但注定被拒的借款表单。
+
+     ★ 判据用 `positionStore.isChannelWallet`（当前页面的**钱包域**），
+       而不是 `channelStore.current`（玩家是否加入了某个频道）：
+       玩家可以**加入了频道而人在交易大厅**——那时他应该能借款（大厅钱包）。
+       两者混用会把大厅的借款入口也一起藏掉（那是真功能）。
+
+     ⚠️ 顺带把「账户余额」（下方那块）也保留：它读的是 `userStore.balance`
+       （大厅钱包）。在频道页显示大厅余额会不会误导？
+       不会 —— 它的标题写的就是“账户余额”（大厅账户），
+       而频道余额在频道页顶部有自己的位置（标注“频道余额”）。
+       两者同时可见、各自带标签，比藏一个反而更清楚。
 -->
 
 <script setup lang="ts">
@@ -429,9 +445,27 @@ watch(
       </div>
     </div>
 
-    <!-- ================= 贷款面板 ================= -->
-    <div v-if="!collapsed" class="scrollbar-thin min-h-0 flex-1 overflow-y-auto p-1.5 pt-2">
+    <!-- ================= 贷款面板（频道页隐藏，见文件头说明） ================= -->
+    <div
+      v-if="!collapsed && !positionStore.isChannelWallet"
+      class="scrollbar-thin min-h-0 flex-1 overflow-y-auto p-1.5 pt-2"
+    >
       <LoanPanel />
+    </div>
+
+    <!--
+      频道页的占位：贷款面板被隐藏后，这里只剩一条说明 ——
+      比“整块空白”好，玩家能看出“不是坏了，是这里没有贷款”。
+    -->
+    <div v-else-if="!collapsed" class="min-h-0 flex-1 p-1.5 pt-2">
+      <div class="rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5">
+        <div class="text-[10px] leading-relaxed text-text-secondary">
+          频道内不支持贷款
+        </div>
+        <div class="mt-0.5 text-[10px] leading-relaxed text-text-disabled">
+          回交易大厅即可借款（两个账户的钱是分开的）。
+        </div>
+      </div>
     </div>
 
     <!-- ================= 收起/展开 ================= -->

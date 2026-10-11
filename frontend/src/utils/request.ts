@@ -109,6 +109,23 @@ export const ERROR_CODES = {
   CHANNEL_NOT_FOUND: 'CHANNEL_NOT_FOUND',
   CHANNEL_JOIN_FAILED: 'CHANNEL_JOIN_FAILED',
   CHANNEL_KICKED: 'CHANNEL_KICKED',
+  /**
+   * 频道钱包不存在（数据不一致）。
+   *
+   * ★ 与 CHANNEL_NOT_FOUND 区分开：那个是「频道/邀请码不存在」，
+   *   这个是你**已在频道里、但钱包行丢了**（迁移/清库/手工删表的事）。
+   *   两者的排查方向完全不同，提示文案也必须不同。
+   */
+  CHANNEL_ACCOUNT_NOT_FOUND: 'CHANNEL_ACCOUNT_NOT_FOUND',
+  /**
+   * 频道内不支持贷款（用户拍板规则 D1）。
+   *
+   * ★ 后端在**服务层**直接拒（borrow / repay / status 三个入口都拒），
+   *   前端也会在频道页把贷款入口藏起来（双保险：前端不展示 + 后端不执行）。
+   *   仍保留这个码，是因为“入口藏起来”不能应对所有路径
+   *   （比如手输 URL、旧页面缓存、将来新增的入口）。
+   */
+  LOAN_NOT_AVAILABLE_IN_CHANNEL: 'LOAN_NOT_AVAILABLE_IN_CHANNEL',
   /** 导演申请不存在（超管后台审批时可能已被其他管理员处理） */
   DIRECTOR_APPLICATION_NOT_FOUND: 'DIRECTOR_APPLICATION_NOT_FOUND',
   /**

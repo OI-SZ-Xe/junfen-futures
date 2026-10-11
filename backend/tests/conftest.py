@@ -47,7 +47,7 @@ from app.core.database import Base  # noqa: E402
 from app.core.sqlite_compat import register_sqlite_type_hooks  # noqa: E402
 from app.models.achievement import Achievement, UserAchievement  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
-from app.models.channel import Channel, ChannelMember  # noqa: E402
+from app.models.channel import Channel, ChannelAccount, ChannelMember  # noqa: E402
 from app.models.director_application import DirectorApplication  # noqa: E402
 from app.models.director_log import DirectorLog  # noqa: E402
 from app.models.loan import Loan  # noqa: E402
@@ -88,6 +88,12 @@ SQLITE_TABLES = [
     DirectorLog.__table__,
     Channel.__table__,
     ChannelMember.__table__,
+    # ★ 频道钱包（channel_accounts）——「频道资金独立」改造新增的表。
+    #   不加它的话，任何走 wallet.get_balance/add_balance 的测试
+    #   在频道域下都会报 `no such table: channel_accounts`。
+    #   ⚠️ 这张表在**所有**频道交易/巡检路径上都会被访问（交易、强平、分红），
+    #      因此它不是“某个测试专用”，而是与 Channel 同级的必需品。
+    ChannelAccount.__table__,
     News.__table__,
     # 导演申请与审批历史（api/admin.py 的申请 / 审批 / 列表接口都要读它）
     DirectorApplication.__table__,

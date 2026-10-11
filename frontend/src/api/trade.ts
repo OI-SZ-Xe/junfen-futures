@@ -83,10 +83,26 @@ export function closePosition(positionId: number, quantity?: number): Promise<Cl
   return request.post<CloseResult>('/trade/close', body, { _silent: true })
 }
 
-/** 一键全平（无持仓时后端返回空列表，不是错误）。 */
-export function closeAllPositions(): Promise<CloseAllResult> {
-  // 后端此接口**不需要请求体**，因此传 undefined
-  return request.post<CloseAllResult>('/trade/close-all', undefined, { _silent: true })
+/** 一键全平（无持仓时后端返回空列表，不是错误）。
+ *
+ * :param options.channelId 钱包域：不传 = Mode A（**只平大厅仓位**）；
+ *   传频道 ID → 只平该频道的仓。
+ *
+ * ★★ 为什么必须带域：后端改造后，“全平”只作用于一个钱包域。
+ *   不传而人在频道里 → 点了“全部平仓”却只平了大厅的仓（而频道页显示的是频道仓），
+ *   玩家会以为按钮坏了。
+ */
+export function closeAllPositions(options?: {
+  channelId?: number | null
+}): Promise<CloseAllResult> {
+  // 后端此接口**不需要请求体**，域通过查询参数传递
+  const params: Record<string, unknown> = {}
+  if (typeof options?.channelId === 'number') params.channel_id = options.channelId
+
+  return request.post<CloseAllResult>('/trade/close-all', undefined, {
+    _silent: true,
+    params,
+  })
 }
 
 // ===========================================================================
@@ -112,8 +128,13 @@ export function getTrades(query?: SymbolFilterQuery): Promise<Page<Trade>> {
  * 下单面板在「挂载时」「成功下单后」「平仓后」都应重新拉一次 ——
  * 因为这些动作都会改变纯资金，而**纯资金决定杠杆上限**。
  */
-export function getRules(): Promise<TradeRules> {
-  return request.get<TradeRules>('/trade/rules', undefined, { _silent: true })
+export function getRules(options?: {
+  channelId?: number | null
+}): Promise<TradeRules> {
+  const params: Record<string, unknown> = {}
+  if (typeof options?.channelId === 'number') params.channel_id = options.channelId
+
+  return request.get<TradeRules>('/trade/rules', params, { _silent: true })
 }
 
 // ===========================================================================

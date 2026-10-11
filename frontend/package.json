@@ -22,7 +22,8 @@
     "test:loan": "node scripts/run-test-loan-form.mjs",
     "test:tour": "node scripts/run-test-tour-replay.mjs",
     "test:channel": "node scripts/run-test-channel-reentry.mjs",
-    "test:ui": "npm run test:loan && npm run test:kline && npm run test:tour && npm run test:channel"
+    "test:channel-wallet": "node scripts/run-test-channel-wallet.mjs",
+    "test:ui": "npm run test:loan && npm run test:kline && npm run test:tour && npm run test:channel && npm run test:channel-wallet"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

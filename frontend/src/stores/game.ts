@@ -395,13 +395,28 @@ let clientEpoch = 0
   }
 
   function handlePlayerUpdate(data: WsPlayerUpdateData): void {
-    // 直接调 user store 的 patchProfile（而不是整份替换）：
+    // 直接调 user store 的余额入口（而不是整份替换）：
     // player_update 只携带 balance，重建整个 profile 会让顶栏昵称等字段闪烁。
     // 注意这里无法用 `const s = useUserStore()` 在模块顶层获取 ——
     // store 只能在 pinia 安装后创建，因此在函数内部取（此时一定已安装）。
     const userStore = useUserStore()
+
+    /**
+     * ★★ 按**钱包域**写入（频道资金独立）—— 这是本函数最关键的一行。
+     *
+     * 后端在频道 WS 的 player_update 里会带 `channel_id`；
+     * Mode A 的全局 WS 不带（所以是 undefined → 当作大厅）。
+     *
+     * 旧写法（`patchProfile({balance})`）恒写大厅 —— 于是：
+     *   玩家在频道里下单 → 频道 WS 推来“频道余额 49,919” →
+     *   这一行把它当成**大厅余额**写进了 user store →
+     *   顶栏（读大厅）显示 49,919，而回大厅一刷新又变回 10 万（“钱怎么自己回来了”）。
+     *
+     * ⚠️ `?? null` 把 undefined / null 归一为「大厅」：
+     *   Mode A 与频道的信封差异就在这里，不归一会导致两边读到不同的键。
+     */
     if (data && typeof data.balance === 'number') {
-      userStore.patchProfile({ balance: data.balance })
+      userStore.setBalance(data.balance, data.channel_id ?? null)
     }
   }
 
