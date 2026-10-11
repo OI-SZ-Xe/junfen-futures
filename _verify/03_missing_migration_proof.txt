@@ -1,0 +1,18 @@
+$ python _verify_missing_migration.py   （注入：临时移走迁移）
+
+迁移在位时 positions 列数：13
+  ✅ 迁移在位 → 新列存在
+
+已把迁移临时改名为 20261010_0900_a145b1c9d7e2_add_position_maintenance_margin_rate.py.bak（模拟“没生成迁移”）
+迁移缺失时 positions 列数：12（alembic exit=0）
+  ✅ 迁移缺失 → 新列确实不存在（复现事故）
+  ✅ 两条路径出现漂移：模型多 {'maintenance_margin_rate'}，迁移多 set()
+
+  → 也就是说：tests/test_migration.py::test_same_columns 与
+     test_no_pending_autogenerate_diff 会**当场变红**。
+
+  ✅ 迁移文件已恢复原位（20261010_0900_a145b1c9d7e2_add_position_maintenance_margin_rate.py）
+
+==========================================================================================
+结论：4/4 项通过
+==========================================================================================

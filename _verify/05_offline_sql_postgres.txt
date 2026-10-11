@@ -1,0 +1,17 @@
+$ ALEMBIC_DATABASE_URL=postgresql+asyncpg://... alembic upgrade c82a652c8311:head --sql
+
+BEGIN;
+
+-- Running upgrade c82a652c8311 -> a145b1c9d7e2
+
+[a145] 离线模式（--sql）：无法反射数据库，按“列不存在”生成 ADD COLUMN。若目标库已有该列，请手工删除生成的 ADD COLUMN 后再执行。
+ALTER TABLE positions ADD COLUMN maintenance_margin_rate NUMERIC(8, 6);
+
+COMMENT ON COLUMN positions.maintenance_margin_rate IS '开仓时锁定的维持保证金率（爆仓线）；NULL=改制前旧持仓，按 0.5%';
+
+UPDATE positions SET maintenance_margin_rate = 0.005 WHERE maintenance_margin_rate IS NULL;
+
+UPDATE alembic_version SET version_num='a145b1c9d7e2' WHERE alembic_version.version_num = 'c82a652c8311';
+
+COMMIT;
+

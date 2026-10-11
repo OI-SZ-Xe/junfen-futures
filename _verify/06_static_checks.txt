@@ -1,0 +1,5 @@
+$ python -m py_compile <迁移 + 4 个验证脚本>
+（无输出 = exit 0）
+
+$ python -m pyflakes alembic app tests scripts <4 个验证脚本>
+（无输出 = exit 0）

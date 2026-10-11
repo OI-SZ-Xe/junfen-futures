@@ -1,0 +1,50 @@
+$ python _verify_backfill_sql.py   （类型感知：asyncpg 方言编译 + 全仓扫描）
+
+
+============================================================================================
+A · 复现缺陷机制：字符串参数 → `$1::VARCHAR`（SQLite 下不会报错）
+============================================================================================
+    旧写法编译：UPDATE positions SET maintenance_margin_rate = $1::VARCHAR WHERE maintenance_margin_rate IS NULL
+    参数：{'rate': '0.005'}
+  ✅ 旧写法确实被推断成 VARCHAR（= 生产报错的 SQL）
+  ✅ 旧写法传进去的是 Python str（驱动按此推断类型） — {'rate': '0.005'}
+    方案 B 编译：UPDATE positions SET maintenance_margin_rate = $1::NUMERIC(8, 6) WHERE maintenance_margin_rate IS NULL
+  ✅ 方案 B（显式 Numeric 类型）会带 ::NUMERIC(8, 6)
+
+============================================================================================
+B · 真实迁移文件里的回填语句：必须无参数绑定、且是裸数字
+============================================================================================
+  ✅ 迁移文件存在（20261010_0900_a145b1c9d7e2_add_position_maintenance_margin_rate.py）
+    _backfill_sql() 返回：UPDATE positions SET maintenance_margin_rate = 0.005 WHERE maintenance_margin_rate IS NULL
+  ✅ 回填 SQL 里是**裸数字字面量** 0.005（不是 '0.005'、也不是 :rate）
+  ✅ 回填 SQL 里**没有**任何占位符
+  ✅ 回填 SQL 里**没有**引号（引号会被当成文本类型）
+    asyncpg 编译：UPDATE positions SET maintenance_margin_rate = 0.005 WHERE maintenance_margin_rate IS NULL
+    参数：（无）
+  ✅ 编译后**没有任何绑定参数**（不存在类型推断环节） — {}
+  ✅ 编译后不含 VARCHAR
+  ✅ 编译后不含 $1 占位符
+
+============================================================================================
+C · 全仓扫描：迁移不得再有「op.execute + 字符串参数」
+============================================================================================
+  ✅ 全仓迁移里没有「op.execute 传参数」的写法（已剥 docstring/注释）
+  ✅ 没有把**字符串**绑给参数（str → VARCHAR 的根源）
+  ✅ 该迁移里 op.execute 恰好 1 处（实际 1）
+  ✅ op.execute 的参数是 _backfill_sql() — _backfill_sql())
+
+============================================================================================
+D · `alembic upgrade --sql` 离线 SQL（PostgreSQL 方言）里的 UPDATE 行
+============================================================================================
+    生成的 UPDATE 行：
+      UPDATE positions SET maintenance_margin_rate = 0.005 WHERE maintenance_margin_rate IS NULL;
+  ✅ 离线 SQL 生成成功（exit 0）
+  ✅ 离线 SQL 里包含 UPDATE positions 语句
+  ✅ UPDATE 用的是裸数字 0.005
+  ✅ UPDATE 里没有占位符
+  ✅ UPDATE 里没有 VARCHAR
+  ✅ 离线 SQL 里加列语句是就地 ALTER + NUMERIC(8, 6)
+
+============================================================================================
+结论：20/20 项通过
+============================================================================================
