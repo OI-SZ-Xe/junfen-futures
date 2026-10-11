@@ -2154,6 +2154,11 @@ npm run check:css   # CSS 变量守卫
   ⚠️ 空历史要返回**同一个**空数组实例（不要 `return []`）；聚合结果要缓存。
 - **`fitContent()` 只在换品种/周期时调**，不要放在“任何数据变化”里：
   刷新历史（接口晚到、手动点刷新）不该吃掉玩家的拖动/缩放位置。
+- **规则参数若会影响「已存在的数据」，就必须随数据存下来**（`docs/09` **S13**）：
+  本项目：爆仓门槛 `maintenance_margin_rate` 在**开仓时锁定**在持仓行上，
+  强平时只读那一列，**绝不按当前规则现算**。
+  ⚠️ 现算的后果：规则一调，老持仓当场从“安全”变“已被击穿”（测试全绿、零警告）。
+  ⚠️ 回退语义要指向“当时的值”（NULL = 改制前 0.5%），不是“今天的值”。
 - **「不在数据范围」≠「光标离开图表」**（`docs/09` **S11**）：
   十字光标落在留白处会给出 `point` 有值、`time === undefined`；
   只有 `point` 缺失（真离开）才清除悬浮界面。
@@ -2512,6 +2517,154 @@ __KLINE_DEBUG__.report()
 | 图例保留 `pointer-events-none` | 否则鼠标滑到图例上时图表收不到 mousemove → **十字光标卡住** |
 | 图例带 `data-kline-legend` | 诊断锚点：一句话分开「状态没更新」与「CSS 隐藏」 |
 | 取值保留三条来源的兜底 | 单点依赖库的 `seriesData` 时，一旦它静默失败，图例**永远不出现且不报错** |
+
+---
+
+---
+
+## 二十九、维持保证金率按杠杆分档（门槛越低 = 越宽松）
+
+> 门槛从「全系统固定 0.5%」改成「按开仓时的杠杆分档，并锁定在持仓上」。
+
+### 0. ★ 先记牢判定方向（这里做反过，别再反）
+
+强平条件是 `ratio ≤ 门槛`，而 `ratio = (可用资金 + 浮盈) ÷ 占用保证金`。
+**门槛越低 → 触发越晚 → 越宽松。**
+
+| 杠杆 | 门槛 | 1 倍最多可占用的资金 |
+|:--|:--|:--|
+| 0x（归一到 1 倍）· 1~10 倍 | **0.10%** | 99.8999% |
+| 11~100 倍 | **0.25%** | 单笔 ≈ 99.26% |
+| 101~1000 倍 | **0.50%** | 单笔 ≈ 94.79% |
+
+方案沿革（**当前生效的是方案 A**）：
+固定 0.5% → 方案 B（低杠杆 1.00%，**更严**，已废）→ **方案 A（低杠杆 0.10%，更宽松）**。
+
+### 1. 分档表（真源在后端）
+
+- 边界**含端点**：10 倍 → 0.10%；11 倍 → 0.25%
+- **0 倍归一到 1 倍**（与保证金计算用同一个 `effective_leverage`）
+- 真源：`GET /api/trade/rules` 的 `maintenance_margins`（`max_leverage: null` = 该杠杆及以上）
+
+### 2. ★ 门槛是**逐笔**的，不是全局的
+
+`positions.maintenance_margin_rate` 在**开仓那一刻**按杠杆锁定：
+
+- 新开的 1 倍仓 → 0.10%；新开的 500 倍仓 → 0.50%；
+- **改制前 / 上一轮开的旧仓**（该列为 `null` 或已锁定更严的值）→ **保持它自己的值**
+  （「已有持仓不因新规则变化」—— 本次把低杠杆从 1.00% 调到 0.10% 也**不会**动老仓）。
+
+前端**不要**再用单一的 `maintenanceMargin` 给持仓着色：
+
+```ts
+positionStore.maintenanceMarginFor(leverage)      // 某个杠杆的门槛
+positionStore.marginForPosition(position)         // 某笔持仓的门槛（推荐给逐行用）
+positionStore.accountMaintenanceMargin            // 账户级 = 各持仓门槛的 max
+```
+
+> `accountMaintenanceMargin` 取 **max**：后端账户级判定是「**任意一笔**自身门槛被击穿」，
+> 而 `ratio ≤ 门槛_i` 对某个 i 成立 ⇔ `ratio ≤ max(门槛_i)` —— 所以它与后端条件**逐字等价**。
+
+`maintenanceMargin`（0.5%）保留但语义是「**高杠杆档 / 改制前旧口径**」，只用于旧持仓回退。
+
+### 3. 手动验证
+
+1. `cd backend && alembic upgrade head`。
+2. 开一单 **1 倍** → `/game/positions` 该行显示「保证金率 ≤ **0.10%**」。
+3. 开一单 **500 倍** → 该行显示「≤ **0.50%**」→ 同屏两行门槛不同是**正确**的。
+4. 下单面板：0x（全额）+ 手数填到占用 **99.9% 以上** → 提示
+   「该单会占用 9x.x% 的可用资金，风险极高。建议手数减至 X 以内」→ 按建议手数再下 → **成功**。
+   ⚠️ 填 99.5% **不会**被拦（方案 A 放宽了低杠杆）—— 这与方案 B 下的表现相反。
+5. 旧仓保护：库里的旧持仓（`maintenance_margin_rate IS NULL` → 0.5%）
+   在 `ratio = 0.3%` 时**应当**被判击穿（按它自己的旧门槛），
+   而同 ratio 的新仓（0.10%）不应被击穿。
+
+### 4. 别改坏的地方
+
+| 位置 | 为什么 |
+|:--|:--|
+| `_validate_tiers()` 的方向断言 | 必须断言「门槛随杠杆**单调不降**」；写反了系统不报错，只是低杠杆玩家被提前爆掉 |
+| `marginForPosition()` 优先读 `maintenance_margin_rate` | 用全局值会把 1 倍持仓显示成“离爆仓很近”（真实门槛 0.10%，差 5 倍） |
+| `accountMaintenanceMargin` 用 **max** | 与后端“任意一笔被击穿”等价 |
+| 前端分档表只作为**回退**（`constants.MAINTENANCE_MARGIN_TIERS`） | 真源是后端下发；两边都写是为“后端未升级”时不静默算错 |
+
+### 5. 自动化
+
+```bash
+cd backend
+python -m pytest tests/test_maintenance_margin_tiers.py -q    # 7 组
+```
+
+---
+
+## 三十、数字输入框：为什么手打金额「点了没反应」
+
+> **症状**：贷款弹窗里手打 `100000` 点「借款」→ 没提示、没 loading、**没请求**；
+> 而点「借满」填 200000 却正常。
+
+### 1. 根因
+
+`@vue/runtime-dom` 的 `vModelText` 对 `<input type="number">` **会自动把值转成 number**：
+
+```js
+const castToNumber = number || (vnode.props && vnode.props.type === 'number')
+if (castToNumber) domValue = looseToNumber(domValue)   // ← 手打后 x 变成 number
+```
+
+而业务代码写着 `x.value.trim()` → **TypeError**。
+异常抛在 computed / watcher / 点击处理器里 → Vue 只打一条 warn，**界面毫无反应**。
+快捷按钮写的是 `String(...)`，所以只有它们是好的 —— 于是形成
+**「点按钮能用、手打不行」**这种极难发现的组合。
+
+> TypeScript 拦不住（`ref('')` 让 `.trim()` 类型合法）—— 见 `docs/09` **S14**。
+
+### 2. 三条规矩（写新表单时必须遵守）
+
+```ts
+import { parseNumberInput, parsePositiveNumber, isBlankInput } from '@/utils/numberInput'
+
+// ✅ 取值
+const amount = computed(() => parsePositiveNumber(borrowInput.value))
+
+// ✅ 判空（不要写 `x.value === ''`：手打后它是 number，比较永远为 false）
+if (isBlankInput(priceInput.value)) { ... }
+
+// ✅ ref 类型说真话
+const borrowInput = ref<NumberInputValue>('')
+```
+
+1. **取值只走 `parseNumberInput` / `parsePositiveNumber`** —— 同时接受 string 与 number，
+   并顺带处理全角数字与千分位逗号（`"100,000"` 走 `parseFloat` 会被截成 **100**！）。
+2. **判空用 `isBlankInput`**，不要与 `''` 做严格相等。
+3. **ref 类型标成 `NumberInputValue`**，并在声明处写明「手打后是 number」。
+
+### 3. 构建期守卫
+
+```bash
+npm run check:number-input     # 已并入 npm run build
+```
+
+它扫描「`v-model` 绑到 `type="number"` 的变量」，若被施以 `trim/split/startsWith/...`
+或与 `''` 严格相等 → **构建失败**并给出位置与解法。
+
+> ⚠️ **已知边界**：只抓**直接**写法（`qty.value.trim()`）；
+> 「把值传给别的函数、由那个函数调字符串方法」的**间接**写法抓不住 —— 那由组件级测试兜底。
+
+### 4. 组件级测试（真的挂组件、真的点按钮）
+
+```bash
+npm run test:loan     # 46 项：填值 → 点「借款」→ 断言请求发没发 / 提示有没有
+npm run test:ui       # loan + kline
+```
+
+覆盖：非满额必须发请求、满额弹二次确认、取消不发、非法输入不发但**必须提示**、
+**后端 400 / 网络异常必须显示错误**、超上限、已有贷款隐藏借款区、
+还款路径同样不静默。
+
+**实现方式**（不引入任何新依赖）：`scripts/dom-shim.mjs`（极简 DOM）+ esbuild/SFC 打包
++ 三处替身（`@/api/loan`、`element-plus`、`@/utils/request`）；
+**组件、store、Pinia、Vue 运行时全是真的**。
+⚠️ 顺序关键：**先装 DOM，再 import Vue**（`@vue/runtime-dom` 在模块初始化时抓 `document`）。
 
 ---
 

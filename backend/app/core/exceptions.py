@@ -304,14 +304,18 @@ class LiquidationImminentError(AppException):
     """开仓后保证金率会低于强平线（一开仓就会被强平）。
 
     ★ 为什么需要这条校验（它防的是一笔**必然的亏损**）：
-      高杆杆 + 手填接近满仓时，**开仓手续费本身**就能把钱花到门槛以下：
+      高价杆 + 手填接近满仓时，**开仓手续费本身**就能把钱花到门槛以下：
         fee = 名义 × 0.01% = 保证金 × 杆杆 × 0.01%
-      而维持保证金门槛只有 保证金 × 0.5% —— 100 倍时 fee 已达保证金的 1%，
+      而维持保证金门槛只有保证金的 0.5%~1.0% —— 100 倍时 fee 已达保证金的 1%，
       **单是手续费就超过了门槛**。
       不拦的话：下单成功（201）→ 余额扣对 → 持仓建对 →
       **500ms 后的下一个 tick 就被强平**，玩家白交两次手续费（开+平）。
       全程不报错，玩家只会觉得“这游戏莫名其妙吃我钱”——
       而现实期货里这种单也不该被接受。
+
+    ★ 门槛按**该笔的杠杆**分档（1~10 倍 0.10% / 11~100 倍 0.25% /
+      101~1000 倍 0.50%），与真正强平时用的是同一个值。
+      门槛越低 = 触发越晚 = 越宽松（判定是 ratio ≤ 门槛）。
 
     ⚠️ 与 InsufficientMarginError 的区别见 ErrorCode 处的注释。
     """
@@ -327,13 +331,25 @@ class LiquidationImminentError(AppException):
         margin_ratio_after: Optional[float] = None,
         maintenance_margin: Optional[float] = None,
         max_quantity: Optional[float] = None,
+        used_ratio: Optional[float] = None,
+        leverage: Optional[int] = None,
     ) -> None:
+        """
+        :param margin_ratio_after: 开仓后的预估保证金率（**风控口径**，保留向后兼容）
+        :param maintenance_margin: 该笔杠杆对应的维持保证金门槛
+        :param max_quantity:       建议的安全手数（可能为 None）
+        :param used_ratio:         本单占用“下单前可用资金”的比例（= 金额+手续费 ÷ 可用资金）
+                                   —— 新文案的主线数字；旧前端不认识它也不会出问题
+        :param leverage:           归一化后的有效杠杆（0 → 1），供前端展示与诊断
+        """
         super().__init__(
             message,
             detail={
                 "margin_ratio_after": margin_ratio_after,
                 "maintenance_margin": maintenance_margin,
                 "max_quantity": max_quantity,
+                "used_ratio": used_ratio,
+                "leverage": leverage,
             },
         )
 

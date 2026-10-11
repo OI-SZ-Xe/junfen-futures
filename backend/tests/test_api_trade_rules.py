@@ -97,6 +97,11 @@ class TestBasics:
             "leverage_tiers",
             "fee_rate",
             "maintenance_margin",
+            # ★ A145 新增：维持保证金率分档表（低 → 高）。
+            #   本断言用的是 set(body.keys()) == expected（精确集合），
+            #   所以新增字段必须同步加到这里 —— 否则接口一变就红。
+            #   这是**故意的**：契约变更必须显式可见，不能静默多出一个字段。
+            "maintenance_margins",
             "min_quantity",
             "limit_order_ttl_s",
             "zero_leverage_effective",

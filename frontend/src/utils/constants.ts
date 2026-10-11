@@ -21,7 +21,7 @@
 
 import type { EventType, SymbolInfo } from '@/types/model'
 import { STORAGE_KEYS, getRaw, setRaw } from '@/utils/storage'
-import type { ApiSymbol } from '@/types/api'
+import type { ApiSymbol, MaintenanceMarginTier } from '@/types/api'
 import { fetchSymbols } from '@/api/symbol'
 
 // ===========================================================================
@@ -280,7 +280,54 @@ export const MAX_LEVERAGE = 1000
 /** 最小下单手数（1 手 = 1 币；大于 1 手允许小数） */
 export const MIN_QUANTITY = 1
 
-/** 爆仓线：保证金率 ≤ 0.5%（前端用于把 0.5% 显示成「危险」） */
+/**
+ * 维持保证金率（爆仓线）分档的**前端回退表**。
+ *
+ * 【为什么前端还要写一份】
+ *   真源是后端 `/api/trade/rules` 的 `maintenance_margins`，正常路径一律用它。
+ *   但该字段是新增的：若前端先上线、后端还没部署，为它写 `?? 0.005` 会让门槛静默取错
+ *   （玩家看到“还没到爆仓线”而实际已被击穿，或反之）。
+ *   因此回退到本表（与后端默认配置逐项一致）比回退到单个数字安全得多。
+ *
+ * ★★ 方向：方案 A（低杠杆更宽松）—— 门槛越低 = 触发越晚 = 越宽松。
+ *   ⚠️ 不要“因为低杠杆就该更严格”而把低档调大：那会把低杠杆变得**更严**。
+ *
+ * ⚠️ 改后端默认值时，这里要同步改（backend/app/core/config.py 的
+ *    MAINTENANCE_MARGIN_LOW / _MID / MAINTENANCE_MARGIN）。
+ */
+export const MAINTENANCE_MARGIN_TIERS: readonly MaintenanceMarginTier[] = [
+  { min_leverage: 1, max_leverage: 10, rate: 0.001 },
+  { min_leverage: 11, max_leverage: 100, rate: 0.0025 },
+  { min_leverage: 101, max_leverage: null, rate: 0.005 },
+] as const
+
+/**
+ * 按杠杆取维持保证金率（爆仓线）；杠杆 0 视为 1 倍。
+ *
+ * ★ 必须与后端 services.position.maintenance_margin_for_leverage 同口径：
+ *   · 0 → 1 倍（“不加杠杆”的风险特征等同 1 倍）
+ *   · 边界含端点：10 倍 → 0.10%，11 倍 → 0.25%
+ *
+ * :param tiers 后端下发的分档表；不传（或为空）则用常量回退表
+ */
+export function maintenanceMarginFor(
+  leverage: number,
+  tiers?: readonly MaintenanceMarginTier[] | null,
+): number {
+  const table = tiers && tiers.length > 0 ? tiers : MAINTENANCE_MARGIN_TIERS
+  // 0 → 1（与后端 effective_leverage 一致）；负数/NaN 一概按 1 倍（保守）
+  const eff = Number.isFinite(leverage) && leverage > 0 ? leverage : 1
+  for (const tier of table) {
+    if (eff >= tier.min_leverage && (tier.max_leverage === null || eff <= tier.max_leverage)) {
+      return tier.rate
+    }
+  }
+  // 表里没匹配到（配置异常）：用最后一档，绝不返回 0（那会让一切都被判为爆仓）
+  const last = table[table.length - 1]
+  return last ? last.rate : MAINTENANCE_MARGIN
+}
+
+/** 爆仓线：保证金率 ≤ 0.5%（**高杠杆档 / 改制前旧口径**） */
 export const MAINTENANCE_MARGIN = 0.005
 
 /** 限价单有效期（3 分钟），用于倒计时展示 */

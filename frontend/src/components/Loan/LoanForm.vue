@@ -35,6 +35,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import { useLoanStore, useUserStore } from '@/stores'
 import { formatCountdown, formatMoney, formatPercent } from '@/utils/format'
+import { parsePositiveNumber, type NumberInputValue } from '@/utils/numberInput'
 
 const props = withDefaults(
   defineProps<{
@@ -69,10 +70,21 @@ const cardPadding = computed(() => (isLarge.value ? 'p-5' : 'p-4'))
 // ===========================================================================
 // 表单状态
 // ===========================================================================
-/** 借款金额（字符串：允许输入过程中的中间态，如 "1" 或 ""） */
-const borrowInput = ref('')
-/** 还款金额 */
-const repayInput = ref('')
+/**
+ * 借款金额。
+ *
+ * ★★ 为什么类型是 `string | number` 而不是 `string`（这是一个真实缺陷的根源）
+ *   `<input type="number">` 上的 `v-model` 会被 Vue **自动转成 number**
+ *   （见 utils/numberInput.ts 文件头的源码引用）。所以：
+ *     · 快捷按钮赋值 `String(x)` → ref 是 string
+ *     · 用户**手打**一个数            → ref 变成 number
+ *   把类型写成 `ref('')`（string）会让 TS 认为 `.trim()` 合法，
+ *   而用户手打时运行期直接抛 TypeError —— 表现在界面上就是「点了没反应」。
+ *   ⚠️ 因此：取值一律走 `parseNumberInput()`，不要对这个 ref 用字符串方法。
+ */
+const borrowInput = ref<NumberInputValue>('')
+/** 还款金额（类型与注意点同上） */
+const repayInput = ref<NumberInputValue>('')
 
 /** 借款/还款的即时校验提示 */
 const borrowHint = ref<string | null>(null)
@@ -131,12 +143,19 @@ const largeWarning = computed(() => {
 // ===========================================================================
 // 工具
 // ===========================================================================
-/** 解析金额输入（非数字或非正数返回 null，避免把空字符串当成 0） */
-function parseAmount(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  const value = Number.parseFloat(trimmed)
-  if (!Number.isFinite(value) || value <= 0) return null
+/**
+ * 解析金额输入（统一入口，**同时接受 string 与 number**）。
+ *
+ * ★★ 为什么不能自己写 `raw.trim()`：
+ *   `<input type="number">` 的 v-model 会把值转成 number（见 ref 声明处的说明），
+ *   对 number 调 `.trim()` 会抛 TypeError，而这个异常发生在 computed / watcher /
+ *   点击处理器里 —— Vue 只打一条 warn，**界面完全没有反应**：
+ *   没有错误提示、没有 loading、没有请求。本项目实测踩到过（借款/下单/导演改价三处）。
+ *   统一用 parseNumberInput() 后，两种类型都能正确解析，
+ *   并且它会把 "100,000" 这类千分位写法也正确当成 100000（而不是被截成 100）。
+ */
+function parseAmount(raw: unknown): number | null {
+  const value = parsePositiveNumber(raw)
   return value
 }
 
@@ -162,22 +181,34 @@ function validateBorrow(): string | null {
 }
 
 async function handleBorrow(): Promise<void> {
-  const problem = validateBorrow()
-  if (problem) {
-    borrowHint.value = problem
-    ElMessage.warning(problem)
-    return
-  }
-  borrowHint.value = null
+  // ★★ 整段包 try/catch：**不允许静默失败**
+  //   之前这里没有保护 —— 一旦校验或解析抛出异常（本项目真实发生过：
+  //   `raw.trim is not a function`），Vue 只会吞掉异常并打一条 warn，
+  //   玩家看到的是「点了没反应」：没提示、没 loading、没请求。
+  //   现在任何意外都会变成一条可见的错误提示。
+  try {
+    const problem = validateBorrow()
+    if (problem) {
+      borrowHint.value = problem
+      ElMessage.warning(problem)
+      return
+    }
+    borrowHint.value = null
 
-  const amount = borrowAmount.value
-  if (amount === null) return
+    const amount = borrowAmount.value
+    if (amount === null) {
+      // 走到这里说明校验与实际取值不一致 —— 也必须说话，不能默默 return
+      const fallback = '请输入有效的借款金额'
+      borrowHint.value = fallback
+      ElMessage.warning(fallback)
+      return
+    }
 
-  // 大额借款必须二次确认：它带 1 小时强制还清的压力，逾期直接强平。
-  // 直接借出去而不提醒，玩家往往到被强平那一刻才知道有这条规则。
-  if (borrowIsLarge.value) {
-    try {
-      await ElMessageBox.confirm(
+    // 大额借款必须二次确认：它带 1 小时强制还清的压力，逾期直接强平。
+    // 直接借出去而不提醒，玩家往往到被强平那一刻才知道有这条规则。
+    if (borrowIsLarge.value) {
+      try {
+        await ElMessageBox.confirm(
         `借款 ${money(amount)}（大额）\n\n${largeWarning.value}\n\n确认借款？`,
         '大额借款提醒',
         {
@@ -194,18 +225,28 @@ async function handleBorrow(): Promise<void> {
     }
   }
 
-  const result = await loanStore.borrow(amount)
-  if (!result) {
-    borrowHint.value = loanStore.lastError
-    ElMessage.error(loanStore.lastError ?? '借款失败')
-    return
-  }
+    const result = await loanStore.borrow(amount)
+    if (!result) {
+      // ★ store 失败时必须给出**非空**文案：`?? '借款失败'` 兼容 lastError 为 null 的情况
+      const message = loanStore.lastError ?? '借款失败，请稍后重试'
+      borrowHint.value = message
+      ElMessage.error(message)
+      return
+    }
 
-  ElMessage.success(`已借入 ${money(amount)}`)
-  borrowInput.value = ''
-  // 借到钱后预填还款额（玩家多半会想立刻规划怎么还）
-  repayInput.value = String(result.total_debt ?? result.principal ?? '')
-  emit('done', 'borrow')
+    ElMessage.success(`已借入 ${money(amount)}`)
+    borrowInput.value = ''
+    // 借到钱后预填还款额（玩家多半会想立刻规划怎么还）
+    repayInput.value = String(result.total_debt ?? result.principal ?? '')
+    emit('done', 'borrow')
+  } catch (error) {
+    // 意外异常：仍旧要把原因告诉用户，并把细节留在控制台供排查
+    // eslint-disable-next-line no-console
+    console.error('[loan] 借款时发生未预期的错误：', error)
+    const message = '借款失败（界面异常），请刷新页面重试'
+    borrowHint.value = message
+    ElMessage.error(message)
+  }
 }
 
 // ===========================================================================
@@ -231,27 +272,42 @@ function validateRepay(): string | null {
 }
 
 async function handleRepay(): Promise<void> {
-  const problem = validateRepay()
-  if (problem) {
-    repayHint.value = problem
-    ElMessage.warning(problem)
-    return
+  // 同 handleBorrow：不允许静默失败
+  try {
+    const problem = validateRepay()
+    if (problem) {
+      repayHint.value = problem
+      ElMessage.warning(problem)
+      return
+    }
+    repayHint.value = null
+
+    const amount = repayAmount.value
+    if (amount === null) {
+      const fallback = '请输入有效的还款金额'
+      repayHint.value = fallback
+      ElMessage.warning(fallback)
+      return
+    }
+
+    const result = await loanStore.repay(amount)
+    if (!result) {
+      const message = loanStore.lastError ?? '还款失败，请稍后重试'
+      repayHint.value = message
+      ElMessage.error(message)
+      return
+    }
+
+    ElMessage.success(result.message || '还款成功')
+    repayInput.value = ''
+    emit('done', 'repay')
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.error('[loan] 还款时发生未预期的错误：', error)
+    const message = '还款失败（界面异常），请刷新页面重试'
+    repayHint.value = message
+    ElMessage.error(message)
   }
-  repayHint.value = null
-
-  const amount = repayAmount.value
-  if (amount === null) return
-
-  const result = await loanStore.repay(amount)
-  if (!result) {
-    repayHint.value = loanStore.lastError
-    ElMessage.error(loanStore.lastError ?? '还款失败')
-    return
-  }
-
-  ElMessage.success(result.message || '还款成功')
-  repayInput.value = ''
-  emit('done', 'repay')
 }
 
 /** 快捷：还清全部（用后端给的总欠款原值，避免手动输入被拒） */

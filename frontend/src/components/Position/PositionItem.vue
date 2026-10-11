@@ -55,7 +55,15 @@ const props = withDefaults(
     balance?: number | null
     /** 账户里的未平仓持仓总数（决定能否显示单笔强平价，见文件头说明） */
     openCount?: number
-    /** 爆仓线（来自 /api/trade/rules） */
+    /**
+     * 爆仓线（比率）。
+     *
+     * ★ A145：调用方应传**该笔持仓自己的门槛**（`position.maintenance_margin_rate`，
+     *   经 `positionStore.marginForPosition(position)` 取）：
+     *   门槛在开仓时按杠杆锁定（1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%），
+     *   用统一的 0.005 会把低杠杆仓显示成“离爆仓还很远”。
+     *   默认值 0.005 仅作为**旧持仓/旧调用方**的回退（与后端 NULL 分支同语义）。
+     */
     maintenanceMargin?: number
     /** 是否禁用操作（全局提交中） */
     disabled?: boolean
@@ -63,6 +71,8 @@ const props = withDefaults(
   {
     balance: null,
     openCount: 1,
+    // 回退值 = 改制前旧规则（与后端 position_maintenance_margin 的 NULL 分支一致）；
+    // 正常调用方都会传每笔自己的门槛（见 props 注释）
     maintenanceMargin: 0.005,
     disabled: false,
   },

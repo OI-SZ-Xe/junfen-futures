@@ -60,6 +60,7 @@ from app.services.position import (
     get_current_price,
     is_liquidation_triggered,
     maintenance_margin,
+    maintenance_margin_for_leverage,
     margin_ratio,
     money,
     pnl_for_quantity,
@@ -446,7 +447,12 @@ class TestMarginRatioRegression:
         )
 
         ratio = calc_margin_ratio(player, [position])
-        assert ratio > maintenance_margin(), f"杠杆 {leverage} 开仓即处于爆仓区：ratio={ratio}"
+        # ★ A145：门槛改成按杠杆分档，这里必须用**该杠杆自己的门槛**断言；
+        #   继续用固定的 maintenance_margin()（= 高杠杆档 0.5%）在 1~10 倍下会变成弱断言
+        #   （比值 5% 远大于 1%，即使规则写反成门槛 5% 也仍然通过）。
+        assert ratio > maintenance_margin_for_leverage(leverage), (
+            f"杠杆 {leverage} 开仓即处于爆仓区：ratio={ratio}"
+        )
         assert is_liquidation_triggered(player, [position]) is False, f"杠杆 {leverage} 开仓即爆"
 
     def test_near_full_margin_at_high_leverage_is_immediately_liquidated(self):
@@ -523,7 +529,13 @@ class TestLiquidationImminentGuard:
         # 错误码独立（不能复用 INSUFFICIENT_MARGIN，否则前端会提示“再充点钱”）
         assert excinfo.value.code == ErrorCode.LIQUIDATION_IMMINENT
         # 文案给出可操作的建议
-        assert "减少数量" in str(excinfo.value) or "降低杠杆" in str(excinfo.value)
+        #
+        # ★ A145 文案改制：旧文案以“保证金率 0.4x%（强平线 0.5%）”为主线，
+        #   现已改为“占用 9x% 的可用资金，风险极高”。
+        #   因此这里改断新文案的关键词 —— 断言意图不变（必须给出可操作建议）。
+        message = str(excinfo.value)
+        assert "风险极高" in message
+        assert ("建议手数减至" in message) or ("减少数量" in message) or ("降低杠杆" in message)
 
     async def test_error_includes_a_verified_safe_quantity(self, session, user):
         """建议手数必须**经过验证**（用它开仓不会被拦）。
@@ -939,8 +951,12 @@ async def _build_two_position_risk(session, player) -> None:
     MAT：100000 手 × 8.10 ÷ 10 倍 = 保证金 81000，手续费 81 → 余额 18919
     PHY：1000 手   × 5.50 ÷ 10 倍 = 保证金 550，  手续费 0.55 → 余额 18368.45
     总保证金 81550，可用 18368.45
-    爆仓门槛：可用 + 浮盈 ≤ 81550 × 0.5% = 407.75，即浮盈 ≤ −17960.7
-      MAT 每 0.01 元亏 1000 元 → 8.10 → 7.92 亏 18000 即触发
+    爆仓门槛（本轮改制后：10 倍属低杠杆档，门槛 **0.10%**）：
+      可用 + 浮盈 ≤ 81550 × 0.1% = 81.55，即浮盈 ≤ −18286.9
+      MAT 每 0.01 元亏 1000 元 → 8.10 → **7.90** 亏 20000 即触发（超过门槛）
+    ★ 门槛下调（方案 A）后，触发所需的跌幅**变大**了：
+      旧门槛 0.5% 时 7.92（亏 18000）就够；现在要 7.90（亏 20000）。
+      ⚠️ 这是**预期**的 —— 低杠杆更宽松 = 需要亏更多才会爆。
     """
     set_current_price("MAT", "8.10")
     set_current_price("PHY", "5.50")
@@ -949,7 +965,7 @@ async def _build_two_position_risk(session, player) -> None:
 
 
 class TestLiquidation:
-    """验证目标：保证金率 ≤ 0.5% 触发；按亏损最大优先；恢复即停；资不抵债记上天台。"""
+    """验证目标：逐笔门槛被击穿时触发；按亏损最大优先；恢复即停；资不抵债记上天台。"""
 
     async def test_healthy_account_not_liquidated(self, session, user):
         """健康账户（小额持仓）不会爆仓。"""
@@ -964,45 +980,79 @@ class TestLiquidation:
     async def test_small_adverse_move_triggers(self, session, user):
         """重仓账户小幅不利波动即触发强平，且只平亏损最大的一笔。
 
-        ★ “小幅”是相对名义价值而言：-2.2%（8.10 → 7.92）确实很小，
+        ★ “小幅”是相对名义价值而言：-2.47%（8.10 → 7.90）确实很小，
           但因为保证金占了 99% 资金，可用资金已经被亏完 → 触发。
+        ⚠️ 门槛随本轮改制下调（10 倍：0.5% → 0.10%）后，需要亏得更多才爆，
+          所以这里的触发价从 7.92 改到 **7.90**（浮亏 20000 > 18286.9 的门槛）。
         """
         await _build_two_position_risk(session, user)
-        set_current_price("MAT", "7.92")  # MAT 浮亏 (7.92−8.10)×100000 = −18000
+        set_current_price("MAT", "7.90")  # MAT 浮亏 (7.90−8.10)×100000 = −20000
 
         result = await check_liquidation(session, user)
 
         assert result is not None, "应触发强平"
         assert result.triggered is True
         assert result.closed[0].symbol == "MAT", "必须先平亏损最大的那一笔"
-        assert result.closed[0].pnl == Decimal("-18000.00")
+        assert result.closed[0].pnl == Decimal("-20000.00")
         assert result.closed[0].reason == "liquidated"
         assert len(result.closed) == 1, "平掉 MAT 后应已恢复，不再平 PHY"
         assert result.remaining_count == 1
-        # 平仓后：18368.45 − 18000 − 79.2（平仓手续费）+ 81000（解冻保证金）= 81289.25
-        assert result.balance_after == Decimal("81289.25")
+        # 平仓后：18368.45 − 20000 − 79.2（平仓手续费）+ 81000（解冻保证金）= 79289.25
+        assert result.balance_after == Decimal("79289.25")
         assert result.total_fee == Decimal("79.20"), "强平手续费要带出来（弹窗显示净盈亏用）"
 
     async def test_stops_when_recovered(self, session, user):
         """恢复即停：强平后保证金率应回到安全区。"""
         await _build_two_position_risk(session, user)
-        set_current_price("MAT", "7.92")
+        set_current_price("MAT", "7.90")
         result = await check_liquidation(session, user)
 
-        assert result.margin_ratio_after > Decimal("0.005"), str(result.margin_ratio_after)
+        # 剩余 PHY（门槛 0.10%）的保证金率应远高于门槛
+        assert result.margin_ratio_after > maintenance_margin_for_leverage(10), str(
+            result.margin_ratio_after
+        )
 
     async def test_liquidate_orders_by_largest_loss(self, session, user):
-        """平仓顺序：两者皆亏时，亏得多的先平。"""
+        """平仓顺序：两者皆亏时，亏得多的先平。
+
+        ★ A145 修正了一下本用例的**前提**（断言意图未变）：
+          改制后 `liquidate()` 会**逐笔**判该笔自己的门槛，
+          而本用例原来直接把价格挪动 0.01/0.01（浮亏共 −5000，
+          相对 30100 的保证金只有 −16%）——那**根本没到爆仓条件**。
+          旧实现会无条件先平最亏的一笔（然后才判断是否停），所以能“碰巧”通过；
+          新实现不碰运气：账户没被击穿就不平（拿别人的仓位开玩笑更糟）。
+          因此这里把价格推到**真的在门槛以内**（ratio 为负），再验证顺序。
+        """
         set_current_price("MAT", "8.10")
         set_current_price("PHY", "5.50")
         # PHY 用大仓位制造更大亏损
         await place_order(session, user, "MAT", "buy", "100000", 100)
         await place_order(session, user, "PHY", "buy", "400000", 100)
-        set_current_price("MAT", "8.09")  # 亏 1000
-        set_current_price("PHY", "5.49")  # 亏 4000
+        # 两道持仓都是 100 倍 → 门槛 0.25%（方案 A 下调后）。要真的触发，
+    # 账户可用资金必须几乎被浮亏吃光：
+        #   MAT 亏 0.70/手×100000 = −70000；PHY 亏 0.20/手×400000 = −80000
+        #   总保证金 30100，可用 69599 → ratio = (69599 − 150000) / 30100 < 0 → 必触发
+        set_current_price("MAT", "7.40")
+        set_current_price("PHY", "5.30")
 
         result = await liquidate(session, user)
+        assert result.closed, "账户已被击穿，至少要平一笔"
         assert result.closed[0].symbol == "PHY", f"实际先平 {result.closed[0].symbol}"
+
+    async def test_liquidate_on_healthy_account_closes_nothing(self, session, user):
+        """★ A145 新增不变量：账户没被击穿时，`liquidate()` **什么都不平**。
+
+        为什么这是对的：`liquidate()` 的正规调用方（check_liquidation）已经先做过
+        `is_liquidation_triggered` 检查；这里是**防御性**行为 ——
+        万一将来有人直接调它，也不会白发地把健康账户的仓位平掉
+        （旧实现会在第一轮无条件平掉最亏的一笔，虽然浮亏 +0.01 也无所谓）。
+        """
+        set_current_price("MAT", "8.10")
+        await place_order(session, user, "MAT", "buy", "1000", 10)
+        set_current_price("MAT", "8.09")  # 轻微浮亏，远未触发
+
+        result = await liquidate(session, user)
+        assert result.closed == []
 
     async def test_insolvent_triggers_rooftop(self, session, user):
         """资不抵债：强平后余额为负且有欠款 → 判定上天台并落库。"""

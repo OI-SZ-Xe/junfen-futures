@@ -6,7 +6,7 @@
   "description": "均分期货模拟交易系统 · 前端（Vue3 + Vite + TypeScript）",
   "scripts": {
     "dev": "vite",
-    "build": "npm run check:css && npm run check:pct && vue-tsc --noEmit && vite build",
+    "build": "npm run check:css && npm run check:pct && npm run check:number-input && vue-tsc --noEmit && vite build",
     "build:only": "vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
@@ -17,7 +17,10 @@
     "format": "prettier --write \"src/**/*.{ts,vue,css}\"",
     "format:check": "prettier --check \"src/**/*.{ts,vue,css}\"",
     "test:kline": "node scripts/run-test-kline-hover.mjs",
-    "diag:kline": "node -e \"process.stdout.write(require('fs').readFileSync('scripts/diag-kline-console.js','utf8'))\""
+    "diag:kline": "node -e \"process.stdout.write(require('fs').readFileSync('scripts/diag-kline-console.js','utf8'))\"",
+    "check:number-input": "node scripts/check-number-input.mjs",
+    "test:loan": "node scripts/run-test-loan-form.mjs",
+    "test:ui": "npm run test:loan && npm run test:kline"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

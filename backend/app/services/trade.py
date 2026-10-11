@@ -72,10 +72,13 @@ from app.services.engine.base import to_decimal
 from app.services.engine.symbols import SYMBOLS
 from app.services.position import (
     MIN_QUANTITY,
+    ZERO_LEVERAGE_EFFECTIVE,
+    effective_leverage as _effective_leverage,
     fetch_open_positions,
     fee_rate,
     get_current_price,
     maintenance_margin,
+    maintenance_margin_for_leverage,
     money,
     now_utc,
     projected_margin_ratio,
@@ -97,6 +100,7 @@ __all__ = [
     "get_leverage_range",
     "validate_leverage",
     "effective_leverage",
+    "maintenance_margin_for_leverage",
     "validate_quantity",
     "compute_margin",
     "compute_fee",
@@ -125,12 +129,11 @@ LEVERAGE_TIERS: tuple[tuple[Decimal, int], ...] = (
 MIN_LEVERAGE: int = 0
 MAX_LEVERAGE: int = 1000
 
-# 【杠杆 0 倍的含义】（决策 #1，已确认）
-#   leverage=0 时保证金公式 price × quantity ÷ 0 会除零，
-#   因此把 0 定义为「不加杠杆」= 等价的 1 倍，保证金 = 全额名义价值。
-#   UI 约定：滑块最小值**显示为 0**，但提交给后端的值映射为 1；
-#   后端同样接受 0（经本常量归一为 1），两条路径结果一致。
-ZERO_LEVERAGE_EFFECTIVE: int = 1
+# 【ZERO_LEVERAGE_EFFECTIVE / effective_leverage 已搬到 services.position】
+#   为什么搬：维持保证金率也从本轮开始按杠杆分档，而 0→1 的归一必须与保证金计算共用同一实现；
+#   而 trade.py 依赖 position.py（不能反向 import），所以实现放 position.py，
+#   这里只是**再导出**，保持所有 `from app.services.trade import effective_leverage` 不变。
+#   ⚠️ 不要在这里重新定义一份 —— 两份实现一旦分叉，就会静默地算出不同的保证金/门槛。
 
 # 限价单有效期 3 分钟（文字版 6.5）。
 # ⚠️ 该值尚未接入 core/config.py（.env.example 的「预留参数」区里有 LIMIT_ORDER_TTL_S），
@@ -225,8 +228,14 @@ def validate_leverage(leverage: Any, pure_capital: Any) -> int:
 
 
 def effective_leverage(leverage: int) -> int:
-    """把「0 倍」映射为实际参与保证金计算的有效杠杆（见 ZERO_LEVERAGE_EFFECTIVE）。"""
-    return leverage if leverage > 0 else ZERO_LEVERAGE_EFFECTIVE
+    """把「0 倍」映射为实际参与保证金计算的有效杠杆（见 ZERO_LEVERAGE_EFFECTIVE）。
+
+    ⚠️ 本名字只是 position.effective_leverage 的**再导出**（真源已搬过去，见常量区注释）：
+       用同一对象而不是“再包一层”，是为了让「全项目只有一份实现」可被断言
+       （若将来有人在这里重新定义，`trade.effective_leverage is position.effective_leverage`
+       就会变 False，测试会当场报错）。
+    """
+    return _effective_leverage(leverage)
 
 
 # ===========================================================================
@@ -584,6 +593,18 @@ async def place_order(
         entry_price=exec_price,
         leverage=leverage_value,
         margin=margin,
+        # ★★★ 锁定本笔的维持保证金率（爆仓线）—— A145 分档改制。
+        #
+        # 【为什么在建仓时就写进库里】
+        #   门槛随杠杆变化，而强平可能发生在**几分钟后**。若强平时按“当时的规则”算，
+        #   那么任何一次规则调整都会回头改变已持仓玩家的爆仓线 ——
+        #   规则从固定 0.5% 改成按杠杆分档（后来又调过一次值）后，
+        #   低杠杆的老仓会被“当场”改写爆仓线 —— 而它可能是几小时前开的。
+        #   玩家的风险在开仓那一刻就该定死，所以门槛跟着这一笔锁定。
+        #
+        # ⚠️ 必须用与预检**同一个函数**（maintenance_margin_for_leverage）：
+        #    预检按本笔档位放行、落库却写成别的值的话，就会变成“下单时说安全、下个 tick 被爆”。
+        maintenance_margin_rate=maintenance_margin_for_leverage(leverage_value),
         status=PositionStatus.OPEN,
         opened_at=now_utc(),
     )
@@ -672,13 +693,16 @@ def _assert_not_instantly_liquidated(
       下单/建仓/扣款全部成功，500ms 后被强平，玩家白交开+平两次手续费。
       没有任何行情能救它，所以它不是风险，而是**确定的损失**。
 
-    ★ 为什么用 `maintenance_margin()` 做阈值而不是加一档缓冲：
-      规则就是“≤ 门槛则强平”。加缓冲会变成一条**新规则**（例如“必须保留 2%”），
-      那超出了修正缺陷的范围。这里是“不允许开完就在门槛以下”，
-      与 `is_liquidation_triggered` 用同一个门槛，不改任何交易规则。
+    ★ 为什么用该笔自己的杠杆档位做阈值（A145 改制）而不是固定 0.5%：
+      门槛现在按**开仓时的杠杆**分档（1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%），
+      而且日后真正强平时用的也是同一个值 ——
+      「预检”与“强平”必须是同一条线，否则会出现“允许下单、下一个 tick 被爆”的缝。
 
-    :raises LiquidationImminentError: 预估保证金率 ≤ 维持保证金门槛
+    :raises LiquidationImminentError: 预估保证金率 ≤ 该笔杠杆对应的维持保证金门槛
     """
+    # 本单（待开）要用的门槛 —— 就是它将来强平时会用的那一条
+    threshold = maintenance_margin_for_leverage(leverage)
+
     # 构造一个**未入库**的持仓对象：只为复用与真实持仓完全相同的盈亏公式。
     # （tests 里的 make_position() 也是这么做的，不需要 session）
     new_position = Position(
@@ -690,6 +714,9 @@ def _assert_not_instantly_liquidated(
         entry_price=money(price),
         leverage=leverage,
         margin=money(margin),
+        # ★ 预检期的持仓也要带上锁定的门槛（与落库时同一个函数），
+        #   否则 projected_margin_ratio 的“新仓浮盈”分支拿不到一致口径。
+        maintenance_margin_rate=threshold,
         status=PositionStatus.OPEN,
     )
 
@@ -700,30 +727,53 @@ def _assert_not_instantly_liquidated(
         new_balance=money(user.balance - money(required)),
     )
 
-    if ratio_after > maintenance_margin():
+    if ratio_after > threshold:
         return
 
     # ---- 拦截：给出一句能直接照做的提示 ----
+    #
+    # ★★ 本轮改文案的原因（用户要求）：
+    #   旧文案报的是「开仓后保证金率 0.43%（强平线 0.5%）」——
+    #   这是**风控口径**，玩家要知道的是“这笔单要花掉我多少钱”。
+    #   低杠杆下“保证金率 0.43%”听起来像天书，而“占用 99.5% 的可用资金”一眼就懂。
+    #   因此改成以「占用资金比例」为主线，把风控数字降为可选的 detail。
+    #
+    # 占用比例 = 本单实际花掉的钱 ÷ 下单前可用资金。
+    # （花掉的钱 = 保证金 + 手续费，与 place_order 的扣款口径一致；
+    #   只看保证金会低估占用，而玩家感受到的正是“钱没了多少”。）
+    used_ratio = (
+        float(money(required) / Decimal(str(user.balance)))
+        if Decimal(str(user.balance)) > 0
+        else None
+    )
+    used_text = f"{used_ratio * 100:.1f}%" if used_ratio is not None else "几乎全部"
+
     # 顺手算一个“大概多少手不会立即被强平”，避免玩家只能靠猜。
     # ⚠️ 声明为“估算”：下一格 tick 价格就会变，精确上限应由前端
     #    （带 5% 缓冲的 computeMaxQuantity）或重新尝试来定。
-    suffix = ""
     suggested = _estimate_safe_quantity(
         user=user,
         positions=positions,
         symbol=symbol,
         price=price,
         leverage=leverage,
+        threshold=threshold,
     )
     if suggested is not None and suggested >= MIN_QUANTITY:
-        suffix = f"；按当前价估算，约 {suggested} 手以内不会一开仓就被强平"
+        tail = f"建议手数减至 {suggested} 以内"
+    else:
+        tail = "请减少数量或降低杠杆"
 
     raise LiquidationImminentError(
-        f"开仓后保证金率仅 {ratio_after * 100:.2f}%（强平线 {maintenance_margin() * 100:.1f}%），"
-        f"该单会被立即强平 —— 请减少数量或降低杠杆{suffix}",
+        f"该单会占用 {used_text} 的可用资金，风险极高。{tail}",
+        # detail 里同时给风控数字与占用比例：
+        #   · margin_ratio_after / maintenance_margin —— 保留（旧前端与旧测试在用）
+        #   · used_ratio / leverage —— 本轮新增，供新文案与诊断
         margin_ratio_after=float(ratio_after),
-        maintenance_margin=float(maintenance_margin()),
+        maintenance_margin=float(threshold),
         max_quantity=float(suggested) if suggested is not None else None,
+        used_ratio=used_ratio,
+        leverage=effective_leverage(leverage),
     )
 
 
@@ -734,8 +784,14 @@ def _estimate_safe_quantity(
     symbol: str,
     price: Any,
     leverage: int,
+    threshold: Any = None,
 ) -> Optional[Decimal]:
     """估算「不会一开仓就被强平」的最大手数（**仅用于报错文案**，不参与任何校验）。
+
+    :param threshold: 本笔杠杆对应的维持保证金门槛；None 则用旧口径 `maintenance_margin()`。
+        ★ 必须传入**同一笔单自己的门槛** —— 用固定 0.5% 估出来的手数，
+          在低杠杆下会偏离真实安全线（因为低杠杆门槛是 0.10%，与全局 0.5% 差 5 倍），
+          于是“建议值本身会被拦” —— 那比不给建议更糟。
 
     推导（设 q 为手数、eff 为有效杠杆、r 为费率、mm 为维持保证金门槛）：
         开仓后余额 = B − m − f，其中 m = 价×q/eff、f = 价×q×r
@@ -765,7 +821,11 @@ def _estimate_safe_quantity(
 
         existing_margin = money(total_margin(positions))
         existing_pnl = money(total_unrealized_pnl(positions))
-        threshold = maintenance_margin()
+        # ★ 用**本笔杠杆对应的门槛**（未传时退回旧口径）。
+        #   门槛影响两项：每手需要留出的缓冲，以及预算里要扣掉的存量占用。
+        threshold = (
+            money(threshold) if threshold is not None else maintenance_margin()
+        )
 
         # 每手成本 = 手续费 + 保证金 + 必须留出的维持保证金
         # ⚠️ **不**量化这个值（见上方说明 1）
@@ -802,6 +862,8 @@ def _estimate_safe_quantity(
             entry_price=price_value,
             leverage=leverage,
             margin=candidate_margin,
+            # 建议值必须按**同一个门槛**复核，否则会把“建议了一个仍会被拦的手数”当成通过
+            maintenance_margin_rate=threshold,
             status=PositionStatus.OPEN,
         )
         check_ratio = projected_margin_ratio(
@@ -939,6 +1001,8 @@ async def fill_limit_order(
     user.balance = money(user.balance - required)
 
     # ---- 6. 建仓 ----
+    # ★ 与 place_order 逐项一致（包括锁定的维持保证金率）——
+    #   限价单也是“开仓”，它的门槛必须同样在成交那一刻锁定。
     position = Position(
         user_id=user.id,
         channel_id=order.channel_id,
@@ -948,6 +1012,7 @@ async def fill_limit_order(
         entry_price=exec_price,
         leverage=order.leverage,
         margin=margin,
+        maintenance_margin_rate=maintenance_margin_for_leverage(order.leverage),
         status=PositionStatus.OPEN,
         opened_at=now_utc(),
     )

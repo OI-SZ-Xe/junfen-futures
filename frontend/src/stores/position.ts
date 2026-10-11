@@ -46,7 +46,9 @@ import {
 import { getPositions as apiGetPositions } from '@/api/position'
 import { resetAccount as apiResetAccount } from '@/api/account'
 import { useUserStore } from '@/stores/user'
+import { MAINTENANCE_MARGIN_TIERS, maintenanceMarginFor as maintenanceMarginForTier } from '@/utils/constants'
 import type { AccountResetResponse, OrderCreateRequest, TradeRules } from '@/types/api'
+import type { MaintenanceMarginTier } from '@/types/api'
 import type {
   CloseAllResult,
   CloseResult,
@@ -149,8 +151,66 @@ export const usePositionStore = defineStore('position', () => {
   /** 手续费率（用于预估；未加载时回退 0.0001 = 0.01%） */
   const feeRate = computed(() => rules.value?.fee_rate ?? 0.0001)
 
-  /** 维持保证金率（爆仓线，用于风险提示） */
+  /**
+   * 维持保证金率（爆仓线）—— **高杠杆档 / 旧口径**（0.5%）。
+   *
+   * ⚠️ 自 A145 起门槛按杠杆分档，**不要再拿它当作“全系统唯一的爆仓线”**：
+   *   · 想看“某个杠杆的门槛” → `maintenanceMarginFor(leverage)`
+   *   · 想看“某笔持仓的门槛” → `marginForPosition(position)`
+   *   · 想看“账户级判定门槛” → `accountMaintenanceMargin`
+   *   直接用这个值会在低杠杆下**静默偏高**（把 0.10% 当成 0.50%，差 5 倍）。
+   *   保留它是因为：旧持仓（maintenance_margin_rate = null）确实按 0.5% 算。
+   */
   const maintenanceMargin = computed(() => rules.value?.maintenance_margin ?? 0.005)
+
+  /** 后端下发的分档表（旧后端没有这个字段 → 由 constants 的回退表兜底） */
+  const maintenanceMargins = computed<readonly MaintenanceMarginTier[]>(
+    () => rules.value?.maintenance_margins ?? MAINTENANCE_MARGIN_TIERS,
+  )
+
+  /**
+   * 按**杠杆**取维持保证金率（爆仓线）。
+   *
+   * ★ 与后端 `services.position.maintenance_margin_for_leverage` 同口径：
+   *   0 → 1 倍；边界含端点（10 倍 0.10% / 11 倍 0.25%）。
+   *   下单面板的风险提示与预估都要用它 ——
+   *   否则玩家在 1 倍杠杆下看到的爆仓线会是 0.5%（实际 0.10%，差 5 倍）。
+   */
+  function maintenanceMarginFor(leverage: number): number {
+    return maintenanceMarginForTier(leverage, maintenanceMargins.value)
+  }
+
+  /**
+   * 取**某笔持仓**的爆仓线。
+   *
+   * ★★ 为什么不能用全局值：门槛在**开仓时锁定**（分档），不同持仓可以不同；
+   *   旧持仓的 `maintenance_margin_rate` 为 null → 回退到全局 0.5%（旧规则）。
+   *   持仓列表的逐行着色/强平价估算必须走这个函数。
+   */
+  function marginForPosition(position: {
+    leverage: number
+    maintenance_margin_rate?: number | null
+  }): number {
+    const locked = position.maintenance_margin_rate
+    if (typeof locked === 'number' && Number.isFinite(locked)) return locked
+    // null = 改制前的旧持仓，与后端 position_maintenance_margin 一致地回退到旧规则
+    return maintenanceMargin.value
+  }
+
+  /**
+   * **账户级**爆仓线 = 全部持仓门槛里的**最大值**。
+   *
+   * ★★ 为什么是 max：后端的账户级判定就是「**任意一笔**自身门槛被击穿」，
+   *   而 `ratio ≤ 门槛_i` 对某个 i 成立  ⇔  `ratio ≤ max(门槛_i)`。
+   *   所以取 max 与后端的强平条件**逐字等价** —— 账户徽标变红的那一刻，
+   *   就是后端真的会开始强平的那一刻（不会出现“界面红但不清仓”或反向）。
+   *   无持仓时退回全局值（此时用不到，只是避免无意义的值）。
+   */
+  const accountMaintenanceMargin = computed(() => {
+    const list = positions.value
+    if (list.length === 0) return maintenanceMargin.value
+    return list.reduce((acc, p) => Math.max(acc, marginForPosition(p)), 0)
+  })
 
   /** 最小手数 */
   const minQuantity = computed(() => rules.value?.min_quantity ?? 1)
@@ -719,6 +779,12 @@ export const usePositionStore = defineStore('position', () => {
     pureCapital,
     feeRate,
     maintenanceMargin,
+    // ★ A145：分档表的两个入口（面板与持仓列表都用它们，不再直接用 maintenanceMargin）
+    //   漏导出会在模板里报 TS2339 —— 本项目踩过（见下方 leverageDroppedFrom 的注释）
+    maintenanceMargins,
+    maintenanceMarginFor,
+    marginForPosition,
+    accountMaintenanceMargin,
     minQuantity,
     limitOrderTtlS,
     balance,

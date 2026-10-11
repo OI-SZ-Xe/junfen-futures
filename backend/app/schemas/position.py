@@ -39,6 +39,14 @@ class PositionOut(OrmModel):
     entry_price: Money = Field(description="开仓均价")
     leverage: int = Field(description="杠杆倍数")
     margin: Money = Field(description="占用保证金")
+    # ★ A145 新增：该笔的维持保证金率（爆仓线）—— 开仓时按杠杆分档**锁定**的值。
+    #   为什么要下发给前端：前端现在要给每笔持仓显示/着色自己的门槛。
+    #   若前端用全局默认（0.5%）去算，1 倍持仓会被标成“离爆仓很远”（实际门槛是 0.10%）。
+    #   None = 改制前的旧持仓，前端应回退到“旧规则 0.5%”（与后端 position_maintenance_margin 同一语义）。
+    maintenance_margin_rate: Optional[Decimal] = Field(
+        default=None,
+        description="开仓时锁定的维持保证金率（爆仓线）；null = 改制前旧持仓，按 0.5%",
+    )
     status: PositionStatus = Field(description="open / closed")
     opened_at: datetime
     closed_at: Optional[datetime] = None
@@ -71,6 +79,7 @@ class PositionOut(OrmModel):
             entry_price=position.entry_price,
             leverage=position.leverage,
             margin=position.margin,
+            maintenance_margin_rate=position.maintenance_margin_rate,
             status=position.status,
             opened_at=position.opened_at,
             closed_at=position.closed_at,

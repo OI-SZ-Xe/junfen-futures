@@ -10,7 +10,12 @@
 #     pnl            = (当前价 - 开仓价) × 数量   （long）
 #     account_equity = 余额 + Σ 占用保证金 + Σ 浮动盈亏   ← **净值**
 #     margin_ratio   = (account_equity - Σ margin) ÷ Σ margin
-#   爆仓条件：margin_ratio ≤ 0.5%（settings.MAINTENANCE_MARGIN）。
+#   爆仓条件：margin_ratio ≤ **该持仓开仓时锁定的维持保证金率**
+#     · 该门槛按**开仓时的杠杆**分档（1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%），
+#       存在本表的 maintenance_margin_rate 列里，详见 services.position。
+#     · 旧持仓（该列为 NULL）一律按旧规则 0.5% ——
+#       「已有持仓不因新规则变化」（避免中途改规则把已持仓玩家直接爆掉）。
+#     · 聚合到账户层面：只要**任意一笔**自身门槛被击穿，该用户即进入强平流程。
 #
 # ⚠️ account_equity 里的「+ Σ 占用保证金」不是多余的：开仓时保证金
 #    已被从余额里扣掉（见 services/trade.place_order），所以
@@ -96,6 +101,23 @@ class Position(IdMixin, Base):
         Numeric(18, 4),
         nullable=False,
         comment="占用保证金",
+    )
+
+    # ★ 开仓时**锁定**的维持保证金率（爆仓线）—— A145 分档改制新增。
+    #
+    # 【为什么必须存在持仓上，而不是每次按当前规则算】
+    #   规则会变（本轮就从固定 0.5% 改成按杠杆分档）。若强平时按“当前规则”算，
+    #   那么一次规则调整就会让**已持仓玩家**的门槛突然抬高 → 直接被爆 ——
+    #   而玩家的风险是在开仓那一刻就确定了的。因此门槛在开仓时锁定、跟随这一笔一辈子。
+    #
+    # 【NULL 的语义】
+    #   NULL = 本轮改制**之前**开的仓（或测试直造的持仓），按旧规则 0.5% 处理。
+    #   迁移脚本已把存量行回填为 0.005，因此生产库里正常不会出现 NULL；
+    #   保留这个兼容分支是为了：存量数据未被回填 / 手工造数据 / 降级演练时也能算对。
+    maintenance_margin_rate: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(8, 6),
+        nullable=True,
+        comment="开仓时锁定的维持保证金率（爆仓线）；NULL=改制前旧持仓，按 0.5% 处理",
     )
 
     # open / closed（爆仓强平后同样为 closed）

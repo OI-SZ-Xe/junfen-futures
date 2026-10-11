@@ -101,9 +101,14 @@ const summaryText = computed(() => {
   }
 })
 
-/** 账户级风险（基于后端返回的保证金率，权威值） */
+/** 账户级风险（基于后端返回的保证金率，权威值）
+ *
+ * ★ A145：门槛改成 `accountMaintenanceMargin`（= 全部持仓门槛的最大值），
+ *   它与后端“任意一笔被击穿即强平”的判定逐字等价。
+ *   用全局 0.5% 会让账户徽标偏得离谱（低杠杆档是 0.10%，差 5 倍）。
+ */
 const risk = computed(() =>
-  assessMarginRatio(positionStore.marginRatio, positionStore.maintenanceMargin),
+  assessMarginRatio(positionStore.marginRatio, positionStore.accountMaintenanceMargin),
 )
 
 /** 保证金率进度条的填充宽度（把 0~100% 映射成 0~100% 宽度；超过 100% 截断） */
@@ -220,9 +225,7 @@ async function handleCloseAll(): Promise<void> {
           class="num-mono rounded-tag border px-1.5 py-0.5 text-[10px]"
           :class="riskTextClass(risk.level)"
           :style="{ borderColor: riskColor(risk.level) }"
-          :title="`账户保证金率（账户整体判定）；爆仓线 ${formatPercent(
-            positionStore.maintenanceMargin,
-          )}`"
+          :title="`账户保证金率（账户整体判定）；逐笔爆仓线见各自行（A145 起按杠杆分档）`"
         >
           <!--
             ⚠️ 口径（本轮修复的 P0）：`margin_ratio` / `maintenance_margin` 都是
@@ -289,13 +292,17 @@ async function handleCloseAll(): Promise<void> {
       </div>
 
       <!-- 逐行 -->
+      <!--
+        ★ 门槛改成**逐笔**传入（A145）：每笔持仓的爆仓线在开仓时按杠杆锁定，
+          1~10 倍是 0.10%、101~1000 倍是 0.50% —— 不能再用账户级的单一值给所有行着色。
+      -->
       <PositionItem
         v-for="position in positionStore.positions"
         :key="position.id"
         :position="position"
         :balance="positionStore.balance"
         :open-count="summaryText.count"
-        :maintenance-margin="positionStore.maintenanceMargin"
+        :maintenance-margin="positionStore.marginForPosition(position)"
         :disabled="positionStore.submitting"
         @close="handleClose"
       />

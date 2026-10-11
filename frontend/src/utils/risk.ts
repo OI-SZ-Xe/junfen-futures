@@ -68,6 +68,7 @@ export interface MarginRatioInfo {
  *
  * @param ratio 保证金率（小数）
  * @param maintenanceMargin 爆仓线（默认 0.005 = 0.5%）
+ *   ⚠️ A145 起应传**该笔持仓自己的门槛**（按杠杆分档并锁定），不要传全局值。
  */
 export function assessMarginRatio(
   ratio: number | null | undefined,

@@ -579,6 +579,22 @@ export interface LeverageTier {
 }
 
 /**
+ * 维持保证金率（爆仓线）档位 —— A145 按杠杆分档。
+ *
+ * ★ 由后端下发（/api/trade/rules 的 maintenance_margins），前端**不自建表**：
+ *   这是会被改的业务规则，前端再实现一遍就会出现
+ *   「界面说 1%、实际按 0.5% 强平」这种两边都不报错的分歧。
+ */
+export interface MaintenanceMarginTier {
+  /** 该档适用杠杆下限（含）；0 已被后端归一到 1 */
+  min_leverage: number
+  /** 该档适用杠杆上限（含）；null = 该杠杆及以上 */
+  max_leverage: number | null
+  /** 维持保证金率（小数比率，如 0.001 = 0.10%） */
+  rate: number
+}
+
+/**
  * 交易规则与当前账户的杠杆上限（TradeRulesResponse）。
  *
  * ★★ 为什么这些值必须来自后端，而不是前端用余额算 ★★
@@ -622,8 +638,21 @@ export interface TradeRules {
   // ---- 其它下单参数 ----
   /** 手续费率（成交金额的比例），如 0.0001 = 0.01% */
   fee_rate: number
-  /** 维持保证金率（爆仓线），如 0.005 = 0.5% */
+  /**
+   * 维持保证金率（爆仓线）—— **高杠杆档（101~1000 倍）**的值，
+   * 同时是改制前旧持仓沿用的旧口径。如 0.005 = 0.5%
+   *
+   * ⚠️ 不要用它去判断“某个杠杆/某笔持仓”的门槛 —— 自 A145 起门槛按杠杆分档，
+   *    请用 `maintenance_margins` 或 `positionStore.maintenanceMarginFor(leverage)`。
+   *    直接用它会在低杠杆下静默偏高（把 0.10% 当成 0.50%，差 5 倍）。
+   */
   maintenance_margin: number
+  /**
+   * 完整的维持保证金率分档表（低 → 高）。
+   * `max_leverage = null` 表示“该杠杆及以上”。
+   * 兼容说明：旧后端没有这个字段 → 前端回退到常量表（constants.MAINTENANCE_MARGIN_TIERS）。
+   */
+  maintenance_margins?: MaintenanceMarginTier[]
   /** 最小下单手数（1 手 = 1 币） */
   min_quantity: number
   /** 限价单有效期（秒），当前 180（3 分钟） */

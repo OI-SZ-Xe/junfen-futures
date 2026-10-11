@@ -157,7 +157,7 @@ const marginRatio = computed(() => positionStore.marginRatio)
 
 /** 账户级风险等级（进度条/着色用） */
 const accountRisk = computed(() =>
-  assessMarginRatio(positionStore.marginRatio, positionStore.maintenanceMargin),
+  assessMarginRatio(positionStore.marginRatio, positionStore.accountMaintenanceMargin),
 )
 
 onMounted(() => {

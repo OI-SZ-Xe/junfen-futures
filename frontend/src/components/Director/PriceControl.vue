@@ -42,6 +42,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, ref, watch } from 'vue'
 
 import { useDirectorStore, useSymbolStore } from '@/stores'
+// ★ 数字输入框统一取值入口（同时接受 string 与 number，避免手打后 .trim() 抛异常）
+import { parsePositiveNumber, isBlankInput, type NumberInputValue } from '@/utils/numberInput'
 
 /** 插针幅度上限（与后端 MAX_PIN_PCT 一致：±100%） */
 const MAX_PIN_PCT = 100
@@ -52,8 +54,15 @@ const symbolStore = useSymbolStore()
 /** 选中的品种（改价用） */
 const symbol = ref('MAT')
 
-/** 改价输入（字符串，允许输入中间态） */
-const priceInput = ref('')
+/**
+ * 改价输入。
+ *
+ * ★★ 类型 `string | number`：`<input type="number">` 的 v-model 会把手打的值
+ *   自动转成 number（见 utils/numberInput.ts 文件头）。旧代码 `ref('')` + `.trim()`
+ *   会在导演手打一个价之后直接抛 TypeError ——
+ *   表现为「填了价、点改价、毫无反应」，而控制台只有一条 Vue warn。
+ */
+const priceInput = ref<NumberInputValue>('')
 
 /** 插针目标：null = 全部品种 */
 const pinSymbol = ref<string | null>(null)
@@ -70,13 +79,10 @@ const showPinHelp = ref(false)
 /** 当前选中品种的当前价（来自只读接口） */
 const currentPrice = computed(() => directorStore.priceOf(symbol.value))
 
-/** 改价输入解析 */
+/** 改价输入解析（统一走 parsePositiveNumber：同时接受 string 与 number） */
 const newPrice = computed<number | null>(() => {
-  const raw = priceInput.value.trim()
-  if (!raw) return null
-  const value = Number.parseFloat(raw)
-  if (!Number.isFinite(value) || value <= 0) return null
-  return value
+  // ★ 不要写 priceInput.value.trim()（手打后它是 number）。
+  return parsePositiveNumber(priceInput.value)
 })
 
 /** 改价后的涨跌幅（相对当前价）—— 让导演一眼看出自己填得有多狠 */
@@ -135,7 +141,11 @@ watch(symbol, () => {
 watch(
   currentPrice,
   (value) => {
-    if (value !== null && priceInput.value === '') {
+    // ⚠️ 判空必须用 isBlankInput（而不是 `=== ''`）：
+    //   导演手打过输入框之后，`priceInput.value` 是 **number**，
+    //   用严格相等跟空字符串比永远为 false —— 这个预填分支会静默失效
+    //   （表现为“切了品种但输入框还是空的”，不报错）。
+    if (value !== null && isBlankInput(priceInput.value)) {
       priceInput.value = String(value)
     }
   },

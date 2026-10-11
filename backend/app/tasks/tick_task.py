@@ -258,7 +258,7 @@ async def run_tick() -> TickStats:
         logger.exception("限价单撮合失败: %s", exc)
         stats.errors.append("match_orders")
 
-    # ---- 步骤 6：爆仓巡检（按用户聚合，保证金率 ≤ 0.5% 即强平）----
+    # ---- 步骤 6：爆仓巡检（按用户聚合；逐笔比该笔自己的门槛，见 position.positions_at_risk）----
     try:
         liquidated = await scan_liquidations()
         stats.liquidated_users = liquidated
@@ -355,7 +355,10 @@ async def _notify_liquidation(notice: "LiquidationNotice") -> None:
         detail={
             "balance_after": float(notice.balance_after),
             "frozen": info.get("frozen", False),
-            "message": "保证金率低于 0.5%，已被强制平仓",
+            "message": "保证金率已跌破该持仓的维持保证金线，已被强制平仓",
+            # ★ 文案为何不再写“0.5%”：门槛自 A145 起按杠杆分档
+            #   （1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%），
+            #   且按**开仓时**锁定。硬写一个数字必然会对一半玩家说谎。
             # ---- 盈亏拆分（弹窗展开“本次亏损”的构成用）----
             # 四个都给出：前端可以只显示净额，也可以展开看逐项拆分。
             # ⚠️ 不要把拆分值各自四舍五入后再相减当作净额 ——

@@ -224,6 +224,25 @@ class LeverageTierOut(OrmModel):
     max_leverage: int = Field(description="该档位允许的最高杠杆倍数")
 
 
+class MaintenanceMarginTierOut(OrmModel):
+    """一个维持保证金率（爆仓线）档位（A145 按杠杆分档）。
+
+    ★ 为什么由后端下发而不是前端写死：
+      同「杠杆分级」的理由 —— 它是一条会被改的业务规则。
+      前端若自己写一张表，后端一调就会出现“界面说 1%，实际按 0.5% 强平”
+      这种最难解释的不一致（而且两边都不会报错）。
+
+    ⚠️ `max_leverage = None` 表示“该杠杆及以上”。
+    杠杆 0 已被归一到 1 倍，因此 `min_leverage` 从 1 开始。
+    """
+
+    min_leverage: int = Field(description="该档位适用杠杆下限（含）")
+    max_leverage: Optional[int] = Field(
+        default=None, description="该档位适用杠杆上限（含）；null = 该杠杆及以上"
+    )
+    rate: float = Field(description="维持保证金率，如 0.001 = 0.10%（方案 A：杠杆越低越宽松）")
+
+
 class TradeRulesResponse(OrmModel):
     """下单面板所需的全部规则参数与账户状态（**前端不自己算分级**）。
 
@@ -266,7 +285,18 @@ class TradeRulesResponse(OrmModel):
 
     # ---- 其它下单参数（前端预估与说明文案用）----
     fee_rate: float = Field(description="手续费率（成交金额的比例），如 0.0001 = 0.01%")
-    maintenance_margin: float = Field(description="维持保证金率（爆仓线），如 0.005 = 0.5%")
+    maintenance_margin: float = Field(
+        description="维持保证金率（爆仓线）—— **高杠杆档（101~1000 倍）**的值，"
+        "同时是改制前旧持仓沿用的旧口径。如 0.005 = 0.5%"
+    )
+    maintenance_margins: List[MaintenanceMarginTierOut] = Field(
+        default_factory=list,
+        description=(
+            "完整的维持保证金率分档表（低 → 高）。"
+            "新开的仓按**开仓时的杠杆**取档并锁定在持仓上；"
+            "前端展示某杠杆的门槛时应查这张表，不要用 maintenance_margin"
+        ),
+    )
     min_quantity: Money = Field(description="最小下单手数（1 手 = 1 币）")
     limit_order_ttl_s: int = Field(description="限价单有效期（秒），当前为 180（3 分钟）")
     zero_leverage_effective: int = Field(

@@ -260,6 +260,16 @@ export interface Position {
   entry_price: number
   leverage: number
   margin: number
+  /**
+   * 开仓时**锁定**的维持保证金率（爆仓线）—— A145 按杠杆分档。
+   *
+   * · 有值 → 这笔的爆仓线就是它（1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%）
+   * · null → 改制前的旧持仓，按旧规则 0.5%（与后端 position_maintenance_margin 同语义）
+   *
+   * ⚠️ 不要用全局默认 0.5% 给每笔持仓着色 —— 1 倍持仓的门槛是 0.10%，
+   *    会把它显示成“离爆仓还很远”
+   */
+  maintenance_margin_rate?: number | null
   status: PositionStatus
   opened_at: string
   closed_at?: string | null

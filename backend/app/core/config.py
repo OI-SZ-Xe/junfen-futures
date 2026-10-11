@@ -183,8 +183,44 @@ class Settings(BaseSettings):
     FEE_RATE: float = Field(default=0.0001, ge=0, le=0.1)
     # 初始资金 100000 虚拟币
     INITIAL_BALANCE: float = Field(default=100000, gt=0)
-    # 爆仓线：保证金率 ≤ 0.5%
+
+    # ==================== 维持保证金率（爆仓线）分级 ====================
+    # 【为什么不再是一个固定值】
+    #   0.5% 是**为高杠杆设计的**门槛：它衡量的是「剩余资金能覆盖保证金的多少倍」。
+    #   固定 0.5% 对低杠杆过于苛刻 —— 1 倍杠杆下玩家花掉 99.5% 的钱，
+    #   只剩 0.5% 现金，价格微跌 0.5% 就爆仓（而 1 倍杠杆本身并不激进）。
+    #   因此按**开仓时的杠杆**分档：杠杆越低，要求留出的缓冲越小（门槛越低）。
+    #
+    # 【★ 方向必须搞清楚（本项目曾差一点做反）】
+    #   强平条件是 `ratio ≤ 门槛`，而 ratio = (可用资金 + 浮盈) ÷ 占用保证金。
+    #   所以**门槛越低 → 触发越晚 → 越宽松**。用户拍板「方案 A：低杠杆更宽松」，
+    #   因此低杠杆档的值要比高杠杆档**小**：
+    #     1~10 倍   → 0.10%   （1 倍最多可占用 99.8999% 的资金）
+    #     11~100 倍 → 0.25%
+    #     101~1000 倍 → 0.50%（与旧口径一致，高杠杆不变）
+    #   ⚠️ 反向（低杠杆给 1.00%）会把低杠杆变得**比现在更严** —— 那是方案 B，已被否。
+    #
+    # 【三个值分别是什么】
+    #   · MAINTENANCE_MARGIN      → **高杠杆档（101~1000 倍）** 的门槛，
+    #     同时也是「改制前的旧持仓」沿用的旧规则值（见 position.position_maintenance_margin）。
+    #     ⚠️ 保留这个名字是因为 /api/trade/rules 与多个旧测试都在用它，
+    #        语义已写进注释；不要为了“改名更清晰”而改掉它（会连带改契约）。
+    #   · MAINTENANCE_MARGIN_MID  → 中杠杆档（11~100 倍）
+    #   · MAINTENANCE_MARGIN_LOW  → 低杠杆档（1~10 倍，0 归一到 1）
+    #   ⚠️ 三个值的**大小关系必须是 LOW ≤ MID ≤ 高杠杆值**：
+    #      门槛越低 → 触发越晚（强平判定是 ratio ≤ 门槛）。
+    #      services.position.maintenance_margin_for_leverage() 有断言检查这一条。
     MAINTENANCE_MARGIN: float = Field(default=0.005, ge=0, le=1)
+    MAINTENANCE_MARGIN_MID: float = Field(default=0.0025, ge=0, le=1)
+    MAINTENANCE_MARGIN_LOW: float = Field(default=0.001, ge=0, le=1)
+    # 分档边界（含边界自身）：
+    #   杠杆 1~MAINTENANCE_MARGIN_LOW_MAX_LEVERAGE  → 低杠杆档
+    #   杠杆 (低, MAINTENANCE_MARGIN_MID_MAX_LEVERAGE] → 中杠杆档
+    #   杠杆 以上                                    → 高杠杆档
+    # ★ 边界归属（用户明确确认）：杠杆 = 10 用 0.10%（低档）；杠杆 = 11 用 0.25%（中档）。
+    #   即：边界**含端点**，且“低杠杆档”覆盖 [1, 10]。
+    MAINTENANCE_MARGIN_LOW_MAX_LEVERAGE: int = Field(default=10, ge=1, le=1000)
+    MAINTENANCE_MARGIN_MID_MAX_LEVERAGE: int = Field(default=100, ge=1, le=1000)
 
     # ---- 贷款 ----
     # 最高借款 200000

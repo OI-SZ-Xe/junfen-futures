@@ -179,13 +179,35 @@ export function describeTradeError(error: unknown): string {
 
     case ERROR_CODES.LIQUIDATION_IMMINENT: {
       // 「开仓即爆」：钱够，但开完就跌破强平线 —— 属于**确定的亏损**，必须拦住。
-      // 提示里给出具体数字与可行手数，否则玩家只能靠猜。
+      //
+      // ★★ A145 文案改制（后端也在同步改）：
+      //   旧文案是「开仓后保证金率只有 0.43%（强平线 0.5%），该单会被立即强平」——
+      //   那是**风控口径**。玩家真正想知道的是“这笔单要花掉我多少钱”，
+      //   而低杠杆下“保证金率 0.43%”听起来像天书。
+      //   新文案以「占用资金比例」为主线，把风控数字降为 detail。
+      //
+      // ★ 为什么优先透传后端文案：
+      //   数字精度与措辞只有一处真源（防两边说法不一致 —— A124 同原则）。
+      //   后端没给 message（旧后端）时才本地拼，且**也能拼对**：
+      //   旧后端会带 used_ratio 吗？不会 —— 那就退回旧口径文案，而不是显示一串错数字。
       const ratio = num('margin_ratio_after')
       const threshold = num('maintenance_margin')
       const maxQty = num('max_quantity')
+      const usedRatio = num('used_ratio')
+
+      if (usedRatio !== null) {
+        // 新口径：占用比例 + 建议手数
+        const head = `该单会占用 ${(usedRatio * 100).toFixed(1)}% 的可用资金，风险极高`
+        if (maxQty !== null && maxQty >= 1) {
+          return `${head}。建议手数减至 ${maxQty} 以内`
+        }
+        return `${head}。请减少数量或降低杠杆`
+      }
+
+      // 旧口径（后端未升级）：保持旧文案，不编数字
       const head =
         ratio !== null && threshold !== null
-          ? `开仓后保证金率只有 ${(ratio * 100).toFixed(2)}%（强平线 ${(threshold * 100).toFixed(1)}%），该单会被立即强平`
+          ? `开仓后保证金率只有 ${(ratio * 100).toFixed(2)}%（强平线 ${(threshold * 100).toFixed(2)}%），该单会被立即强平`
           : '这一单开仓后会被立即强平'
       if (maxQty !== null && maxQty >= 1) {
         return `${head}；按当前价约 ${maxQty} 手以内才安全`

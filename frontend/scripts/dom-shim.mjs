@@ -1,0 +1,495 @@
+/**
+ * 文件路径: frontend/scripts/dom-shim.mjs
+ * 用途: 一个**极简 DOM 实现**，让 Vue 3 的 runtime-dom 能在 Node 里把真实组件挂载起来。
+ *
+ * ★★ 为什么需要它（以及为什么不用 jsdom）
+ *   本项目的测试基线要求「不引入任何新依赖」。而组件级测试（点按钮 → 断言请求发出）
+ *   必须有一个真实 DOM。jsdom / happy-dom / @vue/test-utils 都**不在**依赖里，
+ *   装它们会改动 lockfile、拖慢 CI、并与「零新依赖」的约定冲突。
+ *
+ *   因此这里手写一个「够 Vue 用」的最小实现。它**不是**通用 DOM，
+ *   只覆盖 Vue 运行时真正调用到的那些 API：
+ *     节点树操作 / 属性 / class / style / 事件 / textContent / value / querySelector
+ *
+ * ★★ 必须知道的两个使用约束
+ *   1) 必须在 **import Vue 之前**调用 installDom()。
+ *      原因：@vue/runtime-dom 在模块初始化时就把 `document` 抓进了闭包
+ *      （`const doc = typeof document !== 'undefined' ? document : null`）。
+ *      先装 DOM、再动态 import 被测代码，否则所有 createElement 都是 null 调用。
+ *   2) 这是**测试替身**，不是产品代码：不要在任何 src/ 下引用它。
+ *
+ * ★ 已知不支持（用到再补，别默默认为支持）
+ *   · HTML 解析（innerHTML 只记录字符串，不会变成节点树）
+ *   · CSS 计算（getComputedStyle 返回空壳）
+ *   · Shadow DOM / SVG 的命名空间细节
+ */
+
+/** 事件监听表：用 WeakMap 挂在不污染节点属性的地方 */
+const listeners = new WeakMap()
+
+class ShimNode {
+  constructor(nodeType, nodeName) {
+    this.nodeType = nodeType // 1=元素 3=文本 8=注释
+    this.nodeName = nodeName
+    this.tagName = nodeType === 1 ? nodeName.toUpperCase() : undefined
+    this.childNodes = []
+    this.parentNode = null
+    this.attributes = {}
+    this.style = createStyle()
+    this._text = ''
+    this._value = ''
+    this._listeners = {}
+    this._data = {} // dataset
+    listeners.set(this, this._listeners)
+    if (nodeType === 1) {
+      // 让 `el.classList.add()` 走的还是同一份 className 状态
+      const self = this
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(self._classNames())
+          names.forEach((n) => n && set.add(n))
+          self.attributes.class = [...set].join(' ')
+        },
+        remove: (...names) => {
+          const set = new Set(self._classNames())
+          names.forEach((n) => set.delete(n))
+          self.attributes.class = [...set].join(' ')
+        },
+        contains: (name) => self._classNames().includes(name),
+        toggle: (name) => {
+          if (self._classNames().includes(name)) self.classList.remove(name)
+          else self.classList.add(name)
+        },
+      }
+    }
+  }
+
+  // ---------- 便捷读取 ----------
+  get children() {
+    return this.childNodes.filter((n) => n.nodeType === 1)
+  }
+
+  get firstChild() {
+    return this.childNodes[0] ?? null
+  }
+
+  get lastChild() {
+    return this.childNodes[this.childNodes.length - 1] ?? null
+  }
+
+  get nextSibling() {
+    if (!this.parentNode) return null
+    const list = this.parentNode.childNodes
+    const index = list.indexOf(this)
+    return index >= 0 ? (list[index + 1] ?? null) : null
+  }
+
+  get previousSibling() {
+    if (!this.parentNode) return null
+    const list = this.parentNode.childNodes
+    const index = list.indexOf(this)
+    return index > 0 ? (list[index - 1] ?? null) : null
+  }
+
+  get className() {
+    return this.attributes.class ?? ''
+  }
+
+  set className(value) {
+    this.attributes.class = String(value ?? '')
+  }
+
+  get value() {
+    return this._value
+  }
+
+  set value(value) {
+    this._value = value == null ? '' : String(value)
+  }
+
+  get disabled() {
+    return this.attributes.disabled === '' || this.attributes.disabled === true
+  }
+
+  set disabled(value) {
+    if (value) this.attributes.disabled = ''
+    else delete this.attributes.disabled
+  }
+
+  get dataset() {
+    return this._data
+  }
+
+  /** 元素上的所有文本（递归拼接，用于断言「界面上到底显示了什么」） */
+  get textContent() {
+    if (this.nodeType !== 1) return this._text
+    return this.childNodes.map((c) => (c.nodeType === 1 ? c.textContent : c._text)).join('')
+  }
+
+  set textContent(value) {
+    // Vue 在 mount 时会用 `container.textContent = ''` 清空容器
+    this.childNodes.forEach((c) => (c.parentNode = null))
+    this.childNodes = []
+    if (value !== '' && value != null && this.nodeType === 1) {
+      this.appendChild(createShimText(String(value)))
+    } else {
+      this._text = String(value ?? '')
+    }
+  }
+
+  get innerHTML() {
+    return this._html ?? ''
+  }
+
+  set innerHTML(value) {
+    // ⚠️ 不解析 HTML —— 只记录，便于测试断言。真实挂载走 createElement 路径，不依赖它。
+    this._html = String(value ?? '')
+    this.childNodes.forEach((c) => (c.parentNode = null))
+    this.childNodes = []
+  }
+
+  _classNames() {
+    return (this.attributes.class ?? '').split(/\s+/).filter(Boolean)
+  }
+
+  // ---------- 树操作 ----------
+  appendChild(child) {
+    return this.insertBefore(child, null)
+  }
+
+  insertBefore(child, anchor) {
+    if (child.parentNode) child.parentNode.removeChild(child)
+    child.parentNode = this
+    if (anchor == null) {
+      this.childNodes.push(child)
+    } else {
+      const index = this.childNodes.indexOf(anchor)
+      if (index < 0) this.childNodes.push(child)
+      else this.childNodes.splice(index, 0, child)
+    }
+    return child
+  }
+
+  removeChild(child) {
+    const index = this.childNodes.indexOf(child)
+    if (index >= 0) {
+      this.childNodes.splice(index, 1)
+      child.parentNode = null
+    }
+    return child
+  }
+
+  replaceChild(newChild, oldChild) {
+    const index = this.childNodes.indexOf(oldChild)
+    if (index < 0) return oldChild
+    if (newChild.parentNode) newChild.parentNode.removeChild(newChild)
+    this.childNodes[index] = newChild
+    newChild.parentNode = this
+    oldChild.parentNode = null
+    return oldChild
+  }
+
+  cloneNode(deep = false) {
+    const copy = new ShimNode(this.nodeType, this.nodeName)
+    copy.attributes = { ...this.attributes }
+    copy._value = this._value
+    copy._text = this._text
+    if (deep) this.childNodes.forEach((c) => copy.appendChild(c.cloneNode(true)))
+    return copy
+  }
+
+  /**
+   * 真实 DOM 的 `Node.getRootNode()`（Vue 的 vModelText 在 beforeUpdate 里用它判断
+   * 元素是否还在文档中）。最小实现：向上走到根。
+   */
+  getRootNode() {
+    let node = this
+    while (node.parentNode) node = node.parentNode
+    return node
+  }
+
+  contains(other) {
+    if (!other) return false
+    if (other === this) return true
+    return this.childNodes.some((c) => c.nodeType === 1 && c.contains(other))
+  }
+
+  // ---------- 属性 ----------
+  setAttribute(name, value) {
+    this.attributes[name] = value == null ? '' : String(value)
+    if (name === 'value') this._value = this.attributes[name]
+    if (name.startsWith('data-')) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+      this._data[key] = this.attributes[name]
+    }
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name)
+      ? this.attributes[name]
+      : null
+  }
+
+  removeAttribute(name) {
+    delete this.attributes[name]
+  }
+
+  hasAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name)
+  }
+
+  // ---------- 事件 ----------
+  addEventListener(type, handler) {
+    if (!this._listeners[type]) this._listeners[type] = []
+    this._listeners[type].push(handler)
+  }
+
+  removeEventListener(type, handler) {
+    const list = this._listeners[type]
+    if (!list) return
+    const index = list.indexOf(handler)
+    if (index >= 0) list.splice(index, 1)
+  }
+
+  /** 触发事件（测试用；会调用全部监听器，同真实 DOM 的冒泡顺序为「自身 → 祖先」） */
+  dispatchEvent(event) {
+    const type = typeof event === 'string' ? event : event.type
+    const payload = typeof event === 'string' ? { type, target: this } : { target: this, ...event }
+    let node = this
+    while (node) {
+      const list = node._listeners[type]
+      if (list) for (const handler of [...list]) handler.call(node, payload)
+      node = node.parentNode
+    }
+    return true
+  }
+
+  // ---------- 查询 ----------
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+
+  querySelectorAll(selector) {
+    const out = []
+    const matches = (node) => matchesSelector(node, selector)
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1) continue
+        if (matches(child)) out.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return out
+  }
+
+  /** 测试便利方法（非标准）：按标签名收集 */
+  find(tagName) {
+    const upper = tagName.toUpperCase()
+    const out = []
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1) continue
+        if (child.tagName === upper) out.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return out
+  }
+
+  /** 测试便利方法（非标准）：收集「文本里含 needle」的元素 */
+  findByText(needle) {
+    return this.find('*').filter((el) => el.textContent.includes(needle))
+  }
+}
+
+/** 极简选择器匹配：支持 `tag` / `.class` / `#id` / `[attr]` / `[attr="v"]` */
+function matchesSelector(node, selector) {
+  if (node.nodeType !== 1) return false
+  const sel = selector.trim()
+  if (sel.startsWith('[')) {
+    const inner = sel.slice(1, -1)
+    const [name, rawValue] = inner.split('=')
+    if (rawValue === undefined) return node.hasAttribute(name)
+    return node.getAttribute(name) === rawValue.replace(/^["']|["']$/g, '')
+  }
+  if (sel.startsWith('.')) return node._classNames().includes(sel.slice(1))
+  if (sel.startsWith('#')) return node.getAttribute('id') === sel.slice(1)
+  return node.tagName === sel.toUpperCase()
+}
+
+/** 一个「够用」的 style 对象：同时支持 `style.color = x` 与 `style.setProperty('--x', y)` */
+function createStyle() {
+  const store = {}
+  const style = {
+    setProperty(name, value) {
+      store[name] = value
+      style[name] = value
+    },
+    removeProperty(name) {
+      delete store[name]
+      delete style[name]
+      return ''
+    },
+    getPropertyValue(name) {
+      return store[name] ?? ''
+    },
+    get cssText() {
+      return Object.entries(store)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('; ')
+    },
+    set cssText(value) {
+      for (const key of Object.keys(store)) delete store[key]
+      String(value ?? '')
+        .split(';')
+        .forEach((piece) => {
+          const index = piece.indexOf(':')
+          if (index > 0) store[piece.slice(0, index).trim()] = piece.slice(index + 1).trim()
+        })
+    },
+  }
+  return style
+}
+
+function createShimText(text) {
+  const node = new ShimNode(3, '#text')
+  node._text = text
+  return node
+}
+
+/** ShadowRoot 占位类（本项目不用 Shadow DOM；仅让 `instanceof ShadowRoot` 能求值） */
+class ShimShadowRoot extends ShimNode {}
+
+class ShimDocument extends ShimNode {
+  constructor() {
+    super(9, '#document')
+    this.body = new ShimNode(1, 'body')
+    this.documentElement = new ShimNode(1, 'html')
+    this.head = new ShimNode(1, 'head')
+    this.documentElement.appendChild(this.head)
+    this.documentElement.appendChild(this.body)
+    this.appendChild(this.documentElement)
+    this.activeElement = null
+    this.visibilityState = 'visible'
+  }
+
+  createElement(tagName) {
+    return new ShimNode(1, String(tagName))
+  }
+
+  createElementNS(_ns, tagName) {
+    return new ShimNode(1, String(tagName))
+  }
+
+  createTextNode(text) {
+    return createShimText(String(text))
+  }
+
+  createComment(text) {
+    const node = new ShimNode(8, '#comment')
+    node._text = String(text)
+    return node
+  }
+
+  querySelector(selector) {
+    if (selector === 'body') return this.body
+    if (selector === 'head') return this.head
+    if (selector === 'html') return this.documentElement
+    return super.querySelector(selector)
+  }
+
+  querySelectorAll(selector) {
+    if (selector === 'body') return [this.body]
+    return super.querySelectorAll(selector)
+  }
+}
+
+/**
+ * 安装最小 DOM 到全局；返回 { document, window, cleanup }。
+ *
+ * ⚠️ 必须在 import Vue 之前调用（见文件头）。
+ */
+export function installDom() {
+  const document = new ShimDocument()
+
+  const window = {
+    document,
+    location: { href: 'http://localhost/', search: '', hash: '', pathname: '/' },
+    navigator: { userAgent: 'node-shim', language: 'zh-CN' },
+    localStorage: createStorage(),
+    sessionStorage: createStorage(),
+    setTimeout: (fn, ms, ...args) => setTimeout(fn, ms, ...args),
+    clearTimeout: (id) => clearTimeout(id),
+    setInterval: (fn, ms, ...args) => setInterval(fn, ms, ...args),
+    clearInterval: (id) => clearInterval(id),
+    requestAnimationFrame: (fn) => setTimeout(() => fn(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+  }
+  window.window = window
+  window.self = window
+  window.top = window
+
+  // Element / Node / Document 构造器：Vue 的 vModelText 会用 `instanceof Document`
+  // 判断元素是否在文档中（见下面 installDom 里注入的全局类）。
+  const globalStore = {
+    document,
+    window,
+    navigator: window.navigator,
+    location: window.location,
+    localStorage: window.localStorage,
+    sessionStorage: window.sessionStorage,
+    getComputedStyle: window.getComputedStyle,
+    requestAnimationFrame: window.requestAnimationFrame,
+    cancelAnimationFrame: window.cancelAnimationFrame,
+    matchMedia: window.matchMedia,
+    // ★ 类必须与真实实例对应：document 是 ShimDocument 的实例，
+    //   所以 `document instanceof Document` 必须为 true，否则 Vue 会抛 ReferenceError
+    Document: ShimDocument,
+    ShadowRoot: ShimShadowRoot,
+    Element: ShimNode,
+    HTMLElement: ShimNode,
+    SVGElement: ShimNode,
+    Node: ShimNode,
+  }
+
+  for (const [key, value] of Object.entries(globalStore)) {
+    if (globalThis[key] === undefined) globalThis[key] = value
+  }
+  // document / window 必须强制覆盖（Node 里本来没有，但有 polyfill 时也要以我们为准）
+  globalThis.document = document
+  globalThis.window = window
+
+  return {
+    document,
+    window,
+    cleanup() {
+      for (const key of Object.keys(globalStore)) {
+        if (globalThis[key] === globalStore[key]) delete globalThis[key]
+      }
+    },
+  }
+}
+
+function createStorage() {
+  const map = new Map()
+  return {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: (key) => map.delete(key),
+    clear: () => map.clear(),
+    key: (index) => [...map.keys()][index] ?? null,
+    get length() {
+      return map.size
+    },
+  }
+}

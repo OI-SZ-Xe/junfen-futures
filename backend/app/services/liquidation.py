@@ -3,13 +3,20 @@
 #
 # 设计说明（设计文档 8.3 强平 / 9.2 爆仓后处理 / 7.5 爆仓后处理）
 # ------------------------------------------------------------------
-# 【爆仓触发条件】（用户确认规则）
-#   保证金率 ≤ 0.5%（settings.MAINTENANCE_MARGIN）
+# 【爆仓触发条件】（用户确认规则 + A145 分档改制）
+#   保证金率 ≤ **该持仓开仓时锁定的维持保证金率**
+#     保持按杠杆分档：1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%
+#     （方案 A：门槛越低=触发越晚=越宽松，所以低杠杆档的值反而最小）
+#     · 该门槛存在 positions.maintenance_margin_rate（开仓时锁定），
+#       所以**新规则不会回头改动已持仓玩家的爆仓线**。
+#     · 旧持仓（该列为 NULL）一律按改制前的 0.5% 处理。
+#     · 账户层面：只要**任意一笔**自己的门槛被击穿，就进入强平流程。
 #   保证金率 = (账户权益 − Σ 占用保证金) ÷ Σ 占用保证金
 #
 # 【强平顺序】（用户确认规则：先平亏损最大，已确认为最终规则）
 #   按浮动盈亏**从小到大**排序（最亏的排最前），逐个平仓；
-#   每平一个就重新计算保证金率，一旦回升到 0.5% 以上立即停止。
+#   每平一个就重新计算保证金率，**逐笔**判该笔自己的门槛：
+#   未被击穿的持仓**不会被连带平掉**（分档后不同持仓门槛不同，见 liquidate 内的长注释）。
 #   依据：设计文档 8.3 的文字注释「按亏损最大排序」；
 #   同一段伪代码里的 sorted(..., reverse=True) 与注释矛盾，已确认为**笔误**，
 #   以文字注释为准（即升序）。
@@ -66,9 +73,9 @@ from app.services.position import (
     close_position,
     fetch_open_positions,
     is_liquidation_triggered,
-    maintenance_margin,
     money,
     open_only,
+    position_maintenance_margin,
     risk_snapshot,
     unrealized_pnl,
 )
@@ -212,8 +219,8 @@ async def liquidate(
 
     流程：
       1) 取全部未平仓持仓，按「亏损最大优先」排序
-      2) 逐个平仓（reason=liquidated）
-      3) 每平一个就重新计算保证金率；回升到 0.5% 以上立即停止
+      2) 逐个平仓（reason=liquidated）—— **逐笔判该笔自己的门槛**（A145 分档改制）
+      3) 每平一个就重新计算保证金率；该笔自己的门槛不再被击穿则跳过它
       4) 全部平完后判定爆仓后去向；若判定为 rooftop 则写上天台记录
 
     :param positions: 已查出的持仓；None 表示自行查询
@@ -233,11 +240,14 @@ async def liquidate(
     #   这是排查保证金率类问题最有用的一条 —— 它把
     #   「强平判定当时实际看到的四个数」一次性固定下来。
     #   没有它时只能从结果反推（本轮 P0 就是靠人工反推才定位到的）。
+    #
+    # ★ A145 起门槛按持仓分档，因此额外打出**逐笔门槛**：
+    #   否则出现“为什么平了它、却没平另一笔”时无法回答。
     logger.warning(
-        "强平开始 user=%s 门槛(margin_ratio<=%s) 快照ratio=%s | %s",
+        "强平开始 user=%s 快照ratio=%s 逐笔门槛=%s | %s",
         user.id,
-        maintenance_margin(),
         ratio_before,
+        {p.id: str(position_maintenance_margin(p)) for p in open_positions},
         risk_snapshot(user, open_positions),
     )
 
@@ -263,6 +273,26 @@ async def liquidate(
         if not position.is_open:
             continue
 
+        # ---- 3. 逐笔判门槛 → 恢复即停 ----
+        #
+        # ★★ 为什么在循环内逐笔判（A145 改制；旧行为是“全程用同一个 0.5%”）：
+        #   门槛现在**跟着持仓走**（1~10 倍 0.10% / 11~100 倍 0.25% / 101~1000 倍 0.50%，
+        #   开仓时锁定）。而账户层面的保证金率只有一个，两者相遇时只能逐笔比：
+        #     · 该笔：`ratio <= 该笔自己的门槛` → 平它；否则**跳过它**（不连带）。
+        #   举例（ratio = 0.6%，手上一笔 1 倍 + 一笔 500 倍）：
+        #     1 倍（门槛 0.10%）→ 未击穿，不动；500 倍（门槛 0.50%）→ 被击穿，平它。
+        #   ★ 方案 A 之后“低杠杆更宽松”，所以先被击中通常是**高杠杆**那笔。
+        #   若用“全账户取最大门槛”就会把 500 倍那笔一起平掉（比它自己的规则严）；
+        #   若取最小门槛，1 倍那笔就永远不会爆（分档形同虚设）。
+        #
+        # ★ 退化性：当所有持仓门槛相同时（例如全是改制前的旧持仓 0.5%），
+        #   本循环与旧实现逐字节等价 —— 旧行为不被本次改动破坏。
+        remaining = open_only(positions)
+        if not remaining:
+            break  # 已无持仓，无需再平
+        if calc_margin_ratio(user, remaining) > position_maintenance_margin(position):
+            continue
+
         close_result = await close_position(
             session,
             user,
@@ -270,13 +300,6 @@ async def liquidate(
             reason=SettlementReason.LIQUIDATED,
         )
         result.closed.append(close_result)
-
-        # ---- 3. 恢复即停：重新计算剩余持仓的保证金率 ----
-        remaining = open_only(positions)
-        if not remaining:
-            break  # 已无持仓，无需再平
-        if calc_margin_ratio(user, remaining) > maintenance_margin():
-            break
 
     # ---- 4. 强平后状态 + 爆仓后去向 ----
     return await finalize_liquidation(session, user, result, positions)

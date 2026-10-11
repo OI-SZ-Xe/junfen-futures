@@ -40,6 +40,8 @@ import { computed, ref, watch } from 'vue'
 
 import { useDirectorStore } from '@/stores'
 import { formatCompact, formatMoney } from '@/utils/format'
+// ★ 数字输入框统一取值入口（同时接受 string 与 number，避免手打后 .trim() 抛异常）
+import { parseNumberInput, type NumberInputValue } from '@/utils/numberInput'
 import type { ChannelPlayer } from '@/types/model'
 
 /** 操作类型 */
@@ -64,8 +66,14 @@ const directorStore = useDirectorStore()
 
 /** 密码输入（仅在未验证窗口内时使用） */
 const password = ref('')
-/** 改资金金额（字符串，允许负号与中间态） */
-const amountInput = ref('')
+/**
+ * 改资金金额（**可为负**，允许输入中间态）。
+ *
+ * ★★ 类型 `string | number`：`<input type="number">` 的 v-model 会把手打的值
+ *   转成 number。旧代码 `ref('')` + `.trim()` → 导演手打金额后
+ *   `amount` computed 抛 TypeError，弹窗里“确认”按钮看上去点了没反应。
+ */
+const amountInput = ref<NumberInputValue>('')
 /** 本地校验提示 */
 const localError = ref<string | null>(null)
 
@@ -80,10 +88,9 @@ const remainText = computed(() => directorStore.unlockRemainingText)
 
 /** 改资金金额解析（可为负；0 或非法返回 null） */
 const amount = computed<number | null>(() => {
-  const raw = amountInput.value.trim()
-  if (!raw) return null
-  const value = Number.parseFloat(raw)
-  if (!Number.isFinite(value) || value === 0) return null
+  // ★ 不要写 amountInput.value.trim()（手打后它是 number）
+  const value = parseNumberInput(amountInput.value)
+  if (value === null || value === 0) return null
   return value
 })
 

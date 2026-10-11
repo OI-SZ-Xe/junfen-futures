@@ -36,6 +36,8 @@ import { computed, ref } from 'vue'
 
 import { useDirectorStore, useSymbolStore } from '@/stores'
 import { EVENT_ICONS, EVENT_LABELS } from '@/utils/constants'
+// ★ 数字输入框统一取值入口（同时接受 string 与 number）
+import { isBlankInput, parseNumberInput, type NumberInputValue } from '@/utils/numberInput'
 import type { DirectorEventType } from '@/api/director'
 
 const directorStore = useDirectorStore()
@@ -108,27 +110,33 @@ async function handlePreset(eventType: DirectorEventType): Promise<void> {
 const customType = ref<DirectorEventType>('quiz')
 /** 自定义事件影响的品种（空数组 = 全部） */
 const customSymbols = ref<string[]>([])
-/** 幅度（字符串，允许留空 = 随机） */
-const customMagnitude = ref('')
+/**
+ * 幅度（**允许留空 = 随机**）。
+ *
+ * ★★ 类型 `string | number`：`<input type="number">` 的 v-model 会把手打的值
+ *   转成 number。旧代码 `ref('')` + `.trim()` → 导演手打幅度后
+ *   `parsedMagnitude` / `magnitudeInvalid` 两个 computed 直接抛 TypeError，
+ *   界面上就是「填了幅度、点触发、没反应」。
+ */
+const customMagnitude = ref<NumberInputValue>('')
 
 /** 方向（仅当填了幅度时生效） */
 const customDirection = ref<1 | -1>(1)
 
 /** 解析幅度（留空返回 undefined = 让后端随机） */
 const parsedMagnitude = computed<number | undefined>(() => {
-  const raw = customMagnitude.value.trim()
-  if (!raw) return undefined
-  const value = Number.parseFloat(raw)
-  if (!Number.isFinite(value) || value === 0) return undefined
+  // ★ 判空与取值都走统一入口（手打后 ref 里是 number，用字符串方法会崩）
+  if (isBlankInput(customMagnitude.value)) return undefined
+  const value = parseNumberInput(customMagnitude.value)
+  if (value === null || value === 0) return undefined
   return Math.abs(value) * customDirection.value
 })
 
 /** 幅度输入是否非法（填了但不是数字 / 是 0） */
 const magnitudeInvalid = computed(() => {
-  const raw = customMagnitude.value.trim()
-  if (!raw) return false
-  const value = Number.parseFloat(raw)
-  return !Number.isFinite(value) || value === 0
+  if (isBlankInput(customMagnitude.value)) return false
+  const value = parseNumberInput(customMagnitude.value)
+  return value === null || value === 0
 })
 
 /** 切换品种选择 */

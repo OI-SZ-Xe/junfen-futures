@@ -57,6 +57,12 @@ import OrderTypeTabs from './OrderTypeTabs.vue'
 
 import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
 import { formatCountdown, formatMoney, formatPrice, nowMs } from '@/utils/format'
+// ★ 数字输入框统一取值入口（同时接受 string 与 number）+ 数字输入的 ref 类型
+import {
+  isBlankInput,
+  parseNumberInput,
+  type NumberInputValue,
+} from '@/utils/numberInput'
 import type { OrderResult, OrderSide, OrderType } from '@/types/model'
 
 // ===========================================================================
@@ -99,10 +105,18 @@ const userStore = useUserStore()
 const symbol = ref(props.defaultSymbol)
 const orderType = ref<OrderType>('market')
 const leverage = ref(0)
-/** 数量用字符串而不是 number：允许玩家输入过程中的中间态（如 "1." 或 ""） */
-const quantityInput = ref('10')
-/** 限价单委托价 */
-const priceInput = ref('')
+/**
+ * 数量输入。
+ *
+ * ★★ 类型必须是 `string | number`（曾经写成 `ref('10')` 是**错的**）：
+ *   `<input type="number">` 上的 `v-model` 会被 Vue 自动转成 number，
+ *   于是 `quantityInput.value.trim()` 在用户**手打一个字之后**就抛 TypeError，
+ *   而异常抛在 computed 里 → 界面只是“点了没反应”（无提示/无请求）。
+ *   ⚠️ 取值一律走 `parseNumberInput()`（utils/numberInput.ts），不要用字符串方法。
+ */
+const quantityInput = ref<NumberInputValue>('10')
+/** 限价单委托价（类型注意点同上） */
+const priceInput = ref<NumberInputValue>('')
 /** 提交中（防重复提交；store 也有一层，这是为了禁用 UI） */
 const submitting = ref(false)
 
@@ -137,8 +151,8 @@ const effectivePrice = computed<number | null>(() => {
   if (orderType.value === 'market') {
     return currentPrice.value
   }
-  const parsed = Number.parseFloat(priceInput.value)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  const parsed = parseNumberInput(priceInput.value)
+  return parsed !== null && parsed > 0 ? parsed : null
 })
 
 // ===========================================================================
@@ -146,11 +160,10 @@ const effectivePrice = computed<number | null>(() => {
 // ===========================================================================
 /** 解析后的数量（非法的输入返回 null，而不是 0 —— 0 会被误当成有效值） */
 const quantity = computed<number | null>(() => {
-  const raw = quantityInput.value.trim()
-  if (!raw) return null
-  const parsed = Number.parseFloat(raw)
-  if (!Number.isFinite(parsed)) return null
-  return parsed
+  // ★ 统一走 parseNumberInput：它同时接受 string（快捷按钮赋值）与 number（手打），
+  //   并能正确处理 "1,000" 这种带千分位的粘贴值。
+  //   旧代码写的是 quantityInput.value.trim() —— 手打一笔就抛 TypeError（见 ref 声明处说明）。
+  return parseNumberInput(quantityInput.value)
 })
 
 /**
@@ -301,14 +314,17 @@ function handleMaxQuantity(): void {
 
 /** 保证金率预警：高杠杆下的爆仓缓冲（仅提示，不阻止下单） */
 const riskHint = computed(() => {
-  const mm = positionStore.maintenanceMargin
+  // ★ A145：用**当前选中杠杆对应的门槛**，而不是全局值。
+  //   1~10 倍是 0.10%、101~1000 倍是 0.50%（方案 A：低杠杆更宽松）——
+  //   写死 0.5% 会让 1 倍杠杆的提示文案与真实爆仓线不一致（相差一倍）。
+  const mm = positionStore.maintenanceMarginFor(leverage.value)
   const lev = leverage.value
   if (lev === 0) return null
   // 粗略估算：价格反向波动约 (1/lever) 才会亏完保证金
   const movePct = (1 / lev) * 100
   return {
     movePct,
-    text: `价格反向波动约 ${movePct.toFixed(2)}% 即触及爆仓线（维持保证金率 ${(mm * 100).toFixed(1)}%）`,
+    text: `价格反向波动约 ${movePct.toFixed(2)}% 即触及爆仓线（维持保证金率 ${(mm * 100).toFixed(2)}%）`,
   }
 })
 
@@ -360,8 +376,10 @@ watch(orderType, (next) => {
     priceInput.value = ''
     // 市价单不挂单，清掉倒计时（否则会残留上一个限价单的倒计时）
     stopCountdown()
-  } else if (next === 'limit' && priceInput.value === '') {
+  } else if (next === 'limit' && isBlankInput(priceInput.value)) {
     // 切到限价单时，用当前价预填委托价（最常见操作：就按现价挂）
+    // ⚠️ 判空必须用 isBlankInput（而不是 `=== ''`）：手打过的输入框里是 **number**，
+    //    用严格相等跟空字符串比永远为 false，这个预填分支就会静默失效。
     const current = currentPrice.value
     if (current !== null) {
       priceInput.value = current.toFixed(2)

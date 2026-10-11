@@ -37,6 +37,7 @@ from app.schemas.trade import (
     CloseRequest,
     CloseResultOut,
     LeverageTierOut,
+    MaintenanceMarginTierOut,
     OrderResultOut,
     TradeOut,
     TradeRulesResponse,
@@ -49,6 +50,7 @@ from app.services.position import (
     fetch_open_positions,
     fee_rate,
     maintenance_margin,
+    maintenance_margin_tier_table,
     money,
     open_only,
     total_unrealized_pnl,
@@ -122,7 +124,13 @@ async def get_trade_rules(
             for threshold, max_leverage in LEVERAGE_TIERS
         ],
         fee_rate=float(fee_rate()),
+        # 高杠杆档 / 旧口径（保留字段：前端旧版本与旧测试都在用）
         maintenance_margin=float(maintenance_margin()),
+        # ★ A145：完整分档表（低 → 高）。前端按它算“当前杠杆对应的门槛”，
+        #   不得再默认使用 maintenance_margin —— 那会静默地按 0.5% 误判低杠杆。
+        maintenance_margins=[
+            MaintenanceMarginTierOut(**tier) for tier in maintenance_margin_tier_table()
+        ],
         min_quantity=MIN_QUANTITY,
         limit_order_ttl_s=LIMIT_ORDER_TTL_S,
         zero_leverage_effective=ZERO_LEVERAGE_EFFECTIVE,

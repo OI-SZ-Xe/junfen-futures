@@ -53,10 +53,16 @@ __all__ = [
     # 基础工具
     "MONEY_QUANT",
     "MIN_QUANTITY",
+    "ZERO_LEVERAGE_EFFECTIVE",
     "money",
     "pnl_ratio",
     "fee_rate",
+    "effective_leverage",
     "maintenance_margin",
+    "maintenance_margin_for_leverage",
+    "maintenance_margin_tier_table",
+    "position_maintenance_margin",
+    "positions_at_risk",
     "now_utc",
     # 价格接口（占位）
     "get_current_price",
@@ -93,6 +99,34 @@ MONEY_QUANT: Decimal = Decimal("0.0001")
 
 # 最小下单量：1 手（设计文档 6.4 / 用户确认规则：1 手 = 1 币，最小 1 手）。
 MIN_QUANTITY: Decimal = Decimal("1")
+
+# 【杠杆 0 倍的含义】（决策 #1，已确认）
+#   leverage=0 时保证金公式 price × quantity ÷ 0 会除零，
+#   因此把 0 定义为「不加杠杆」= 等价的 1 倍，保证金 = 全额名义价值。
+#   UI 约定：滑块最小值**显示为 0**，但提交给后端的值映射为 1；
+#   后端同样接受 0（经本常量归一为 1），两条路径结果一致。
+#
+# ★★ 为什么它定义在 position.py 而不是 trade.py（A145 本轮搬迁，仅换位置、不改语义）：
+#   维持保证金率现在也要按杠杆分档，而 0 → 1 的归一必须与保证金计算用**同一个函数**
+#   （否则会出现“保证金按 1 倍算、阈值按 0 倍算”这种没人数得清的分歧）。
+#   而 position.py 是「资金数学的唯一真源」，且 **trade.py 依赖 position.py**（反向不行）。
+#   因此把它放这里，trade.py 再导出同名符号（from ... import effective_leverage），
+#   既保持全项目单一实现，又不改动任何调用方的 import。
+ZERO_LEVERAGE_EFFECTIVE: int = 1
+
+
+def effective_leverage(leverage: Any) -> int:
+    """把「0 倍」映射为实际参与保证金/门槛计算的有效杠杆。
+
+    :param leverage: 杠杆倍数（允许 0、字符串、Decimal、None）
+    :return: 有效杠杆（保证 ≥ 1）
+    """
+    try:
+        value = int(to_decimal(leverage))
+    except (TypeError, ValueError, ArithmeticError):
+        # 脏数据不得拖曳计算：按最保守的“不加杠杆”处理
+        return ZERO_LEVERAGE_EFFECTIVE
+    return value if value > 0 else ZERO_LEVERAGE_EFFECTIVE
 
 
 # ===========================================================================
@@ -133,8 +167,185 @@ def fee_rate() -> Decimal:
 
 
 def maintenance_margin() -> Decimal:
-    """维持保证金率（爆仓线 0.5%）。"""
+    """**旧口径 / 高杠杆档**的维持保证金率（0.5%）。
+
+    ⚠️ 自本轮（按杠杆分档）起，它不再等于“全系统唯一的爆仓线”：
+        · 新开的仓：门槛按**开仓时的杠杆**分档（用 `maintenance_margin_for_leverage()`），
+          并锁定在 `position.maintenance_margin_rate` 上；
+        · 旧持仓（该列为 NULL）：仍然用本函数的 0.5% ——
+          「已有持仓不因新规则变化」。
+        · /api/trade/rules 的 `maintenance_margin` 字段也继续返回它，
+          作为「高杠杆档」的值与向后兼容的默认值。
+
+    ★ 想拿“某笔持仓的门槛”请用 `position_maintenance_margin(position)`；
+      想拿“某个杠杆的门槛”请用 `maintenance_margin_for_leverage(leverage)`。
+      不要在新代码里直接调本函数做判定 —— 那会把分档规则绕过掉。
+    """
     return Decimal(str(settings.MAINTENANCE_MARGIN))
+
+
+# ===========================================================================
+# 维持保证金率分档（A145）
+# ===========================================================================
+def _maintenance_margin_tiers() -> tuple[tuple[int, Decimal], ...]:
+    """分档表：(杠杆上限, 门槛)。**从低到高排列**，最后一项是“以上全包”。
+
+    表由配置拼出（不是写死常量），以便部署时用环境变量调；
+    但**边界与数量关系**由下方断言守住，避免配成“低杠杆门槛反而更低”。
+    """
+    return (
+        (
+            settings.MAINTENANCE_MARGIN_LOW_MAX_LEVERAGE,
+            Decimal(str(settings.MAINTENANCE_MARGIN_LOW)),
+        ),
+        (
+            settings.MAINTENANCE_MARGIN_MID_MAX_LEVERAGE,
+            Decimal(str(settings.MAINTENANCE_MARGIN_MID)),
+        ),
+        # 高杠杆档与旧口径同一个值（= MAINTENANCE_MARGIN），故用 maintenance_margin()
+        (10**9, maintenance_margin()),
+    )
+
+
+def _validate_tiers(tiers: tuple[tuple[int, Decimal], ...]) -> None:
+    """配置自检：边界递增 + 门槛随杠杆升高而**非递减**（杠杆越低、要求留的缓冲越小）。
+
+    ★★ 为什么这里的方向容易搞反，以及为什么必须用断言钉住它
+      强平条件是 `ratio ≤ 门槛`。ratio = (可用资金 + 浮盈) ÷ 占用保证金，
+      所以 **门槛越低 → 触发越晚 → 越宽松**。
+      用户拍板的方案是「低杠杆更宽松」→ 低杠杆档的值必须**小于等于**高杠杆档。
+      反过来（低杠杆给更大的门槛）会把低杠杆变得比现在更严 —— 那是被否掉的方案。
+      而搞反是**静默的**：系统不会报错，只是低杠杆玩家被莫名其妙地提前爆掉，
+      或高杠杆玩家怎么都不会爆。所以这里必须启动即崩，而不是等玩家上门。
+    """
+    max_so_far = 0
+    rate_so_far: Optional[Decimal] = None
+    for max_leverage, rate in tiers:
+        if max_leverage <= max_so_far:
+            raise ValueError(
+                "维持保证金率分档的杠杆上限必须严格递增，"
+                f"收到 {max_leverage}（上一个 {max_so_far}）"
+            )
+        if rate_so_far is not None and rate < rate_so_far:
+            raise ValueError(
+                "维持保证金率必须**随杠杆升高而单调不降**（门槛越低=触发越晚=越宽松；\n"
+                "低杠杆应当更宽松，所以低杠杆档的值不能大于高杠杆档），"
+                f"收到 {rate} < 上一档 {rate_so_far}"
+            )
+        max_so_far = max_leverage
+        rate_so_far = rate
+
+
+def maintenance_margin_for_leverage(leverage: Any) -> Decimal:
+    """按**杠杆**取维持保证金率（本轮新规则）。
+
+    分档（用户拍板方案 A：**低杠杆更宽松**）：
+        1~10   倍 → 0.10%
+        11~100 倍 → 0.25%
+        101~1000 倍 → 0.50%
+
+    ★ 门槛越低 = 触发越晚 = 越宽松（因为判定是 `ratio ≤ 门槛`）。
+      1 倍杠杆下最大资金占用从 **99.4925%**（旧 0.5%）提到 **99.8999%**。
+
+    ★ 三个必须写清楚的边界：
+      1) `leverage = 0` 先经 `effective_leverage()` 归一到 **1 倍** → 用 0.10% 档。
+         （0 在本项目语义是“不加杠杆、全额保证金”，风险特征等同 1 倍。）
+      2) 边界含端点：**10 倍用 0.10%**（低档）、**11 倍用 0.25%**（中档）。
+      3) 超出上限（>1000）与技术上的负数一律归入最高档（0.50%）——
+         该情况下单入口已经拦住（validate_leverage），这里只做不得抛错的兑底。
+
+    :param leverage: 杠杆倍数（允许 0；允许字符串/Decimal，内部会转 int）
+    """
+    try:
+        raw = int(to_decimal(leverage))
+    except (TypeError, ValueError, ArithmeticError):
+        # 脏数据不拖垮行情巡检：归到最高档（最宽松），宁可少爆也不误爆。
+        # （下单入口有 schema 校验，正常不可能走到这里。）
+        return maintenance_margin()
+
+    tiers = _maintenance_margin_tiers()
+    _validate_tiers(tiers)
+
+    # ★ 用 effective_leverage 把 0 → 1（与保证金计算用的是同一个函数，不会分叉）
+    eff = effective_leverage(raw)
+    for max_leverage, rate in tiers:
+        if eff <= max_leverage:
+            return rate
+    return tiers[-1][1]  # 理论上不可达（最后一档上限极大）
+
+
+def maintenance_margin_tier_table() -> list[dict[str, Any]]:
+    """分档表（供 /api/trade/rules 下发与文档/前端展示）。
+
+    :return: `[{min_leverage, max_leverage, rate}, ...]`（低 → 高）
+             `max_leverage` 为 None 表示“该档及以上”。
+    """
+    tiers = _maintenance_margin_tiers()
+    _validate_tiers(tiers)
+    table: list[dict[str, Any]] = []
+    low = 1  # 对外展示从 1 倍起（0 倍已归一到 1）
+    for index, (max_leverage, rate) in enumerate(tiers):
+        is_last = index == len(tiers) - 1
+        table.append(
+            {
+                "min_leverage": low,
+                "max_leverage": None if is_last else max_leverage,
+                "rate": float(rate),
+            }
+        )
+        low = max_leverage + 1
+        if is_last:
+            break
+    return table
+
+
+def position_maintenance_margin(position: Position) -> Decimal:
+    """取**某笔持仓**的维持保证金率（爆仓线）。
+
+    优先用开仓时锁定的 `position.maintenance_margin_rate`；
+    为 NULL（改制前的旧持仓 / 手工造的测试数据）时退回旧规则 0.5%。
+
+    ★★ 「不因新规则变化」是靠这一行实现的：
+      旧持仓永远不会因为门槛分档而改变自己的爆仓线。
+      反过来，若这里改成 `maintenance_margin_for_leverage(position.leverage)`，
+      那么本次规则调整会**当场抬高**所有低杠杆老持仓的门槛 → 直接爆掉一批玩家。
+      这正是用户明确要求避免的事，也是这个列存在的唯一理由。
+    """
+    locked = position.maintenance_margin_rate
+    if locked is None:
+        return maintenance_margin()
+    return Decimal(str(locked))
+
+
+def positions_at_risk(user: User, positions: Iterable[Position]) -> list[Position]:
+    """返回「**自身门槛已被击穿**」的持仓（按亏损最大优先）。
+
+    ★ 为什么是“按持仓各自的门槛”而不是“全账户一个门槛”：
+      门槛本身是随杠杆变的，而账户层面的保证金率只有一个。
+      两者相遇时只能逐笔比：`账户ratio ≤ 该笔自己的门槛` 就算这笔该爆。
+      举例：ratio = 0.3%，手上有一笔 1 倍（门槛 0.10%）与一笔 500 倍（门槛 0.50%）——
+        · 1 倍那笔：0.3% > 0.10% → 未击穿，不该被爆；
+        · 500 倍那笔：0.3% ≤ 0.50% → 击穿，应该爆。
+      （方案 A 之后**低杠杆的门槛更低 = 更宽松**，所以先被击中通常是高杠杆那笔。）
+      若改用“全账户取同一个门槛”，就会把不该爆的那笔一起爆（比它自己的规则严），
+      或反过来让该爆的永远不爆（分档形同虚设）。
+
+    ★ 退化性：当所有持仓门槛相同（例如全是改制前的旧持仓 0.5%）时，
+      本函数等价于旧的“ratio ≤ 0.5% 就把全部持仓视为待平”——
+      强平循环的表现与改制前逐字节一致（旧行为不被本次改动破坏）。
+
+    排序用与强平相同的口径（浮盈升序、亏损最大在前；亏损相同时保证金大的先平），
+    但**不调用 liquidation.sort_by_loss_desc** —— 那会造成 position ↔ liquidation 循环导入。
+    """
+    open_positions = open_only(positions)
+    if not open_positions:
+        return []
+
+    ratio = calc_margin_ratio(user, open_positions)
+    breached = [p for p in open_positions if ratio <= position_maintenance_margin(p)]
+    # 与 liquidation.sort_by_loss_desc 同一口径（见上方说明）
+    breached.sort(key=lambda p: (unrealized_pnl(p), -p.margin))
+    return breached
 
 
 def now_utc() -> datetime:
@@ -425,16 +636,15 @@ def projected_margin_ratio(
 
 
 def is_liquidation_triggered(user: User, positions: Iterable[Position]) -> bool:
-    """是否应当爆仓：保证金率 ≤ 0.5%（settings.MAINTENANCE_MARGIN）。
+    """是否应当爆仓：**任意一笔**持仓的自身门槛被击穿（`ratio ≤ 该笔门槛`）。
+
+    门槛按**开仓时的杠杆**分档并锁定在持仓上，因此不同持仓可以有不同的门槛 ——
+    逐笔比较的理由与举例见 `positions_at_risk()` 的说明。
 
     纯判断函数，不产生副作用（不写库、不平仓），
     便于在 tick 任务里高频调用做巡检。
     """
-    position_list = list(positions)
-    margin_value = total_margin(position_list)
-    if margin_value <= 0:
-        return False  # 无持仓，不可能爆仓
-    return calc_margin_ratio(user, position_list) <= maintenance_margin()
+    return bool(positions_at_risk(user, positions))
 
 
 # ===========================================================================
