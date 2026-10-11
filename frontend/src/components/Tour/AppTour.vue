@@ -59,7 +59,13 @@ const EDGE = 12
 const step = computed(() => tourStore.current)
 /** 是否为无目标的居中步骤（欢迎页 / 结束页） */
 const isCentered = computed(() => step.value?.target === null || rect.value === null)
-/** 带目标（需要高亮）的步骤总数 —— 用于「全部被跳过」的兜底判定 */
+/**
+ * 带目标（需要高亮）的步骤总数 —— 用于「全部被跳过」的兜底判定。
+ *
+ * ★ 必须取 **tourStore.steps**（随宽窄屏变）而非常量 TOUR_STEPS：
+ *   手机端是另一套步骤集（8 步 vs 7 步，且目标不同）。
+ *   若拿 PC 的总数去比，手机端会出现“跳够 PC 的步数就中止”的错位判定。
+ */
 const targetStepCount = computed(() => tourStore.steps.filter((s) => s.target !== null).length)
 
 // ---------------------------------------------------------------------------
@@ -80,7 +86,10 @@ function handleMissingTarget(): void {
   rect.value = null
   const verdict = decideMissingTarget({
     targetVisible: false,
-    anyTargetVisible: hasAnyVisibleTourTarget(),
+    // ★★ 传入**当前变体**的步骤集（不能依赖 hasAnyVisibleTourTarget 的默认值！）：
+    //   它的默认参数是 PC 的常量 TOUR_STEPS —— 在手机上判定“这一页到底有没有引导目标”
+    //   时，拿 PC 的目标去问就会得到偏乐观/偏悲观的结论。
+    anyTargetVisible: hasAnyVisibleTourTarget(undefined, tourStore.steps),
     // +1 = 连本步一起算
     skippedCount: tourStore.missingSkips + 1,
     targetStepCount: targetStepCount.value,
@@ -194,6 +203,27 @@ watch(
       return
     }
     measuring.value = true
+
+    /**
+     * ★★ 先声明“本步需要哪个手机端抽屉打开”（手机步骤专有）。
+     *
+     * 为什么必须在测量**之前**：抽屉里的元素（行情列表/下单面板/持仓）
+     * 在抽屉未打开时尺寸为 0，会被 guard 判为不可见 → 这一步被跳过。
+     * 而“打开抽屉”是页面的事（引导不能直接改页面的 ref），
+     * 因此只写请求值，由页面 watch 它并打开。
+     *
+     * ⚠️ 处理一个“谁先执行”的时序问题：
+     *    页面的 watch 是**异步**的（Vue 的 watch 默认 pre-flush，在下一个 tick 前跑），
+     *    所以这里必须等两帧：一帧让页面应用 paneRequest，
+     *    一帧让抽屉的 v-show/transition 生效、元素有尺寸。
+     *    PC 步骤的 `step.mobilePane` 为 undefined → requestPane(null)，
+     *    于是自动关闭上一次的抽屉（保证进入无目标步骤时屏幕是干净的）。
+     */
+    tourStore.requestPane(step.value?.mobilePane ?? null)
+    await nextTick()
+    // 抽屉是同一 tick 内切换 v-show 的，再等一帧让布局稳定（测试里也是这个节奏）
+    await nextTick()
+
     // 先滚动目标到视口中央，再测量
     const target = step.value?.target
     if (target) {

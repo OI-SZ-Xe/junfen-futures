@@ -54,7 +54,21 @@ function register(): void {
     return
   }
   listenerCount += 1
-  if (mediaQueryList) return
+  if (mediaQueryList) {
+    /**
+     * ★ 已注册时也要**重新同步一次**当前值。
+     *
+     * 为什么需要（不是多余的一行）：
+     *   `isMobile` 只在两处更新：① 首次 register 的初始同步；② change 事件。
+     *   若某次调用发生在“环境已变、但 change 事件没到达”的时机
+     *   （测试里直接替换 matchMedia；或浏览器在挂载监听前就已完成首次评估），
+     *   `isMobile` 会停在旧值 —— 而调用方（如 tour store 选步骤集）
+     *   拿到的是错的变体，且**不报错**。
+     *   重读 `.matches` 只是读一个布尔值，代价可忽略，却把这个漏洞堵住。
+     */
+    isMobile.value = mediaQueryList.matches
+    return
+  }
 
   mediaQueryList = window.matchMedia(MOBILE_MEDIA_QUERY)
   // 立即同步初始值：**必须做** ——
@@ -88,6 +102,36 @@ export interface UseMobileLayoutReturn {
    *    若接口声明成 WritableComputedRef 会报 TS2741（缺 [WritableComputedRefSymbol]）。
    */
   isDesktop: ComputedRef<boolean>
+}
+
+/**
+ * 对外暴露的**模块级**窄屏状态（无生命周期副作用）。
+ *
+ * ★★ 为什么需要它（而不是只能通过 useMobileLayout() 拿）
+ *   `useMobileLayout()` 内部会调 `onBeforeUnmount`（清理监听计数）——
+ *   而它只能在**组件 setup 期间**调用。可 store（如 stores/tour.ts）
+ *   需要根据窄屏与否选择不同步骤集，却不在组件上下文里，
+ *   直接调 useMobileLayout() 会报「onBeforeUnmount is called when there is
+ *   no active component instance」。
+ *
+ *   因此这里把同一份 ref 直接暴露出去，并配一个 `ensureMobileListener()`
+ *   让调用方能在无组件上下文时也能把监听接上。
+ *   ⚠️ 它**不是**第二个真源：就是下面那个 `isMobile`，只是换了访问方式。
+ */
+export const isMobileState: Ref<boolean> = isMobile
+
+/**
+ * 确保窄屏监听已注册（幂等，可在任意上下文调用）。
+ *
+ * ⚠️ 调用它会**增加** listenerCount 且不配套减少（见下面 register 的实现），
+ *    因此：
+ *      · 只应用于「应用级单例」的消费者（如 tour store），它们在应用生命周期内
+ *        一直存在，本来就该让监听一直生效；
+ *      · 不要在组件里调它 —— 组件请用 `useMobileLayout()`（它会在卸载时正确减计数）。
+ *   若将来这里被大量调用，应改成「引用计数 + 上限」而不是简单自增。
+ */
+export function ensureMobileListener(): void {
+  register()
 }
 
 /**

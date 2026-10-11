@@ -28,7 +28,24 @@ export interface TourStep {
   body: string
   /** 提示卡片相对目标的位置（无目标时忽略） */
   placement?: 'top' | 'bottom'
+  /**
+   * 展示本步前需要打开的**手机端抽屉**（PC 步骤为空）。
+   *
+   * ★★ 为什么需要它（否则手机端引导会少一半步骤）
+   *   手机端是单栏 + 底部抽屉：行情列表、下单面板、持仓**都在抽屉里**，
+   *   不打开抽屉时这些元素在 DOM 里存在（v-show）但尺寸为 0 →
+   *   会被 guard 判为「不可见」→ 这几步全部被**跳过**。
+   *   而那几步（“点品种切 K 线”、“点这里下单”）恰恰是手机端最需要讲的。
+   *
+   *   因此不只是“高亮抽屉里的元素”，而是**先把抽屉打开**。
+   *   打开动作由页面完成（页面才知道怎么写 `mobilePane`），
+   *   引导只负责声明意图（tour store 里的 paneRequest）。
+   */
+  mobilePane?: 'market' | 'order' | 'positions' | 'loan'
 }
+
+/** 步骤集的选择依据（与 useMobileLayout 的窄屏定义一致） */
+export type TourVariant = 'desktop' | 'mobile'
 
 /**
  * 引导步骤（顺序即展示顺序）。
@@ -93,3 +110,99 @@ export const TOUR_STEPS: TourStep[] = [
     body: '随时可以在侧边栏「帮助」里重播本引导，或去帮助页看完整规则。',
   },
 ]
+
+// ===========================================================================
+// 手机端步骤集（与 PC **完全不同**的一套）
+// ===========================================================================
+/**
+ * 手机端引导步骤。
+ *
+ * ★★ 为什么必须**另起一套**，而不是复用 PC 步骤
+ *   PC 的 8 步里有 2 步（`class-symbols` 班级期货分组、`account-summary` 账户摘要）
+ *   在手机端**根本不存在**：
+ *     · 手机上行情列表在抽屉里，且抽屉里是“卡片式”列表，没有独立的分组高亮区域；
+ *     · 账户摘要被重排成一行的精简条（不是四格网格）。
+ *   PC 的三栏布局在手机上是**不同的信息架构**，不是同一张图的缩小版 ——
+ *   所以步骤也得重新讲一遍。
+ *
+ * ★ 手机步骤的设计取向（针对单栏 + 触摸）
+ *   1) **先讲导航**：手机上“东西在哪个 Tab 里”是第一个必须知道的（PC 上不用讲，因为全在一屏）；
+ *   2) **讲抽屉**：行情/下单/持仓都在抽屉里，因此这 3 步会**先打开抽屉**
+ *      （`mobilePane` 字段，见 TourStep 的说明）；
+ *   3) **不讲杠杆与爆仓线**：那些在 PC 引导里已经讲得很细，手机端屏幕小，
+ *      一次只讲“在哪、怎么用”；深度规则统一放帮助页（PC 与手机都能看）。
+ *
+ * ⚠️ 与 PC 步骤的 key 不重名（统一加 `m-` 前缀）：
+ *    进度点/埋点用 key 区分，重名会让“哪一步被跳过了”无法判断。
+ */
+export const MOBILE_TOUR_STEPS: TourStep[] = [
+  {
+    key: 'm-welcome',
+    target: null,
+    title: '欢迎来到均分期货',
+    body: '手机版的用法很简单：下面用高亮带你认一遍 4 个入口，随时可以跳过。',
+  },
+  {
+    key: 'm-nav',
+    target: '[data-tour="mobile-nav"]',
+    title: '底部四个入口',
+    body: '行情 / 图表 / 下单 / 持仓。它们都以「抽屉」的形式从底部弹出，不占图表空间。',
+    placement: 'top',
+  },
+  {
+    key: 'm-market',
+    // ★ 打开行情抽屉后再高亮（抽屉未开时该元素尺寸为 0，会被判不可见）
+    target: '[data-tour="market-list"]',
+    mobilePane: 'market',
+    title: '行情列表',
+    body: '点任意品种，K 线就会切到它。红涨绿跌，价格每 500 毫秒刷新一次。',
+    placement: 'bottom',
+  },
+  {
+    key: 'm-kline',
+    target: '[data-tour="mobile-kline"]',
+    title: 'K 线图',
+    body: '手指按住图表即可看到那一根的具体数据；双指可缩放、单指拖动看历史。',
+    placement: 'bottom',
+  },
+  {
+    key: 'm-order',
+    target: '[data-tour="mobile-order-panel"]',
+    mobilePane: 'order',
+    title: '下单',
+    body: '选品种 → 选数量 → 点底部**大红/大绿**按钮。杠杆越高越危险，别一上来就拉满。',
+    placement: 'top',
+  },
+  {
+    key: 'm-positions',
+    target: '[data-tour="mobile-position-list"]',
+    mobilePane: 'positions',
+    title: '持仓',
+    body: '卡片上直接看得到浮盈亏。**向左滑动卡片**即可平仓（也可点展开后的「平仓」按钮）。',
+    placement: 'top',
+  },
+  {
+    key: 'm-summary',
+    target: '[data-tour="mobile-summary"]',
+    title: '账户摘要',
+    body: '余额是能继续下单的钱；保证金率跌破该持仓的爆仓线就会被强平。',
+    placement: 'top',
+  },
+  {
+    key: 'm-done',
+    target: null,
+    title: '开始吧',
+    body: '随时可以在侧边栏「帮助」里重播本引导。规则细节都在帮助页。',
+  },
+]
+
+/**
+ * 按变体取步骤集。
+ *
+ * ★ 集中在这里做分支，好处：
+ *   · stores/tour.ts 只关心“结果”，不必知道两套步骤的存在；
+ *   · 新增变体（如平板）只需改这一个函数。
+ */
+export function tourStepsFor(variant: TourVariant): TourStep[] {
+  return variant === 'mobile' ? MOBILE_TOUR_STEPS : TOUR_STEPS
+}

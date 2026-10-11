@@ -24,7 +24,7 @@
 -->
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 
 import AppDrawer from '@/components/common/AppDrawer.vue'
 import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
@@ -32,17 +32,22 @@ import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
+// ★ 手机端专用组件（本轮 P0：手机端特化）——
+//   与上面两个 PC 组件**共存**：手机分支用 Mobile*，PC 分支用旧的。
+import MobileOrderPanel from '@/components/Mobile/MobileOrderPanel.vue'
+import MobilePositionList from '@/components/Mobile/MobilePositionList.vue'
 // 贷款表单主体（与 LoanModal 共用同一份，不重复实现校验）
 import LoanForm from '@/components/Loan/LoanForm.vue'
 import { formatMoney, formatPercent } from '@/utils/format'
 import { assessMarginRatio, riskTextClass } from '@/utils/risk'
 import { useMobileLayout } from '@/composables/useMobileLayout'
-import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+import { useGameStore, usePositionStore, useSymbolStore, useUserStore, useTourStore } from '@/stores'
 import type { OrderResult } from '@/types/model'
 
 const gameStore = useGameStore()
 const userStore = useUserStore()
 const positionStore = usePositionStore()
+const tourStore = useTourStore()
 // 品种表来自 /api/symbols（三级回退：接口 → 缓存 → 本地兜底），
 // 不再直接 import 本地常量 —— 那是两份真源时代的写法。
 const symbolStore = useSymbolStore()
@@ -140,6 +145,41 @@ function onMobileSelect(code: string): void {
   selectSymbol(code)
   mobilePane.value = null
 }
+
+// ===========================================================================
+// 手机端引导的抽屉联动（本轮新增）
+// =========================================================================
+/**
+ * 新手引导请求打开某个抽屉时，页面把它打开。
+ *
+ * ★★ 为什么需要这个中转（而不是引导直接改 mobilePane）
+ *   手机端引导有 3 步要讲抽屉里的内容（行情/下单/持仓）——
+ *   而抽屉没打开时那些元素虽然已挂载（v-show），尺寸却是 0，
+ *   会被引导的可见性判定当作「不可见」而**跳过整步**。
+ *   于是引导必须在展示那一步前**先把抽屉打开**。
+ *
+ *   而“当前打开哪个抽屉”是**本页面**的状态；引导是全局组件（App.vue），
+ *   拿不到页面的 ref。因此在 tour store 里放一个请求值（paneRequest），
+ *   页面 watch 它并执行 —— 引导只管声明意图，页面只管实现。
+ *
+ * ⚠️ 处理完必须 `clearPaneRequest()`：否则请求会一直留着，
+ *    下次引导重播时抽屉会被“莫名其妙”地打开（而玩家可能已经在别的步骤）。
+ * ⚠️ 只有 `isMobile` 时才处理：PC 端步骤的 mobilePane 恒为 undefined，
+ *    这里即使被调到也只是把请求清掉，不会碰 PC 布局。
+ */
+watch(
+  () => tourStore.paneRequest,
+  (pane) => {
+    if (!isMobile.value) {
+      // PC 布局没有抽屉；把请求丢掉（保持 store 干净）
+      if (pane !== null) tourStore.clearPaneRequest()
+      return
+    }
+    // undefined/null 都表示“不需要任何抽屉” → 关掉当前那个
+    mobilePane.value = pane ?? null
+    tourStore.clearPaneRequest()
+  },
+)
 // ===========================================================================
 // 账户摘要（全部来自 position store 的权威值，不在前端重算）
 // ===========================================================================
@@ -328,7 +368,7 @@ onMounted(() => {
     -->
     <div v-if="isMobile" class="mobile-nav-offset flex min-h-0 flex-1 flex-col">
         <!-- K 线：:key 换品种重建（与桌面端同一理由，见上方注释） -->
-        <div class="min-h-0 flex-1">
+        <div class="min-h-0 flex-1" data-tour="mobile-kline">
           <KLineChart :key="selectedSymbol" :symbol="selectedSymbol" />
         </div>
 
@@ -339,7 +379,10 @@ onMounted(() => {
              · 手机上横向空间紧张，4 格会挤成每个 90px，数字看不清；
              · 但完全不放也不行 —— 「我有多少钱」是交易时最需要随时可见的。
         -->
-        <div class="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bg-secondary px-3 py-1.5">
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bg-secondary px-3 py-1.5"
+          data-tour="mobile-summary"
+        >
           <div class="flex min-w-0 items-baseline gap-1.5">
             <span class="shrink-0 text-[10px] text-text-secondary">余额</span>
             <span
@@ -387,9 +430,15 @@ onMounted(() => {
         height="auto"
         @update:model-value="(open) => { if (!open && mobilePane === 'order') mobilePane = null }"
       >
-        <OrderPanel
+        <!--
+          ★ 手机端用 MobileOrderPanel（大控件 + 底部常驻主按钮），
+            而不是 PC 的 OrderPanel（320px 窄栏、小字号）。
+          ⚠️ 必须传 `:channel-id`：Mode A 不传（undefined）即大厅钱包；
+             频道页（P1 改造）会传频道 ID —— 漏传会让订单落到大厅钱包。
+             （本轮只改手机端交易大厅，Mode A 场景下为 undefined）
+        -->
+        <MobileOrderPanel
           :default-symbol="selectedSymbol"
-          class="block"
           @update:symbol="selectedSymbol = $event"
           @ordered="onMobileOrdered"
         />
@@ -402,9 +451,10 @@ onMounted(() => {
         height="70vh"
         @update:model-value="(open) => { if (!open && mobilePane === 'positions') mobilePane = null }"
       >
-        <div class="h-[60vh]">
-          <PositionList />
-        </div>
+        <!--
+          ★ 手机端用 MobilePositionList（卡片流 + 左滑平仓）。
+        -->
+        <MobilePositionList />
       </AppDrawer>
 
       <!-- ---------- 抽屉：贷款 ---------- -->

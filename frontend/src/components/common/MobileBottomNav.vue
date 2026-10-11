@@ -176,6 +176,7 @@ function titleOf(item: NavItem): string {
   <nav
     class="safe-bottom fixed inset-x-0 bottom-0 z-[800] flex border-t border-border bg-bg-secondary"
     role="navigation"
+    data-tour="mobile-nav"
   >
     <button
       v-for="item in items"

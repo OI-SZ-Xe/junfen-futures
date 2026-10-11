@@ -224,6 +224,25 @@ class ShimNode {
   /** 桩里没有滚动容器，忽略即可（真实浏览器会把目标滚进视口） */
   scrollIntoView() {}
 
+  /**
+   * `<select>` 的 `options`（数组化的 `<option>` 后代）。
+   *
+   * ★★ 为什么必须补（真实的保真度缺口，不是为测试而测试）
+   *   Vue 的 `v-model` 在 `<select>` 上走的是 **`vModelSelect` 指令**，
+   *   它挂载时会做：
+   *     for (let i = 0, l = el.options.length; i < l; i++) { ... }
+   *   桩里没有 `options` → 读 `undefined.length` → **TypeError**，
+   *   而异常发生在指令钩子里，报错信息指向 Vue 内部（“Cannot read
+   *   properties of undefined”）—— 排查时很容易误以为是产品代码的错。
+   *   实测：手机端下单面板（用原生 `<select>` 选品种）就死在这里。
+   *
+   * ⚠️ 返回普通数组（真实 `HTMLOptionsCollection` 也支持 length/下标索引，
+   *    这里用得上的只有这两点）。
+   */
+  get options() {
+    return this.find('option')
+  }
+
   _classNames() {
     return (this.attributes.class ?? '').split(/\s+/).filter(Boolean)
   }

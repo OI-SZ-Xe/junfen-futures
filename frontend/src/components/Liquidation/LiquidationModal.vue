@@ -61,6 +61,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { formatMoney, formatSigned, POSITION_SIDE_LABELS } from '@/utils/format'
+// ★ 振动反馈（强平弹窗出现时震一下；开关/能力检测在该模块内部）
+import { vibrateLiquidation } from '@/utils/haptics'
 import { usePositionStore, useSymbolStore } from '@/stores'
 import type { WsLiquidationClosedItem } from '@/types/ws'
 
@@ -240,6 +242,20 @@ function open(): void {
   notice.value = data
   visible.value = true
   startCountdown()
+
+  /**
+   * ★ 振动反馈（用户明确要求「只做这两处」之一）。
+   *
+   * 为什么值得震：爆仓是**不可逆**的损失，而且玩家此刻很可能正在看别处
+   * （手机上是全屏抽屉/图表模式，他不一定盯着弹窗区域）。
+   * 震一下是唯一能“把注意力拉回来”的手段。
+   *
+   * ⚠️ 必须放在 open() 里（而不是 watcher 里）：
+   *    挂载时的接管路径（onMounted）也走 open()，两处共用一份，不会漏震也不会震两次。
+   * ⚠️ 开关与能力检测都在 vibrateLiquidation 内部（见 utils/haptics）：
+   *    桌面浏览器/iOS Safari 没有 Vibration API，那里会安静地返回 false。
+   */
+  vibrateLiquidation()
 }
 
 /** 关闭（仅解锁后可用） */

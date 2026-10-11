@@ -67,6 +67,9 @@ import { getLeaderboard } from '@/api/leaderboard'
 import { useEndingStore, useUserStore } from '@/stores'
 import { buildCsv, downloadTextFile, fileStamp } from '@/utils/csv'
 import { parseServerTime } from '@/utils/assetCurve'
+// ★ 界面偏好（振动反馈开关）+ 能力检测（iOS/桌面浏览器没有 Vibration API）
+import { isHapticsSupported, vibrate } from '@/utils/haptics'
+import { setHapticsEnabled, uiPrefs } from '@/utils/prefs'
 import {
   POSITION_SIDE_LABELS,
   ROLE_LABELS,
@@ -305,6 +308,40 @@ async function handleChangePassword(): Promise<void> {
   } finally {
     pwdSubmitting.value = false
   }
+}
+
+// ===========================================================================
+// 界面偏好：振动反馈（本轮新增）
+// ===========================================================================
+/**
+ * 当前浏览器是否支持震动。
+ *
+ * ★ 用 `computed` 而不是 `ref` 在 onMounted 里赋值：
+ *   能力检测是**同步且不会变**的（navigator.vibrate 要么在要么不在），
+ *   没必要引入一次“挂载后才正确”的渲染。
+ *   ⚠️ 不能写成模块级常量：SSR / 测试环境下 `navigator` 可能不同，
+ *      放到组件里求值才能拿到当前环境的真实状态。
+ */
+const hapticsSupported = computed(() => isHapticsSupported())
+
+/**
+ * 切换振动开关。
+ *
+ * ★ 开关打开时**立即试震一下**（如果支持）：
+ *   这是 iOS/Android 系统设置里的通行做法 —— 让玩家当场知道“开了会是什么感觉”，
+ *   而不是等下一次爆仓才发现。
+ * ⚠️ 试震必须在 setHapticsEnabled **之后**调（否则开关还是关的，
+ *    vibrate() 会直接返回 false，玩家会觉得“开了没反应”）。
+ */
+function onToggleHaptics(next: boolean): void {
+  setHapticsEnabled(next)
+  if (next && isHapticsSupported()) {
+    // 短震一下作为反馈（不是那两个“正式场景”，因此直接调 vibrate 而不走 vibrateLiquidation）
+    // ⚠️ 静态导入 vibrate，不写动态 import —— 动态/静态混用会触发
+    //    Vite 的构建警告（本项目已踩过，见 api/position.ts 文件头说明）。
+    vibrate(60)
+  }
+  ElMessage.success(next ? '已开启振动反馈' : '已关闭振动反馈')
 }
 
 // ===========================================================================
@@ -802,6 +839,62 @@ onMounted(async () => {
           「重新开始」需要输入用户名确认，然后会先展示<b class="text-text-secondary">本轮结局</b>，
           确认后再执行重置。它会清空持仓并免掉欠款，属于破坏性操作。
           （正式入口在「上天台」画面；被运营封禁的账号无法重置。）
+        </p>
+      </section>
+
+      <!-- ================= 界面偏好（本轮新增） ================= -->
+      <!--
+        ★★ 为什么放在个人中心而不是单独的设置页
+          设置项目前只有「振动反馈」一项，为它开一个页面/路由不值得。
+          而个人中心已经是“这台设备上关于我”的页面，语义上是它该在的地方。
+          ⚠️ 这些偏好存在**本地**（localStorage，与账号无关）——
+             换设备/清浏览器数据后会回到默认值，界面上要如实说明。
+      -->
+      <section class="rounded-card border border-border bg-bg-secondary p-4">
+        <h2 class="mb-1 text-title-sm text-text-primary">界面偏好</h2>
+        <p class="mb-3 text-[11px] leading-relaxed text-text-disabled">
+          这些偏好只存在<b class="text-text-secondary">本设备</b>，不会跟着账号走。
+        </p>
+
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <div class="text-caption text-text-primary">振动反馈</div>
+            <div class="mt-0.5 text-[11px] leading-relaxed text-text-disabled">
+              只在两处触发：<b class="text-text-secondary">强平弹窗</b>与
+              <b class="text-text-secondary">上天台画面</b>。其它场景不震动。
+            </div>
+          </div>
+
+          <!--
+            ★ 用原生 checkbox 而不是组件库的 Switch：
+              · 它在手机上无需额外尺寸适配（外面包一层 44px 的 label 即可）；
+              · 不增加一个组件库依赖的耦合（本页其余地方也未用 Switch）。
+            ★ 整个 label 都是可点区域（≥44px）——在触摸屏上比小方块好点得多。
+          -->
+          <label
+            class="flex min-h-touch shrink-0 cursor-pointer select-none items-center gap-2 rounded-btn px-2"
+            :title="!hapticsSupported ? '当前浏览器不支持震动（iPhone 与多数桌面浏览器不支持）' : ''"
+          >
+            <input
+              type="checkbox"
+              class="h-6 w-6 cursor-pointer accent-[var(--color-accent)]"
+              :checked="uiPrefs.hapticsEnabled"
+              :disabled="!hapticsSupported"
+              @change="onToggleHaptics(($event.target as HTMLInputElement).checked)"
+            />
+            <span class="text-caption text-text-secondary">
+              {{ uiPrefs.hapticsEnabled ? '已开启' : '已关闭' }}
+            </span>
+          </label>
+        </div>
+
+        <!-- 不支持时如实告知（而不是留一个点了也没用的开关） -->
+        <p
+          v-if="!hapticsSupported"
+          class="mt-2 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5 text-[10px] leading-relaxed text-text-disabled"
+        >
+          当前浏览器不支持震动（iOS Safari 与多数桌面浏览器都没有 Vibration API），
+          手机上建议用 Android Chrome / Edge 体验。
         </p>
       </section>
     </div>

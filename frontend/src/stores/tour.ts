@@ -18,8 +18,10 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { TOUR_STEPS, type TourStep } from '@/components/Tour/steps'
+import { ensureMobileListener, isMobileState } from '@/composables/useMobileLayout'
+import { tourStepsFor, type TourStep } from '@/components/Tour/steps'
 import { STORAGE_KEYS, getItem, setItem } from '@/utils/storage'
+import { readUiPrefs, setUiPref } from '@/utils/prefs'
 
 export const useTourStore = defineStore('tour', () => {
   /** 引导是否正在展示 */
@@ -43,8 +45,34 @@ export const useTourStore = defineStore('tour', () => {
    */
   const abortReason = ref<string | null>(null)
 
-  /** 全部步骤 */
-  const steps = computed<TourStep[]>(() => TOUR_STEPS)
+  /**
+   * 请求页面打开的**手机端抽屉**（null = 不请求 / 关闭）。
+   *
+   * ★★ 为什么要这个中转（两步：引导声明意图 → 页面执行）
+   *   手机步骤里有 3 步需要抽屉是打开的（行情/下单/持仓在里面）。
+   *   而“当前打开哪个抽屉”是**页面**的状态（Home.vue 的 mobilePane）——
+   *   引导是全局组件（App.vue），它不能直接改页面的 ref。
+   *   在 store 里放一个请求值，页面 watch 它并打开对应抽屉：
+   *     · 引导不需要知道页面长什么样；
+   *     · 页面也不必引入引导的逻辑；
+   *     · 测试可以直接断言“引导请求了哪个抽屉”。
+   * ⚠️ 页面处理完后应调 `clearPaneRequest()`，避免下次引导重播时
+   *    “请求”残留导致抽屉被莫名打开。
+   */
+  const paneRequest = ref<TourStep['mobilePane'] | null>(null)
+
+  /**
+   * 当前步骤集属于哪个变体（随宽窄屏变）。
+   *
+   * ★ 用 `isMobileState`（模块级 ref）而不是 `useMobileLayout()`：
+   *   store 不在组件上下文中，而后者会在 setup 外调 `onBeforeUnmount` → 报警。
+   */
+  const variant = computed<'desktop' | 'mobile'>(() =>
+    isMobileState.value ? 'mobile' : 'desktop',
+  )
+
+  /** 全部步骤（**随宽窄屏变**，见文件头说明） */
+  const steps = computed<TourStep[]>(() => tourStepsFor(variant.value))
   /** 当前步骤 */
   const current = computed<TourStep | null>(() => steps.value[index.value] ?? null)
   /** 总步数 */
@@ -58,7 +86,34 @@ export const useTourStore = defineStore('tour', () => {
 
   /** 是否已完成过（首登不再自动弹） */
   function isDone(): boolean {
+    // ★★ 读变体前先**同步**一次宽窄状态（见下面 syncVariant 的说明）。
+    syncVariant()
+
+    // ★ 两套引导分别记（见 utils/prefs 里 mobileTourDone 的长说明）：
+    //   在手机上看完不该让 PC 端再也不弹，反之亦然。
+    //   ⚠️ PC 沿用**旧键** TOUR_DONE（已经存在的玩家不受影响）。
+    if (isMobileState.value) {
+      return readUiPrefs().mobileTourDone === true
+    }
     return getItem<string>(STORAGE_KEYS.TOUR_DONE, '') === '1'
+  }
+
+  /**
+   * 同步“当前是手机还是桌面”这个状态。
+   *
+   * ★★ 为什么每次读变体前都要调（不是多余）
+   *   `isMobileState` 只在两处更新：① `register()` 里的初始/重新同步；
+   *   ② matchMedia 的 change 事件。
+   *   而“判断用哪套步骤 / 哪个完成标记”可能发生在**监听尚未接上或刚接上**的时刻
+   *   （例如首次进入页面、或跨断点后 change 事件还没派发）。
+   *   此时读到的会是旧值 —— 后果很具体：手机玩家拿到 **PC 的 8 步**，
+   *   然后在手机上一步步被跳过（而控制台什么都看不到）。
+   *
+   *   `ensureMobileListener()` 现在是幂等的且会**重读 `.matches`**，
+   *   因此把它当作 sync 用：代价是一次布尔读取，换来状态永远新鲜。
+   */
+  function syncVariant(): void {
+    ensureMobileListener()
   }
 
   /**
@@ -79,9 +134,13 @@ export const useTourStore = defineStore('tour', () => {
   function start(force = false): boolean {
     if (active.value && !force) return false
     if (!force && isDone()) return false
+    // ★ 保证宽窄屏监听已接上并**重读**当前值：否则可能拿到**另一个变体**的
+    //   步骤集，进了手机端却按 PC 的 8 步走（然后在手机上被逐步跳过）。
+    syncVariant()
     index.value = 0
     missingSkips.value = 0
     abortReason.value = null
+    paneRequest.value = null
     active.value = true
     return true
   }
@@ -109,12 +168,29 @@ export const useTourStore = defineStore('tour', () => {
   /** 走完全部步骤：标记完成 */
   function finish(): void {
     active.value = false
-    setItem(STORAGE_KEYS.TOUR_DONE, '1')
+    paneRequest.value = null
+    markDone()
   }
 
   /** 中途跳过：同样标记完成（否则每次进首页都会再弹一次） */
   function skip(): void {
     active.value = false
+    paneRequest.value = null
+    markDone()
+  }
+
+  /**
+   * 写入“已完成”标记（**按变体分开写**，见 isDone 的说明）。
+   *
+   * ⚠️ PC 写旧键（TOUR_DONE）而不是 prefs 里的新字段：
+   *    已经存在的玩家/测试都按旧键判断，改键会让所有人重看一遍引导。
+   */
+  function markDone(): void {
+    syncVariant()
+    if (isMobileState.value) {
+      setUiPref('mobileTourDone', true)
+      return
+    }
     setItem(STORAGE_KEYS.TOUR_DONE, '1')
   }
 
@@ -144,7 +220,29 @@ export const useTourStore = defineStore('tour', () => {
    */
   function abort(reason: string): void {
     active.value = false
+    // ⚠️ 中止时也要清掉抽屉请求：否则引导结束了、抽屉还开着，
+    //    玩家会看到一个“自己弹出来”的面板。
+    paneRequest.value = null
     abortReason.value = reason
+  }
+
+  /**
+   * 请求打开（或关闭）手机端抽屉（由当前步骤驱动）。
+   *
+   * :param pane 目标抽屉；null = 不请求（无目标步骤 / PC 步骤）
+   *
+   * ★ 只在**值真的变化**时写，避免每步都触发页面的 watch
+   *   （watch 里会改 mobilePane，频率高了没必要）。
+   */
+  function requestPane(pane: TourStep['mobilePane'] | null): void {
+    const next = pane ?? null
+    if (paneRequest.value === next) return
+    paneRequest.value = next
+  }
+
+  /** 页面处理完请求后调用（避免请求残留） */
+  function clearPaneRequest(): void {
+    paneRequest.value = null
   }
 
   /** 清除中止原因（重播开始时已自动清） */
@@ -154,6 +252,13 @@ export const useTourStore = defineStore('tour', () => {
 
   /** 重置完成标记（给「重新体验」用；不自动开始） */
   function clearDone(): void {
+    // ★ 只清**当前变体**的标记，理由同 isDone（两套引导互不影响）。
+    //   想在手机上重新体验 PC 引导是不合理的（目标根本不存在）。
+    syncVariant()
+    if (isMobileState.value) {
+      setUiPref('mobileTourDone', false)
+      return
+    }
     setItem(STORAGE_KEYS.TOUR_DONE, '')
   }
 
@@ -163,8 +268,10 @@ export const useTourStore = defineStore('tour', () => {
     index,
     missingSkips,
     abortReason,
+    paneRequest,
     // getters
     steps,
+    variant,
     current,
     total,
     isFirst,
@@ -181,6 +288,8 @@ export const useTourStore = defineStore('tour', () => {
     skipMissingStep,
     abort,
     clearAbortReason,
+    requestPane,
+    clearPaneRequest,
     clearDone,
   }
 })

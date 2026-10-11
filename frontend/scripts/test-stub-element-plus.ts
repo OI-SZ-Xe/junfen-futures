@@ -36,6 +36,64 @@ export function resetElementStub(): void {
   nextConfirmResult = 'confirm'
 }
 
+/**
+ * 全局组件桩（`el-slider` / `el-input-number`）。
+ *
+ * ★★ 为什么要这两个
+ *   项目里 `<el-slider>` / `<el-input-number>` 是**全局注册**的（由
+ *   unplugin-vue-components 在真实构建里自动解析，见 components.d.ts）。
+ *   测试环境没有那个插件，Vue 就会报 `Failed to resolve component: el-slider`
+ *   并把它当成普通未知标签渲染 —— 于是任何用到 LeverageSlider 的组件
+ *   （含手机端下单面板）都跑不起来。
+ *
+ *   这里给出**最小可用桩**：渲染成一个原生 input，并把 v-model 接上，
+ *   使「拖动杠杆 → 表单值变化 → 下单请求里的 leverage」这条链仍然可测。
+ *
+ * ⚠️ 只实现测试用得上的行为（change/input），不做样式、不做键盘、不做范围。
+ *    测试替身的目标是“让真实产品逻辑跑起来”，不是复刻组件库。
+ */
+export const ElSlider = {
+  name: 'ElSlider',
+  props: ['modelValue', 'min', 'max', 'step', 'disabled'],
+  emits: ['update:modelValue', 'input', 'change'],
+  template: `
+    <input
+      type="range"
+      class="el-slider-stub"
+      :min="min ?? 0"
+      :max="max ?? 100"
+      :step="step ?? 1"
+      :disabled="disabled"
+      :value="modelValue"
+      @input="$emit('update:modelValue', Number($event.target.value)); $emit('input', Number($event.target.value))"
+      @change="$emit('change', Number($event.target.value))"
+    />
+  `,
+}
+
+export const ElInputNumber = {
+  name: 'ElInputNumber',
+  props: ['modelValue', 'min', 'max', 'step', 'disabled'],
+  emits: ['update:modelValue', 'input', 'change'],
+  template: `
+    <input
+      type="text"
+      class="el-input-number-stub"
+      :disabled="disabled"
+      :value="modelValue"
+      @input="$emit('update:modelValue', Number($event.target.value)); $emit('input', Number($event.target.value))"
+    />
+  `,
+}
+
+/** 供测试在挂载时注册到 app 上（与真实构建的全局注册对齐） */
+export function registerElementPlusStubs(app: {
+  component: (name: string, comp: unknown) => void
+}): void {
+  app.component('el-slider', ElSlider)
+  app.component('el-input-number', ElInputNumber)
+}
+
 function record(kind: RecordedMessage['kind']) {
   return (text: unknown): { close: () => void } => {
     messages.push({ kind, text: String(text ?? '') })
@@ -66,4 +124,4 @@ export const ElMessageBox = {
   },
 }
 
-export default { ElMessage, ElMessageBox }
+export default { ElMessage, ElMessageBox, ElSlider, ElInputNumber, registerElementPlusStubs }

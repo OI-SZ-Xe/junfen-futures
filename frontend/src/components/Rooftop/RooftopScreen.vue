@@ -45,6 +45,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { useEndingStore, usePositionStore } from '@/stores'
 import { formatMoney } from '@/utils/format'
+// ★ 振动反馈（上天台画面出现时用心跳式节奏；开关/能力检测在该模块内部）
+import { vibrateRooftop } from '@/utils/haptics'
 
 const positionStore = usePositionStore()
 /** 用于登记「rooftop 结局已解锁」（见 open() 内说明） */
@@ -168,6 +170,19 @@ function open(): void {
   //      所以本画面保留自己的重置流程，只把「已解锁」记录同步过去。
   // -------------------------------------------------------------------------
   endingStore.recordOutcomeSeen('rooftop')
+
+  /**
+   * ★ 振动反馈（用户明确要求「只做这两处」之二）。
+   *
+   * 为什么这里用「心跳式」长节奏（[100,100,100,100,200]）而不是单次长震：
+   *   · 它就是「上天台」这个梗的叙事高潮 —— 单次震动显得平淡；
+   *   · 心跳节奏在触感上更像“事情变严重了”，与画面上的逐句淡入叙事同步。
+   *
+   * ⚠️ 放在 open() 而不是 watcher：onMounted 的接管路径也走 open()，
+   *    两处共用一份，不会漏震也不会重复震。
+   * ⚠️ 开关与能力检测在 vibrateRooftop 内部（见 utils/haptics）。
+   */
+  vibrateRooftop()
 
   startCountdown()
 }
