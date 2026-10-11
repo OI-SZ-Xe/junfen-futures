@@ -22,10 +22,14 @@
 -->
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
+import { waitForAnyTourTarget } from '@/components/Tour/guard'
 import { useTourStore } from '@/stores/tour'
 
 const tourStore = useTourStore()
+const route = useRoute()
+const router = useRouter()
 
 /** 章节定义（顺序即目录顺序；id 用于锚点滚动） */
 interface Chapter {
@@ -55,8 +59,32 @@ function scrollTo(id: string): void {
   el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
-/** 重播新手引导 */
-function replayTour(): void {
+/**
+ * 重播新手引导。
+ *
+ * ★★ 必须先回到交易大厅再启动（本次 bug 的修复点）
+ *   引导要逐步高亮的元素（行情列表 / 班级组 / K 线 / 下单面板 / 持仓 / 账户摘要）
+ *   **全部在 `/`（交易大厅）**。而本按钮在**帮助页**上 ——
+ *   那里一个目标都没有，直接启动就会让每一步都「找不到目标」而被跳过，
+ *   一路跳到最后的「开始吧」结束页。玩家看到的现象正是：
+ *     「点重播 → 直接跳到最好一步（跳过前面所有步骤）」。
+ *
+ *   ⚠️ App.vue 的**自动启动**路径本来就有守卫（`path !== '/'` 就不启动），
+ *      注释里甚至写明「在其他页面启动会导致大部分步骤因找不到目标而被跳过，
+ *      玩家只看到两步就完了，反而以为功能坏了」——
+ *      但**重播**路径漏了。两处入口只护住了一处。
+ *
+ * ★ 为什么要 waitForAnyTourTarget 而不能等一个 tick
+ *   大厅的行情列表依赖接口数据，挂载完成 ≠ 渲染完成。
+ *   只等一个 tick 很可能目标还没出现就启动了，于是又被判为「目标缺失」，
+ *   绕回同一个 bug。等目标真正可见再启动才是稳定的。
+ *   超时（极端布局）不会卡死：引导会走中止分支并告知玩家原因。
+ */
+async function replayTour(): Promise<void> {
+  if (route.path !== '/') {
+    await router.push('/')
+    await waitForAnyTourTarget({ timeoutMs: 2000 })
+  }
   tourStore.start(true)
 }
 

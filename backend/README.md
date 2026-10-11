@@ -115,10 +115,14 @@ rooftop_records  director_logs
 * 主键：`BIGSERIAL`（SQLite 上是 `INTEGER` 自增）
 * 金额/价格/数量：`NUMERIC(18, 4)`；`channel_events.magnitude` 是 `NUMERIC(8, 4)`（百分比幅度）
 * JSONB：`achievements.trigger`、`audit_logs.detail`、`channel_events.symbols`、`channels.script`、`director_logs.detail`
-* 外键：22 条，**全部**显式声明 `ondelete`（`CASCADE` 或 `SET NULL`）
+* 外键：22 条（**仅指首个迁移的 16 张表**），**全部**显式声明 `ondelete`（`CASCADE` 或 `SET NULL`）
 * 复合主键：`channel_members(channel_id, user_id)`、`user_achievements(user_id, achievement_id)`
 * 枚举：16 个 `VARCHAR + CHECK`（不用 PG 原生 ENUM，避免日后增删值要 `ALTER TYPE`）
-* 索引：34 个
+* 索引：34 个（同样仅指首个迁移）
+
+> 另有 **2 张表由增量迁移**加入（上面的清单只指首个迁移）：
+> `director_applications`（P24）与 `channel_accounts`（频道资金独立，见 `docs/08` 第四十节）。
+> 全库现在共 **18 张**，以 `tests/test_migration.py` 的 `EXPECTED_TABLES` 为准。
 
 ### 2.5 生成迁移：用 `scripts/gen_migration.py`（不要直接 autogenerate）
 
@@ -523,12 +527,12 @@ backend/
 ├── alembic/
 │   ├── env.py                  # 迁移运行环境（URL 解析 / SQLite 模式 / 异步引擎）
 │   ├── script.py.mako          # 迁移脚本模板
-│   └── versions/               # 迁移文件（当前 1 个：initial schema）
+│   └── versions/               # 迁移文件（当前 6 个：initial + 5 个增量，含 channel_accounts）
 ├── alembic.ini                 # 纯 ASCII（原因见 2.6）；不写 URL
 ├── app/
 │   ├── api/                    # REST 路由（auth / trade / position / leaderboard / loan / achievement）
 │   ├── core/                   # 配置、数据库、Redis、安全、异常、日志、熔断、SQLite 兼容
-│   ├── models/                 # SQLAlchemy 2.0 模型（16 张表）
+│   ├── models/                 # SQLAlchemy 2.0 模型（18 张表）
 │   ├── schemas/                # Pydantic 模型（含 WebSocket 消息协议）
 │   ├── services/               # 业务服务（engine / market / trade / position / liquidation /
 │   │                          #   loan / achievement / dividend / broadcast / channel_engine）
@@ -537,8 +541,9 @@ backend/
 │   └── main.py                 # FastAPI 入口
 ├── scripts/
 │   ├── gen_migration.py        # ★ 生成迁移并修正三类渲染缺陷（本地无需 PG）
-│   └── seed_data.py            # ★ 种子数据：42 条成就 + 超级导演（幂等 / --reset / --dry-run）
-│   └── trigger_exam.py         # ★ 手动触发考试事件（完整链路；--via-api 才真广播到浏览器）
+│   ├── seed_data.py            # ★ 种子数据：42 条成就 + 超级导演（幂等 / --reset / --dry-run）
+│   ├── reset_channel_data.py   # ★ 清空旧频道数据（频道资金独立上线时跑一次；--dry-run / --force）
+│   ├── trigger_exam.py         # ★ 手动触发考试事件（完整链路；--via-api 才真广播到浏览器）
 └── tests/                      # pytest（580+ 用例，内存 SQLite + fakeredis）
 ```
 

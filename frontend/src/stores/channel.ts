@@ -53,6 +53,8 @@ import { useSignalStore } from '@/stores/signal'
 import { useUserStore } from '@/stores/user'
 import { WSClient, type WsState } from '@/utils/websocket'
 import { nowMs } from '@/utils/format'
+// isApiError / ERROR_CODES：用于识别「你已在该频道内」这一种加入失败
+import { isApiError, ERROR_CODES } from '@/utils/request'
 import type { ChannelNewsList, ChannelPlay, ChannelPlayer, ChannelPlayers } from '@/types/model'
 import type {
   WsAnnouncementData,
@@ -72,6 +74,35 @@ export interface ChannelNewsItem {
   source?: string | null
   /** epoch 毫秒 */
   ts: number
+}
+
+/**
+ * 从加入失败的错误里提取「已在频道内」的频道 ID。
+ *
+ * 返回 null 的三种情形（必须区分清楚，否则会变成「把无关错误也当成已在频道内」）：
+ *   · 不是 ApiError（网络异常等）；
+ *   · code 不是 CHANNEL_JOIN_FAILED（如邀请码不存在是 CHANNEL_NOT_FOUND）；
+ *   · detail 里没有数字型的 channel_id（频道已结束 / 你是该频道的导演 —— 这两种 detail 里
+ *     虽然也带 channel_id，但**语义不同**，不能拿它去跳转）。
+ *
+ * ⚠️ 所以本函数**不能**只看 detail.channel_id 是否存在：
+ *    后端的「你是该频道导演」也带 channel_id（那是导演自己的频道），
+ *    若据此跳转会把他送进一个自己不是成员的页面。
+ *    唯一的判据是**后端 message** —— 但那属于文案，不能用文案当契约，
+ *    因此改用「code + detail 里的 role」这个更稳的组合：
+ *    只有「已在频道内」那一种会带 `role`（成员角色）。
+ */
+function extractAlreadyInChannelId(error: unknown): number | null {
+  if (!isApiError(error)) return null
+  if (error.code !== ERROR_CODES.CHANNEL_JOIN_FAILED) return null
+
+  const detail = (error.detail ?? {}) as Record<string, unknown>
+  const channelId = detail.channel_id
+  const role = detail.role
+
+  // 无 role 或 role 不是字符串 → 不是「已在频道内」那一支（见上方说明）
+  if (typeof channelId !== 'number' || typeof role !== 'string') return null
+  return channelId
 }
 
 export const useChannelStore = defineStore('channel', () => {
@@ -104,6 +135,25 @@ export const useChannelStore = defineStore('channel', () => {
 
   const loading = ref(false)
   const lastError = ref<string | null>(null)
+
+  /**
+   * 上一次「加入失败、且原因是**你已在频道内**」时，后端告知的频道 ID。
+   *
+   * ★★ 为什么单独存这个值（而不是只存一句错误文案）
+   *   后端把三种加入失败都归到 `CHANNEL_JOIN_FAILED`：
+   *     「频道已结束」/「你已在该频道内」/「你是该频道导演」，
+   *   但 detail 里**只有「已在频道内」那一种带 channel_id**
+   *   （见 backend/app/api/channel.py 的 join_channel）。
+   *
+   *   而「你已在该频道内」对玩家来说**不是失败，是走错入口了** ——
+   *   例如浏览器刷新后 store 空掉、侧边栏显示的还是「加入频道」，
+   *   玩家把码再输一遍才被告知「你已经在了」。有了这个值，
+   *   加入页可以**直接把他送进那个频道**，而不是停在错误提示上。
+   *
+   * ⚠️ 与 `lastError` 同步维护：两者在同一次 join() 里一起写，
+   *    并在下次 join() 开始时一起清（否则会拿到上一次的陈旧频道 ID）。
+   */
+  const alreadyInChannelId = ref<number | null>(null)
 
   /** 最近一次事件（频道内） */
   const activeEvent = ref<(WsEventData & { at: number }) | null>(null)
@@ -195,6 +245,9 @@ export const useChannelStore = defineStore('channel', () => {
   async function join(inviteCode: string, role?: 'trader' | 'spectator'): Promise<ChannelPlay | null> {
     loading.value = true
     lastError.value = null
+    // ★ 清掉上一次的「已在频道内」提示 —— 否则本次失败（如邀请码不存在）
+    //   会沿用上一次的频道 ID，把玩家送进一个他没打算去的频道。
+    alreadyInChannelId.value = null
 
     try {
       const channel = await apiJoinChannel(inviteCode, role)
@@ -202,6 +255,7 @@ export const useChannelStore = defineStore('channel', () => {
       return channel
     } catch (error) {
       lastError.value = describeChannelError(error)
+      alreadyInChannelId.value = extractAlreadyInChannelId(error)
       return null
     } finally {
       loading.value = false
@@ -464,6 +518,7 @@ export const useChannelStore = defineStore('channel', () => {
     activeEvent.value = null
     lastAnnouncement.value = null
     lastError.value = null
+    alreadyInChannelId.value = null
     seq = 0
   }
 
@@ -495,6 +550,7 @@ export const useChannelStore = defineStore('channel', () => {
     lastCloseCode,
     loading,
     lastError,
+    alreadyInChannelId,
     activeEvent,
     lastAnnouncement,
     // getters

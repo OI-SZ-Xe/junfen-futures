@@ -31,9 +31,12 @@
      所以横向夹到 [12, 视口宽 − 卡片宽 − 12]，纵向放不下就翻到另一侧。
 -->
 <script setup lang="ts">
+import { ElMessage } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useTourStore } from '@/stores/tour'
+
+import { decideMissingTarget, hasAnyVisibleTourTarget, queryVisibleBox } from './guard'
 
 const tourStore = useTourStore()
 
@@ -56,48 +59,59 @@ const EDGE = 12
 const step = computed(() => tourStore.current)
 /** 是否为无目标的居中步骤（欢迎页 / 结束页） */
 const isCentered = computed(() => step.value?.target === null || rect.value === null)
+/** 带目标（需要高亮）的步骤总数 —— 用于「全部被跳过」的兜底判定 */
+const targetStepCount = computed(() => tourStore.steps.filter((s) => s.target !== null).length)
 
 // ---------------------------------------------------------------------------
 // 坐标计算
 // ---------------------------------------------------------------------------
+/**
+ * 当前步的目标不可见时的分支。
+ *
+ * ★★ 这里不能用「一律 next()」（本次线上 bug 的根因）
+ *   过去每一步找不到目标就 next()，于是从**帮助页**重播时 ——
+ *   帮助页一个引导目标都没有 —— 就会一路跳到最后的「开始吧」结束页。
+ *   玩家看到的是「点重播 → 直接跳到最好一步」。
+ *
+ *   现在交给 guard 判定：**该跳的跳（手机端布局差异），该中止的中止**，
+ *   而且中止必须给玩家**看得见的**原因（ElMessage），不允许静默消失。
+ */
+function handleMissingTarget(): void {
+  rect.value = null
+  const verdict = decideMissingTarget({
+    targetVisible: false,
+    anyTargetVisible: hasAnyVisibleTourTarget(),
+    // +1 = 连本步一起算
+    skippedCount: tourStore.missingSkips + 1,
+    targetStepCount: targetStepCount.value,
+  })
+
+  if (verdict.action === 'abort') {
+    tourStore.abort(verdict.reason)
+    // 引导整个消失，必须告诉玩家为什么 —— 否则又是一次「点了没反应」
+    ElMessage.warning(verdict.reason)
+    return
+  }
+
+  tourStore.skipMissingStep()
+}
+
 function measure(): void {
-  const target = step.value?.target
-  if (!target) {
+  const current = step.value
+  if (!current) return
+
+  // 无目标步骤（欢迎页 / 结束页）→ 居中展示，不需要测量
+  if (!current.target) {
     rect.value = null
     cardStyle.value = {}
     return
   }
 
-  const el = document.querySelector(target)
-  if (!el) {
-    // 目标不存在（手机端布局 / 元素被 v-if 移除）→ 跳过本步
-    rect.value = null
-    tourStore.next()
-    return
-  }
-
-  const box = el.getBoundingClientRect()
-
-  // -------------------------------------------------------------------------
-  // ★ 可见性判定：只「存在」不意味着「看得见」
-  //
-  //   手机端的行情 / 下单 / 持仓都在抽屉里（AppDrawer 用 v-show 控制）：
-  //   抽屉未打开时元素**已挂载**但 `display:none` → 量出来尺寸全是 0。
-  //   若不判这一条，高亮框会被放到屏幕外（`box-shadow: 0 0 0 9999px`
-  //   依旧遮住整屏，但中央没有任何镂空）—— 页面看起来就像「卡住了」。
-  //
-  //   另：即使尺寸非 0，若**完全落在视口外**（如固定定位在屏幕下方），
-  //   也无法有效高亮，同样跳过。
-  // -------------------------------------------------------------------------
-  const invisible = box.width < 4 || box.height < 4
-  const outsideViewport =
-    box.bottom <= 0 ||
-    box.top >= window.innerHeight ||
-    box.right <= 0 ||
-    box.left >= window.innerWidth
-  if (invisible || outsideViewport) {
-    rect.value = null
-    tourStore.next()
+  // ★ 可见性判定（存在 / 有尺寸 / 与视口相交）集中在 guard.queryVisibleBox，
+  //   与判定函数用的是**同一套**定义 —— 避免「组件认为可见、守卫认为不可见」。
+  const box = queryVisibleBox(current.target)
+  if (!box) {
+    handleMissingTarget()
     return
   }
 
@@ -116,7 +130,7 @@ function measure(): void {
   const spaceBelow = vh - box.bottom
   const spaceAbove = box.top
   let top: number
-  if (step.value?.placement !== 'top' && spaceBelow >= CARD_MAX_H + GAP) {
+  if (current.placement !== 'top' && spaceBelow >= CARD_MAX_H + GAP) {
     top = box.bottom + GAP
   } else if (spaceAbove >= CARD_MAX_H + GAP) {
     top = box.top - CARD_MAX_H - GAP
@@ -187,6 +201,9 @@ watch(
       el?.scrollIntoView({ block: 'center', behavior: 'auto' })
     }
     await nextTick()
+    // ★ measure() 内部的失败分支已交给 guard：
+    //   本步目标不可见时，要么**跳过**（布局差异），要么**中止 + 提示**
+    //   （整页没有目标）。绝不再「无条件 next()」—— 那会让重播一路跳到结束页。
     measure()
     measuring.value = false
     bindListeners()

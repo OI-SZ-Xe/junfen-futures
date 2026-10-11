@@ -20,7 +20,9 @@
     "diag:kline": "node -e \"process.stdout.write(require('fs').readFileSync('scripts/diag-kline-console.js','utf8'))\"",
     "check:number-input": "node scripts/check-number-input.mjs",
     "test:loan": "node scripts/run-test-loan-form.mjs",
-    "test:ui": "npm run test:loan && npm run test:kline"
+    "test:tour": "node scripts/run-test-tour-replay.mjs",
+    "test:channel": "node scripts/run-test-channel-reentry.mjs",
+    "test:ui": "npm run test:loan && npm run test:kline && npm run test:tour && npm run test:channel"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

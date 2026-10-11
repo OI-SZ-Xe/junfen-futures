@@ -48,6 +48,11 @@ export const ERROR_CODES = {
   ALREADY_EXISTS: 'ALREADY_EXISTS',
   CHANNEL_FULL: 'CHANNEL_FULL',
   CHANNEL_NOT_FOUND: 'CHANNEL_NOT_FOUND',
+  // ★ 本步补上：产品 ERROR_CODES 里早就有它（utils/request.ts）
+  //   而本桩漏了 —— 若漏，describeChannelError() 的 CHANNEL_JOIN_FAILED
+  //   分支永远命中不到，会把「你已在该频道内」归到“操作失败”里（假阴性）。
+  CHANNEL_JOIN_FAILED: 'CHANNEL_JOIN_FAILED',
+  CHANNEL_KICKED: 'CHANNEL_KICKED',
   DIRECTORS_ONLY: 'DIRECTORS_ONLY',
 } as const
 

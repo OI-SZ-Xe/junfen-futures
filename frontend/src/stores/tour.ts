@@ -26,6 +26,22 @@ export const useTourStore = defineStore('tour', () => {
   const active = ref(false)
   /** 当前步骤下标 */
   const index = ref(0)
+  /**
+   * 因「目标当前不可见」被**自动跳过**的步数（每次 start 归零）。
+   *
+   * ★ 它是判定「布局差异」还是「整场无事可做」的关键计数 ——
+   *   详情见 components/Tour/guard.ts 的 decideMissingTarget。
+   */
+  const missingSkips = ref(0)
+  /**
+   * 上一次的**中止**原因（非 null 表示不是正常走完）。
+   *
+   * ★ 为什么要把原因留在 store 里而不是直接 console：
+   *   引导中止后 UI 会整个消失。如果原因只打日志，玩家看到的就是
+   *   「点了重播，闪一下没了」—— 又是一次静默失败。
+   *   组件会把这个字符串用 ElMessage 展示出来。
+   */
+  const abortReason = ref<string | null>(null)
 
   /** 全部步骤 */
   const steps = computed<TourStep[]>(() => TOUR_STEPS)
@@ -48,13 +64,24 @@ export const useTourStore = defineStore('tour', () => {
   /**
    * 开始引导。
    *
-   * :param force 为 true 时忽略「已完成」标记（侧边栏「重播」用）
+   * :param force 为 true 时忽略「已完成」标记（「重播」用）
    * :return 是否真的开始了
+   *
+   * ★★ force = true 时必须**无条件重置** index / missingSkips / abortReason
+   *   上一次走完时，`index` 停在**最后一步**、`missingSkips` 也留在旧值。
+   *   少重置任何一个，重播就会从上次的位置继续 ——
+   *   表现就是「点重播 → 直接跳到最好一步」。
+   *
+   * ★ 为什么原先是 `if (active.value) return false` 先拦：
+   *   那样「引导还开着时再点一次重播」会什么都不发生（看似点了没反应）。
+   *   现在 force 一律重新开始（回到第 1 步），更符合「重播」的语义。
    */
   function start(force = false): boolean {
-    if (active.value) return false
+    if (active.value && !force) return false
     if (!force && isDone()) return false
     index.value = 0
+    missingSkips.value = 0
+    abortReason.value = null
     active.value = true
     return true
   }
@@ -91,6 +118,40 @@ export const useTourStore = defineStore('tour', () => {
     setItem(STORAGE_KEYS.TOUR_DONE, '1')
   }
 
+  /**
+   * 自动跳过「目标当前不可见」的一步（由 AppTour 在判定为 skip 时调用）。
+   *
+   * ★ 与用户点「跳过」（skip）**完全不同**：
+   *   · 这里**不写**完成标记 —— 手机端跳过 2 步不代表玩家看完了引导；
+   *   · 也刻意不走 `next()`：`next()` 在最后一步会调 `finish()`（写完成标记），
+   *     而「因为找不到目标而走到末尾」并不等于玩家看完了。
+   *
+   * ★ 下标用 Math.min 夹取：即使调用方多跳了一步，也**不会**意外触发 finish。
+   */
+  function skipMissingStep(): void {
+    missingSkips.value += 1
+    index.value = Math.min(index.value + 1, steps.value.length - 1)
+  }
+
+  /**
+   * 中止引导（整页没有引导目标 / 所有目标步骤都被跳过）。
+   *
+   * :param reason 给玩家看的文案（组件会弹 ElMessage，绝不静默）
+   *
+   * ★★ 为什么**不**写完成标记：中止 ≠ 看完。
+   *    若写了，玩家回到交易大厅时**首登引导再也不会自动弹** —— 功能等于被销毁。
+   *    这也是本次 bug 的一个连带风险：把「走错页面」当成「已看完」会永久关掉引导。
+   */
+  function abort(reason: string): void {
+    active.value = false
+    abortReason.value = reason
+  }
+
+  /** 清除中止原因（重播开始时已自动清） */
+  function clearAbortReason(): void {
+    abortReason.value = null
+  }
+
   /** 重置完成标记（给「重新体验」用；不自动开始） */
   function clearDone(): void {
     setItem(STORAGE_KEYS.TOUR_DONE, '')
@@ -100,6 +161,8 @@ export const useTourStore = defineStore('tour', () => {
     // state
     active,
     index,
+    missingSkips,
+    abortReason,
     // getters
     steps,
     current,
@@ -115,6 +178,9 @@ export const useTourStore = defineStore('tour', () => {
     goTo,
     finish,
     skip,
+    skipMissingStep,
+    abort,
+    clearAbortReason,
     clearDone,
   }
 })

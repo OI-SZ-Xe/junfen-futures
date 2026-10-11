@@ -30,18 +30,36 @@
      若这里也建一条，跳转时会出现「旧连接还没关、新连接已建」的短暂重叠，
      而频道连接与全局连接的让出/收回是一对一的关系（见 stores/channel.ts），
      重叠会让行情源状态错乱。
+
+  4) ★★ **已在频道内 → 直接送进去（本步修的 bug）**
+     旧现象：加入频道 → 切到其它页面 → 点侧边栏「加入频道」
+     → 又出现输入邀请码界面 → 把码再输一遍 → 提示「你已在该频道内」。
+
+     为什么不能用「无条件跳回当前频道」解决：
+       `channel_members` 的主键是 (channel_id, user_id)，**玩家可以属于多个频道**，
+       而本页是**唯一**能输入另一个频道邀请码的入口。
+       无条件跳转会把这个能力锁死（玩家再也进不了第二个频道）。
+
+     因此分三种情况：
+       a) store 里已有频道，且不是从「加入其它频道」入口进来 → 跳回那个频道（并给提示）
+       b) 带了 `?switch=1`（侧边栏的「加入其它频道」）→ 正常显示输入框，顶部提示当前频道
+       c) store 是空的但**后端说“你已在该频道内”** → 说明 store 被刷新掉了，
+          后端会告知 channel_id（detail 里），据此**直接把他送进去**
+          —— 这最后一种正是“刷新后重进”那个场景，光靠 c 看 store 是照不住的。
 -->
 
 <script setup lang="ts">
 import { ElMessage } from 'element-plus'
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import { useChannelStore, useUserStore } from '@/stores'
+import { CHANNEL_SWITCH_QUERY, CHANNEL_SWITCH_QUERY_ON } from '@/utils/constants'
 
 /** 邀请码长度（后端约定 6 位；这里只用于显示提示与网格视觉） */
 const CODE_LENGTH = 6
 
+const route = useRoute()
 const router = useRouter()
 const channelStore = useChannelStore()
 const userStore = useUserStore()
@@ -57,6 +75,16 @@ const submitting = ref(false)
 
 /** 输入框引用（用于自动聚焦） */
 const inputRef = ref<HTMLInputElement | null>(null)
+
+/**
+ * 是不是从「加入其它频道」入口进来的（带 `?switch=1`）。
+ *
+ * ★ 为什么用查询参数而不是「有没有频道」来判断：
+ *   见文件头说明 4 —— 两者意图不同，必须分开：
+ *     · 来看一眼当前频道（无参数）→ 已在频道内就跳回去；
+ *     · 想加入另一个频道（?switch=1）→ 必须把输入框给出来。
+ */
+const switching = computed(() => route.query[CHANNEL_SWITCH_QUERY] === CHANNEL_SWITCH_QUERY_ON)
 
 /** 规范化后的码（大写、去掉空格与连字符） */
 const normalized = computed(() =>
@@ -95,7 +123,17 @@ async function handleSubmit(): Promise<void> {
     )
 
     if (!channel) {
-      // 失败原因由 store 整理好（可能是「邀请码不存在」/「已结束」/「你已在频道内」）
+      // ★★ 后端说「你已在该频道内」→ 这不是失败，是**走错入口**了：
+      //    直接把他送进那个频道，而不是停在错误上让他自己想办法。
+      //    （最常见于刷新页面后 store 被清空、但数据库里他还是成员。）
+      const alreadyIn = channelStore.alreadyInChannelId
+      if (alreadyIn !== null) {
+        await enterChannel(alreadyIn, '你已在该频道内')
+        return
+      }
+
+      // 其余失败（邀请码不存在 / 频道已结束 / 你是该频道导演）：照常提示
+      // 失败原因由 store 整理好并透传后端的 message
       ElMessage.error(channelStore.lastError ?? '加入频道失败')
       return
     }
@@ -112,13 +150,61 @@ async function handleSubmit(): Promise<void> {
   }
 }
 
+/**
+ * 进入指定频道（并说明为什么）。
+ *
+ * :param channelId 目标频道
+ * :param reason    给玩家看的原因（绝不静默跳转 —— 否则会像“点了一下就乱跳”）
+ *
+ * ★ 为什么先 fetchDetail：
+ *   store 里可能没有这个频道（刷新后 store 是空的，只有后端知道他在里面）。
+ *   先拉到详情 → `current` 被填上 → 侧边栏能显示频道名、
+ *   提示语也能写出「已为你打开「素养班」」而不是一句光秃秃的「已打开频道」。
+ */
+async function enterChannel(channelId: number, reason: string): Promise<void> {
+  const known = channelStore.current
+  const channel =
+    known && known.id === channelId ? known : await channelStore.fetchDetail(channelId)
+
+  ElMessage.info(channel ? `${reason}，已为你打开「${channel.name}」` : reason)
+  await router.replace({ name: 'channel-play', params: { id: String(channelId) } })
+}
+
+/** 回到当前频道（顶部提示条上的按钮） */
+async function backToCurrent(): Promise<void> {
+  const channel = channelStore.current
+  if (!channel) return
+  await enterChannel(channel.id, '返回当前频道')
+}
+
 /** 聚焦输入框 */
 function focusInput(): void {
   inputRef.value?.focus()
 }
 
-// 进页面即聚焦：这个页面只有一个任务，不需要玩家再点一下
-focusInput()
+// ---------------------------------------------------------------------------
+// 进入页面：已在频道内则直接回去（见文件头说明 4）
+// ---------------------------------------------------------------------------
+/**
+ * ★ 为什么必须放在 onMounted：
+ *   ① 重定向要读路由与 store，在 setup 阶段就做会与首次渲染抢顺序；
+ *   ② `focusInput()` 原先写在 setup 顶层 —— 那时模板还没挂载，
+ *      `inputRef.value` 必然是 null，**那行代码实际从未生效过**。
+ *      移到 onMounted 后自动聚焦才真的会执行。
+ */
+onMounted(() => {
+  // a) 已在频道内、且不是来换频道的 → 跳回当前频道
+  if (!switching.value && channelStore.inChannel) {
+    const channel = channelStore.current
+    if (channel) {
+      void enterChannel(channel.id, '你已在频道内')
+      return
+    }
+  }
+
+  // b/c) 正常展示输入框：进页面即聚焦（本页只有一个任务，不需要玩家再点一下）
+  focusInput()
+})
 </script>
 
 <template>
@@ -127,13 +213,37 @@ focusInput()
       <!-- ================= 标题 ================= -->
       <header class="mb-5 text-center">
         <div class="mb-1 text-title-lg">🎫</div>
-        <h1 class="text-title-md text-text-primary">加入频道</h1>
+        <h1 class="text-title-md text-text-primary">
+          {{ switching && channelStore.inChannel ? '加入其它频道' : '加入频道' }}
+        </h1>
         <p class="mt-1 text-caption leading-relaxed text-text-secondary">
           输入老师或同学给你的 6 位邀请码。
           <br />
           字母不区分大小写。
         </p>
       </header>
+
+      <!-- ================= 已在频道内（想换频道时显示） =================
+           ⚠️ 只在**带 ?switch=1** 进来时才会看到本块：
+              没带参数的普通访问已经在 onMounted 里跳回当前频道了。
+      -->
+      <div
+        v-if="switching && channelStore.inChannel"
+        class="mb-4 flex items-center justify-between gap-2 rounded-btn border border-accent/40 bg-accent/10 px-3 py-2"
+      >
+        <span class="min-w-0 text-[11px] leading-relaxed text-accent">
+          你当前在
+          <b class="num-mono">{{ channelStore.current?.name }}</b>
+          频道
+        </span>
+        <button
+          type="button"
+          class="shrink-0 rounded-btn border border-accent/50 px-2 py-1 text-[11px] text-accent transition-colors hover:bg-accent/20"
+          @click="backToCurrent"
+        >
+          返回当前频道
+        </button>
+      </div>
 
       <!-- ================= 邀请码输入 ================= -->
       <label class="mb-1.5 block text-caption text-text-secondary" for="invite-code">

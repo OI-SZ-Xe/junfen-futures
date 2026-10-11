@@ -8,11 +8,12 @@
 #    因此 alembic/env.py 里应写 `import app.models  # noqa: F401`，
 #    而不是逐个导入具体模块。
 #
-# 表清单（17 张，对应设计文档 5.2 的 15 个 DDL 小节 + 成就关联表 + 导演申请表）
+# 表清单（18 张，对应设计文档 5.2 的 15 个 DDL 小节 + 成就关联表 + 导演申请表 + 频道账户表）
 # ------------------------------------------------------------------
 #   users                 用户
 #   channels              频道
 #   channel_members       频道成员（复合主键）
+#   channel_accounts      频道账户（频道内独立钱包，与 users.balance 并行）
 #   orders                订单
 #   trades                成交
 #   positions             持仓
@@ -56,7 +57,7 @@ from app.models.base import (
 )
 from app.models.achievement import Achievement, UserAchievement
 from app.models.audit import AuditLog
-from app.models.channel import Channel, ChannelMember
+from app.models.channel import Channel, ChannelAccount, ChannelMember
 from app.models.director_application import DirectorApplication
 from app.models.director_log import DirectorLog
 from app.models.event import ChannelEvent
@@ -97,6 +98,7 @@ __all__ = [
     # ---- 数据表 ----
     "User",
     "Channel",
+    "ChannelAccount",
     "ChannelMember",
     "Order",
     "Trade",

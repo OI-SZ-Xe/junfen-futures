@@ -49,13 +49,18 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = BACKEND_ROOT / "alembic" / "versions"
 ALEMBIC_INI = BACKEND_ROOT / "alembic.ini"
 
-# 期望的表清单（17 张，与 app/models 一致；不含 alembic 自己的版本表）
-# 注：前 16 张在首个迁移（initial_schema）里创建，
-#     director_applications 是后续的增量迁移（P24 导演申请审批）。
+# 期望的表清单（18 张，与 app/models 一致；不含 alembic 自己的版本表）
+# 注：前 16 张在首个迁移（initial_schema）里创建；
+#     director_applications 是后续的增量迁移（P24 导演申请审批）；
+#     channel_accounts 是第二批增量迁移（频道资金独立改造：频道内独立钱包，
+#                       与 users.balance 并行）。
+# ⚠️ 新增表时必须同步本集合 —— 否则 test_same_table_set / test_same_columns
+#    等用例会当场变红（这是**刻意**的：它就是“模型改了但忘了写迁移”的永久防线）。
 EXPECTED_TABLES: Set[str] = {
     "users",
     "channels",
     "channel_members",
+    "channel_accounts",
     "orders",
     "trades",
     "positions",
@@ -918,8 +923,8 @@ class TestAlembicEnv:
 
         env_source = (BACKEND_ROOT / "alembic" / "env.py").read_text(encoding="utf-8")
         assert "target_metadata = Base.metadata" in env_source
-        # 17 张业务表（16 张初始 + director_applications，见 EXPECTED_TABLES 注释）
-        assert len(Base.metadata.tables) == 17
+        # 18 张业务表（16 张初始 + director_applications + channel_accounts，见 EXPECTED_TABLES 注释）
+        assert len(Base.metadata.tables) == 18
 
     def test_env_py_registers_sqlite_hooks(self):
         """env.py 必须在连引擎前注册 SQLite 类型降级钩子（否则本地无法迁移）。"""

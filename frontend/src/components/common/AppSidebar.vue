@@ -25,6 +25,16 @@
   ★ 导航用 router-link + 高亮当前项
      active 判定用 route.path，而不是精确匹配 name：
      将来 /game/positions/:id 这类子路由也会正确高亮父项。
+
+  ★★ 频道入口是**动态**的（本步修的 bug）
+     旧行为：导航里永远写着「加入频道」→ 已经在频道里的玩家点它，
+     会看到「输入邀请码」界面，把码再输一遍才被告知「你已在该频道内」。
+     现在：在频道内时显示「返回当前频道」并直接指向该频道。
+
+     ⚠️ 同时保留一个「加入其它频道」入口：
+        `channel_members` 的主键是 (channel_id, user_id)，**玩家可以属于多个频道**，
+        而输入邀请码页是进入第二个频道的**唯一**入口。
+        若只有「返回当前频道」，这个能力就被锁死了。
 -->
 
 <script setup lang="ts">
@@ -35,6 +45,7 @@ import LoanPanel from '@/components/Loan/LoanPanel.vue'
 import { useAdminStore, useChannelStore, usePositionStore, useUserStore } from '@/stores'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 import { formatCompact } from '@/utils/format'
+import { CHANNEL_SWITCH_QUERY, CHANNEL_SWITCH_QUERY_ON } from '@/utils/constants'
 
 const route = useRoute()
 const userStore = useUserStore()
@@ -53,17 +64,72 @@ interface NavItem {
   name: string
   label: string
   icon: string
-  /** 用于判定高亮的路径前缀 */
+  /**
+   * 用于判定高亮的路径前缀。
+   * 空字符串 = **不高亮**（用于「入口类」项，如「加入其它频道」——
+   * 它不该在停留于本页时说自己“是当前页面”）。
+   */
   match: string
+  /** 路由参数（如 channel-play 需要 id） */
+  params?: Record<string, string>
+  /** 查询参数（如「加入其它频道」需要 ?switch=1） */
+  query?: Record<string, string>
+  /** 次要信息（如频道名），显示在标签右侧 */
+  badge?: string
 }
 
-const navItems: NavItem[] = [
+/**
+ * 频道导航项（动态）。
+ *
+ * ★ 两种情况必须分开（见文件头说明）：
+ *   在频道内 → 「返回当前频道」，指向 channel-play（并把频道名当作 badge）
+ *   不在频道 → 「加入频道」，指向输入邀请码页
+ *
+ * ★ match 为什么写成 `/channel/5/` 而不是 `/channel/5`：
+ *   否则频道 5 会命中频道 50（`'/channel/50/play'.startsWith('/channel/5')` 为真）。
+ *   带上结尾斜杠后，`/channel/50/play` 不再匹配 `/channel/5/`。
+ */
+const channelNavItem = computed<NavItem>(() => {
+  const channel = channelStore.current
+  if (channel) {
+    return {
+      name: 'channel-play',
+      params: { id: String(channel.id) },
+      label: '返回当前频道',
+      icon: '📡',
+      match: `/channel/${channel.id}/`,
+      badge: channel.name,
+    }
+  }
+
+  return { name: 'channel-join', label: '加入频道', icon: '🎫', match: '/channel/join' }
+})
+
+/** 主导航（最后一顶是动态的频道入口） */
+const navItems = computed<NavItem[]>(() => [
   { name: 'home', label: '交易大厅', icon: '📈', match: '/' },
   { name: 'game-positions', label: '持仓与账目', icon: '💼', match: '/game/positions' },
   { name: 'game-leaderboard', label: '排行榜', icon: '🏅', match: '/game/leaderboard' },
   { name: 'game-achievements', label: '成就', icon: '🏆', match: '/game/achievements' },
-  { name: 'channel-join', label: '加入频道', icon: '🎫', match: '/channel/join' },
-]
+  channelNavItem.value,
+])
+
+/**
+ * 「加入其它频道」入口（**仅在频道内时显示**）。
+ *
+ * ★ 为什么必须有它：
+ *   加入页在「已在频道内」时会跳回当前频道（防止重复输码），
+ *   而玩家确实需要能进入第二个频道 —— 带上 `?switch=1` 告诉那一页
+ *   「这次是来换频道的，请把输入框给我」。
+ */
+const channelSwitchItem: NavItem = {
+  name: 'channel-join',
+  label: '加入其它频道',
+  icon: '🔀',
+  // 不高亮：它是一个动作入口，不是“当前所在页面”
+  match: '',
+  query: { [CHANNEL_SWITCH_QUERY]: CHANNEL_SWITCH_QUERY_ON },
+}
 
 /**
  * 账号类导航（所有登录用户可见）。
@@ -102,6 +168,8 @@ const superDirectorNavItems: NavItem[] = [
 
 /** 当前是否在某导航项下（高亮用） */
 function isActive(item: NavItem): boolean {
+  // ③ match 为空 = 纯入口项（如「加入其它频道」），不高亮任何页面
+  if (!item.match) return false
   if (item.match === '/') {
     // 交易大厅：精确匹配，否则所有路径都会命中 '/'
     return route.path === '/'
@@ -216,7 +284,7 @@ watch(
       <router-link
         v-for="item in navItems"
         :key="item.name"
-        :to="{ name: item.name }"
+        :to="{ name: item.name, params: item.params, query: item.query }"
         class="group flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
         :class="
           isActive(item)
@@ -234,7 +302,26 @@ watch(
           >
             {{ positionBadge }}
           </span>
+          <!-- 在频道内时把频道名显示出来（旧实现是一个单独的“当前频道”块，已合并到本项） -->
+          <span
+            v-else-if="item.badge"
+            class="num-mono ml-auto truncate-1 rounded-tag border border-accent/30 px-1 text-[9px] text-accent"
+            :title="item.badge"
+          >
+            {{ item.badge }}
+          </span>
         </template>
+      </router-link>
+
+      <!-- 加入其它频道（仅在频道内显示；见 channelSwitchItem 说明） -->
+      <router-link
+        v-if="channelStore.inChannel"
+        :to="{ name: channelSwitchItem.name, query: channelSwitchItem.query }"
+        class="flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption text-text-secondary transition-colors hover:bg-bg-tertiary hover:text-text-primary"
+        :title="collapsed ? channelSwitchItem.label : undefined"
+      >
+        <span class="shrink-0 text-title-sm leading-none">{{ channelSwitchItem.icon }}</span>
+        <span v-if="!collapsed" class="truncate-1">{{ channelSwitchItem.label }}</span>
       </router-link>
     </nav>
 
@@ -309,15 +396,8 @@ watch(
       </router-link>
     </nav>
 
-    <!-- ================= 当前频道（在频道内时显示返回入口） ================= -->
-    <router-link
-      v-if="!collapsed && channelStore.inChannel"
-      :to="{ name: 'channel-play', params: { id: String(channelStore.current?.id) } }"
-      class="mx-1.5 flex items-center gap-2 rounded-btn border border-accent/40 bg-accent/10 px-2 py-1.5 text-caption text-accent transition-colors hover:bg-accent/20"
-    >
-      <span class="shrink-0 text-title-sm leading-none">📡</span>
-      <span class="truncate-1">{{ channelStore.current?.name }}</span>
-    </router-link>
+    <!-- 说明：原先这里另有一个「当前频道」块，与主导航项指向同一处；
+         本步已合并进导航（在频道内时那顶变成「返回当前频道」+ 频道名徽标）。 -->
 
     <!-- ================= 帮助导航（说明书，放最下面） ================= -->
     <nav class="border-t border-border flex flex-col gap-0.5 p-1.5">

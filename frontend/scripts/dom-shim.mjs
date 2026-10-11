@@ -27,6 +27,18 @@
 /** 事件监听表：用 WeakMap 挂在不污染节点属性的地方 */
 const listeners = new WeakMap()
 
+/** 全 0 矩形：桩里的「默认不可见」盒子 */
+const ZERO_RECT = Object.freeze({
+  x: 0,
+  y: 0,
+  top: 0,
+  left: 0,
+  right: 0,
+  bottom: 0,
+  width: 0,
+  height: 0,
+})
+
 class ShimNode {
   constructor(nodeType, nodeName) {
     this.nodeType = nodeType // 1=元素 3=文本 8=注释
@@ -147,6 +159,70 @@ class ShimNode {
     this.childNodes.forEach((c) => (c.parentNode = null))
     this.childNodes = []
   }
+
+  /**
+   * 元素所属文档。
+   *
+   * ★ 为什么必须补（真实需求，不是为测试而测试）：
+   *   Vue 的 Transition 在 leave 钩子里会调 forceReflow()，其中一行是
+   *     targetDocument.body.offsetHeight
+   *   而 targetDocument 取自元素的 ownerDocument 属性。桩里没有这个属性 →
+   *   undefined.body 抛 TypeError，表现为「组件卸载时报一堆 Vue warn 然后进程崩」。
+   */
+  get ownerDocument() {
+    return globalThis.document ?? this
+  }
+
+  /**
+   * 布局尺寸。桩里没有布局引擎，默认 0（可用 setRect 指定）。
+   * Vue 的 forceReflow 会读 offsetHeight 来触发回流，只要有值就不会抛错。
+   */
+  get offsetWidth() {
+    return this._rect?.width ?? 0
+  }
+
+  get offsetHeight() {
+    return this._rect?.height ?? 0
+  }
+
+  /**
+   * 焦点相关。
+   *
+   * ★ 为什么必须提供：
+   *   真实元素有 focus()/blur()，而组件会调它们（如加入页的自动聚焦输入框）。
+   *   桩里没有 → `inputRef.value?.focus is not a function`，
+   *   报错位置看起来像“组件写错了”，实际上是桩缺能力。
+   *   （本测试还要靠它验证「自动聚焦确实生效了」。）
+   */
+  focus() {
+    if (globalThis.document) globalThis.document.activeElement = this
+    this._focused = true
+  }
+
+  blur() {
+    if (globalThis.document && globalThis.document.activeElement === this) {
+      globalThis.document.activeElement = globalThis.document.body
+    }
+    this._focused = false
+  }
+
+  /**
+   * 极简 getBoundingClientRect。
+   *
+   * ★ 为什么需要它（真实需求，不是为测试而测试）：
+   *   新手引导 AppTour 会测量目标元素的包围盒，并据此判定
+   *   「可见 / 不可见」（尺寸是否为 0、是否与视口相交）。
+   *   没有这个方法就只能测纯逻辑，**测不到组件级的可见性判定**。
+   *
+   * 桩里没有布局引擎，默认返回全 0 矩形（= 不可见）；
+   * 测试用 setRect(node, {...}) 显式指定一个包围盒。
+   */
+  getBoundingClientRect() {
+    return this._rect ?? ZERO_RECT
+  }
+
+  /** 桩里没有滚动容器，忽略即可（真实浏览器会把目标滚进视口） */
+  scrollIntoView() {}
 
   _classNames() {
     return (this.attributes.class ?? '').split(/\s+/).filter(Boolean)
@@ -304,6 +380,31 @@ class ShimNode {
   }
 }
 
+/**
+ * 让桩节点不被 Vue 的响应式系统包成 Proxy。
+ *
+ * ★★ 为什么必须加（真正的保真度问题，会静默毁掉一片断言）
+ *   Vue 的 `ref()` 对**对象**会做 `toReactive()`，而 `reactive()` 先看目标的
+ *   「可代理类型」（`targetTypeMap(toRawType(value))`）：
+ *     · 真实 DOM 元素 → `toRawType(el)` = 'HTMLInputElement' → **INVALID** →
+ *       **直接返回元素本身**（所以 `inputRef.value === el` 在浏览器里成立）；
+ *     · 本桩的元素是**普通对象** → 类型 'Object' → COMMON → **会被包成 Proxy**。
+ *
+ *   后果（本测试真实踩到，排查花了几轮）：
+ *     · `inputRef.value.focus()` 里的 `this` 是 **Proxy** 而不是元素 →
+ *       组件记下的 `this` 与外部 `container.find('input')[0]` **不是同一个对象**：
+ *       `document.activeElement === 该元素` **假失败**；
+ *     · `contains()` / `parentNode` 逐层读也拿到 Proxy，祖先链对不上。
+ *
+ *   加上 `__v_skip`（就是 Vue `markRaw` 用的那个标记）后，`reactive()` 会
+ *   原样返回节点 —— 与真实 DOM 行为一致。
+ */
+Object.defineProperty(ShimNode.prototype, '__v_skip', {
+  value: true,
+  enumerable: false,
+  writable: false,
+})
+
 /** 极简选择器匹配：支持 `tag` / `.class` / `#id` / `[attr]` / `[attr="v"]` */
 function matchesSelector(node, selector) {
   if (node.nodeType !== 1) return false
@@ -411,11 +512,58 @@ class ShimDocument extends ShimNode {
  *
  * ⚠️ 必须在 import Vue 之前调用（见文件头）。
  */
+/**
+ * 测试便利方法：给节点指定包围盒，供 getBoundingClientRect() 返回。
+ *
+ * 只需给 { width, height, top, left }，right / bottom 自动算出来 ——
+ * 与真实 DOMRect 的字段保持一致，避免测试里手算错。
+ *
+ * 用法：setRect(el, { top: 10, left: 20, width: 300, height: 200 })
+ */
+export function setRect(node, rect) {
+  const { width = 0, height = 0, top = 0, left = 0 } = rect
+  node._rect = Object.freeze({
+    x: left,
+    y: top,
+    top,
+    left,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+  })
+  return node
+}
+
 export function installDom() {
   const document = new ShimDocument()
+  // 焦点默认在 body（与真实浏览器一致）
+  document.activeElement = document.body
+
+  /**
+   * 最小 history 对象。
+   *
+   * ★ 为什么必须提供（真实需求，不是为测试而测试）：
+   *   vue-router 用 `typeof window !== 'undefined'` 判断是否浏览器环境。
+   *   本桩装了 window → 它判定为浏览器 → 导航完成时读 **全局的** `history.state`
+   *   （注意：不是 `window.history`）—— 没有这个全局对象就直接
+   *   `ReferenceError: history is not defined`，表现是「router.push 直接把测试搞崩」。
+   *   （createMemoryHistory 自己维护位置，但最后那一步仍会碰 history.state。）
+   */
+  const history = {
+    state: null,
+    length: 1,
+    pushState: () => {},
+    replaceState: () => {},
+    go: () => {},
+    back: () => {},
+    forward: () => {},
+    scrollRestoration: 'auto',
+  }
 
   const window = {
     document,
+    history,
     location: { href: 'http://localhost/', search: '', hash: '', pathname: '/' },
     navigator: { userAgent: 'node-shim', language: 'zh-CN' },
     localStorage: createStorage(),
@@ -446,6 +594,8 @@ export function installDom() {
     window,
     navigator: window.navigator,
     location: window.location,
+    // vue-router 读的是**全局** history（见上方说明），必须一起挂上
+    history: window.history,
     localStorage: window.localStorage,
     sessionStorage: window.sessionStorage,
     getComputedStyle: window.getComputedStyle,
