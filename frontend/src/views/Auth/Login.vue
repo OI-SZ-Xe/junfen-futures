@@ -287,6 +287,40 @@ onMounted(() => {
           <p class="mt-4 text-[11px] text-text-disabled">
             登录即表示你已了解：所有交易均为模拟，不涉及任何真实资金。
           </p>
+
+          <!--
+            成为导演的申请入口。
+
+            ★★ 为什么必须有这个链接（这是一处**真实的功能缺口**，不是装饰）：
+              后端 `POST /api/admin/director/apply`（公开接口）、
+              页面 `views/Auth/DirectorApply.vue`、路由 `/director/apply` **三者齐备**，
+              但全站**没有任何链接指向它** —— 也就是说「任何人可申请成为导演」
+              这条规则在界面里完全不可达，只能靠手输网址。
+              属于本项目记录过的「数据在写、只缺出口」(S2) 一类缺口。
+
+            ★ 为什么用 router-link 而不是 button + router.push：
+              链接会渲染出真实 href（可中键新标签打开、可复制、无障碍识别），
+              而按钮只能点击。
+
+            ★ 为什么用**路由名**而不是路径字面量：
+              `:to="{ name: 'director-apply' }"` 让跳转目标只有路由表一个真源；
+              哪天路径从 /director/apply 改掉，这里不会静默失效。
+
+            ★ 为什么放在登录页底部：
+              申请人**此刻还没有账号**（账号要等超级导演审批通过才创建），
+              所以这个入口既能在登录页、也能在注册页出现 —— 两处都要有，
+              否则「还没注册的人」与「已有账号的人」各有一半概率找不到它。
+          -->
+          <p class="mt-3 text-center text-[11px] text-text-disabled">
+            想当导演？
+            <router-link
+              :to="{ name: 'director-apply' }"
+              data-director-apply-entry="login"
+              class="text-accent underline-offset-2 hover:underline"
+            >
+              申请入口
+            </router-link>
+          </p>
         </div>
       </div>
 

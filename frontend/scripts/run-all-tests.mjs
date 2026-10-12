@@ -71,6 +71,10 @@ const STEPS = [
   { script: 'test:tour', label: '新手引导重播（每次从第 1 步 / 缺目标不静默跳）' },
   { script: 'test:channel', label: '频道重进（侧边栏动态入口 + 加入页三支逻辑）' },
   { script: 'test:channel-wallet', label: '频道资金独立（两套钱包隔离 + 域传递）' },
+  {
+    script: 'test:director-apply',
+    label: '申请成为导演入口（登录/注册/帮助页入口 + 点击真的跳转）',
+  },
   { script: 'test:mobile-p0', label: '手机端 P0（引导变体 / 下单面板 / 持仓卡片 / 震动）' },
   { script: 'test:mobile-p1', label: '手机端 P1 补丁（引导抽屉 + ☰ 菜单入口）' },
   { script: 'test:mobile-p1-2', label: '手机端 P1-2（频道页特化 + 贷款 Sheet）' },
