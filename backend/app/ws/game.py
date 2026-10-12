@@ -154,12 +154,16 @@ async def game_ws(
         # 首屏行情快照：不必等下一帧 tick（最多等 500ms，但弱网下体验差）
         # get_all_prices() 返回 {symbol: Decimal}，必须经 to_jsonable 才能塞进 JSON
         snapshot = to_jsonable(market.get_all_prices())
+        # ★ 分数系统改造：首屏同时给一份**当前分数**（均分/总分）。
+        #   不给的话，刚连上的一瞬间界面会把「均分」显示成开局值，
+        #   最长 500ms 后才被第一帧 tick 纠正 —— 玩家看到的是“分数闪一下又变了”。
+        averages = to_jsonable(market.get_all_quantities())
         await manager.send_to(
             GLOBAL_CHANNEL_ID,
             conn.user_id,
             build_message(
                 WsMessageType.SNAPSHOT,
-                {"prices": snapshot, "event_tag": None},
+                {"prices": snapshot, "event_tag": None, "averages": averages},
                 channel_id=GLOBAL_CHANNEL_ID,
             ),
         )

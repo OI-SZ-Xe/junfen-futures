@@ -89,6 +89,23 @@ export interface DividendSchedule {
   estimated: boolean
 }
 
+/** 挂机惩罚规则（离线期间收益打折）
+ *
+ * ★ 界面**只展示** `description`，不自己拼「60 秒」「0.1」这两个数字：
+ *   文案由后端按配置生成（单一真源）。若前端自己拼，改后端配置而前端不同步时，
+ *   **界面会撒谎**（docs/09 S8：「同一个量两套口径」）。
+ */
+export interface OfflinePenalty {
+  /** 离线判定阈值（秒）：断线超过这么多秒算离线 */
+  threshold_s: number
+  /** 离线时的收益倍数（0.1 = 十分之一；1.0 = 已关闭） */
+  multiplier: number
+  /** 是否生效（multiplier < 1） */
+  enabled: boolean
+  /** 人类可读的规则描述（后端生成，直接展示） */
+  description: string
+}
+
 /** GET /api/dividend/status */
 export interface DividendStatus {
   rules: DividendRule[]
@@ -96,6 +113,8 @@ export interface DividendStatus {
   schedule: DividendSchedule
   /** 所有派发分红的品种代码（前端据此筛选持仓） */
   dividend_symbols: string[]
+  /** 挂机惩罚规则（离线时收益打折）—— 与后端 schemas/dividend.py 一一对应 */
+  offline_penalty: OfflinePenalty
 }
 
 // ===========================================================================

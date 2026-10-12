@@ -27,10 +27,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-import { useGameStore, useSymbolStore } from '@/stores'
+import { useGameStore, useMarketStore, useSymbolStore } from '@/stores'
 import {
   directionArrow,
   directionTextClass,
+  formatAverage,
   formatPrice,
   formatSignedPercent,
 } from '@/utils/format'
@@ -56,6 +57,7 @@ const emit = defineEmits<{
 
 const symbolStore = useSymbolStore()
 const gameStore = useGameStore()
+const marketStore = useMarketStore()
 
 /** 已拿到行情的品种才显示价格；未拿到时显示「—」而不是 0 */
 const rows = computed(() =>
@@ -69,6 +71,11 @@ const rows = computed(() =>
       direction,
       changePct,
       hasPrice: price > 0,
+      // ★ 分数系统改造：均分/总分优先取**实时帧**里的值（考试后会变），
+      //   没有实时帧（刚进页面、WS 未到）才退回接口缓存的那一份。
+      //   ⚠️ 不要再写成 `initial × 10`：那永远只是**开局分**，
+      //      考试后分数变了它会纹丝不动（本轮要修的就是这个）。
+      impliedAverage: marketStore.averageOf(symbol.code) ?? symbol.impliedAverage ?? null,
       // 吃分红的品种（3 个班级 + 体育）打个「息」标记
       paysDividend: symbolStore.isDividend(symbol.code),
     }
@@ -184,9 +191,14 @@ const statusBadge = computed(() => {
             </div>
             <div class="num-mono text-[11px] text-text-disabled">
               {{ row.code }}
-              <!-- 隐含均分：科目 = 价格 × 10；班级显示为登记的平均总分（仅展示） -->
-              <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
-                · 均 {{ row.impliedAverage }}
+              <!-- ★ 当前分数（科目=均分/班级=平均总分）：实时帧优先。
+                   旧文案写的是「科目 = 价格 × 10」—— 那是错的：
+                   价格每 500ms 都在抖，而分数只在考试时才变，两者不是同一个量。 -->
+              <span
+                v-if="row.impliedAverage !== null && row.impliedAverage !== undefined"
+                :data-score-code="row.code"
+              >
+                · 均 {{ formatAverage(row.impliedAverage) }}
               </span>
             </div>
           </div>
@@ -238,8 +250,11 @@ const statusBadge = computed(() => {
             </div>
             <div class="num-mono text-[11px] text-text-disabled">
               {{ row.code }}
-              <span v-if="row.impliedAverage !== null && row.impliedAverage !== undefined">
-                · 均 {{ row.impliedAverage }}
+              <span
+                v-if="row.impliedAverage !== null && row.impliedAverage !== undefined"
+                :data-score-code="row.code"
+              >
+                · 均 {{ formatAverage(row.impliedAverage) }}
               </span>
             </div>
           </div>

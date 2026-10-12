@@ -43,8 +43,20 @@ from app.services.engine.symbols import (
 #: 接口路径（main.py 会把 settings.API_PREFIX=/api 拼在前面）
 ENDPOINT = "/api/symbols"
 
-#: 响应里每条品种必须包含且**只包含**这 5 个字段
-EXPECTED_FIELDS = {"code", "name", "type", "initial", "sigma"}
+#: 响应里每条品种必须包含且**只包含**这 7 个字段
+#: ★★ 【分数系统改造】5 → 7：新增 current_average / current_total
+#:    （A33「只返回 5 个字段、刻意不下发均分」已**撤销** ——
+#:      理由“均分可由 initial × 10 推出”在“分数会变”之后不再成立：
+#:      推出的只是开局分，前端因此永远显示 81）
+EXPECTED_FIELDS = {
+    "code",
+    "name",
+    "type",
+    "initial",
+    "sigma",
+    "current_average",
+    "current_total",
+}
 
 #: 8 个科目的隐含均分（前端用它展示「均分 81 → 价格 8.10」）
 EXPECTED_SUBJECT_AVERAGES: Dict[str, Decimal] = {
@@ -56,6 +68,13 @@ EXPECTED_SUBJECT_AVERAGES: Dict[str, Decimal] = {
     "PHY": Decimal("55"),
     "CHE": Decimal("55"),
     "PE": Decimal("49"),
+}
+
+#: 3 个班级的**初始平均总分**（分数系统改造后接口会下发 current_total）
+EXPECTED_CLASS_TOTALS: Dict[str, Decimal] = {
+    "CLS1": Decimal("600"),
+    "CLS5": Decimal("545"),
+    "CLS8": Decimal("430"),
 }
 
 
@@ -146,17 +165,52 @@ class TestListSymbols:
 # 组 2：字段完整性
 # ===========================================================================
 class TestFields:
-    """验证目标：5 个字段齐全、类型正确、不多不少。"""
+    """验证目标：7 个字段齐全、类型正确、不多不少。"""
 
     async def test_field_set_is_exact(self, client):
-        """每条品种恰好含 5 个字段 —— 不多不少。
+        """每条品种恰好含 7 个字段 —— 不多不少。
 
         多字段意味着我们把内部实现（如 cls_totals）泄露成了接口契约，
         以后想删都删不掉；少字段前端会拿不到数据。
+
+        ★ 本用例的**例外**（2026-10-12）：current_average / current_total
+          是**有意加进去**的、并已在 docs/08 里把旧裁定 A33 标为撤销。
+          它们不是“内部实现泄露”，而是“玩家必须看到的当前分数”。
         """
         resp = await client.get(ENDPOINT)
         for item in resp.json()["symbols"]:
             assert set(item.keys()) == EXPECTED_FIELDS, item
+
+    async def test_current_quantity_is_mutually_exclusive(self, client):
+        """★★ 科目只给均分、班级只给总分（另一个必须为 None）。
+
+        为什么不做成“一个字段两种含义”：均分（80）与总分（600）量纲不同，
+        合并后前端无法判断该怎么格式化，也设不了阈值。
+        """
+        resp = await client.get(ENDPOINT)
+        for item in resp.json()["symbols"]:
+            if item["type"] == "subject":
+                assert item["current_average"] is not None, item
+                assert item["current_total"] is None, item
+            else:
+                assert item["current_total"] is not None, item
+                assert item["current_average"] is None, item
+
+    async def test_current_quantity_equals_initial_without_engine(self, client):
+        """没有跑过调度器（没考试）时，当前分数 = 初始分数。
+
+        ★ 这条保证「改造后的接口在“还没开始”时与改造前逐字一致」，
+          也让“镜像为空就回退”这个设计有个可执行的契约。
+        """
+        resp = await client.get(ENDPOINT)
+        for item in resp.json()["symbols"]:
+            if item["type"] == "subject":
+                expected = EXPECTED_SUBJECT_AVERAGES[item["code"]]
+                assert item["current_average"] == pytest.approx(float(expected)), item
+            else:
+                assert item["current_total"] == pytest.approx(
+                    float(EXPECTED_CLASS_TOTALS[item["code"]])
+                ), item
 
     async def test_field_types(self, client):
         """code/name/type 是字符串，initial/sigma 是**数字**。"""
@@ -180,9 +234,16 @@ class TestFields:
             assert item["name"].strip(), f"{item['code']} 的 name 为空"
 
     async def test_no_password_or_internal_fields_leaked(self, client):
-        """不应泄露任何内部字段（防御性断言，见 schemas/symbol.py 的说明）。"""
+        """不应泄露任何内部字段（防御性断言，见 schemas/symbol.py 的说明）。
+
+        ★ 已随 A33 撤销而调整：
+          · 删掉 forbidden 里的 subject_averages / class_totals / implied_average
+            —— 现在**应该**下发当前分数（但字段名是 current_average / current_total，
+               用下划线风格与内部常量名明确区分）；
+          · 保留对“真正内部的东西”的禁令（cls_totals 这种内部字典名、密码等）。
+        """
         resp = await client.get(ENDPOINT)
-        forbidden = {"cls_totals", "subject_averages", "class_totals", "implied_average"}
+        forbidden = {"cls_totals", "password", "password_hash", "SUBJECT_AVERAGES"}
         for item in resp.json()["symbols"]:
             assert not (set(item.keys()) & forbidden), item
 
@@ -344,19 +405,23 @@ class TestInvariants:
     """验证目标：接口暴露的数据满足设计文档里的不变量。"""
 
     async def test_subject_price_equals_average_div_ten(self, client):
-        """科目价格 = 均分 ÷ 10（设计文档 5.1）。
+        """科目**初始**价格 = **初始**均分 ÷ 10（设计文档 5.1）。
 
-        前端会用 initial × 10 反推「隐含均分」展示，因此这条不变量
-        是前端展示正确性的前提，值得在接口层再钉一次
-        （引擎侧 assert_symbol_table_consistent 已保证，这是双保险）。
+        ★ 口径说明（分数系统改造后，很重要）：
+          本用例断言的是 `initial == 初始均分 ÷ 10`（静态不变量，导入期也自检）。
+          运行期的**当前**价格是锚定式：`当前均分 ÷ 10 × (1 + 噪声)`，
+          因此**不再等于**“当前均分 ÷ 10” —— 那是有意的（见 docs/08 A215），
+          否则分数就变成价格的复读机，“分数不动、价格抖动”就无从谈起。
         """
         resp = await client.get(ENDPOINT, params={"type": "subject"})
         index = index_by_code(resp.json()["symbols"])
 
         for code, average in EXPECTED_SUBJECT_AVERAGES.items():
             assert index[code]["initial"] == pytest.approx(float(average / Decimal("10")))
-            # 与引擎登记的均分也对一遍
+            # 与引擎登记的初始均分也对一遍
             assert average == SUBJECT_AVERAGES[code]
+            # ★ 接口下发的“当前均分”在未跑过调度器时 = 初始均分
+            assert index[code]["current_average"] == pytest.approx(float(average))
 
     async def test_class_price_is_not_average_div_ten(self, client):
         """班级价格**不**遵循「均分÷10」（决策 #6）。

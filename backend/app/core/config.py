@@ -152,6 +152,22 @@ class Settings(BaseSettings):
     # 在线状态巡检间隔（扫描断线超时用户并冻结其资金）
     WS_PRESENCE_SWEEP_INTERVAL_S: int = Field(default=15, gt=0, le=3600)
 
+    # ==================== 挂机惩罚（离线收益打折） ====================
+    # 规则：分红/计息的**那一刻**判断玩家是否在线（断线超过阈值秒数）；
+    #       离线 → 该笔收益 × OFFLINE_INCOME_MULTIPLIER。不追溯（不按过去在线时长分摊）。
+    #
+    # 【为什么不复用 WS_OFFLINE_FREEZE_S（30 秒）—— 三个理由，缺一都不行】
+    #   ① **数值不同**：规则要求 60 秒，而 frozen 的门槛是 30 秒；
+    #   ② **写入时机不同**：frozen 由 15 秒一轮的巡检**滞后**落库
+    #      （断线 30 秒后才轮到巡检，最坏再等 15 秒），而分红判定需要「此刻」的状态；
+    #   ③ **语义不同**：frozen 是**会话/展示状态**（重连即清，A122 起不再拦交易），
+    #      拿它当「这段时间有没有人」用，等于把「掉线了」和「挂机了」混成一件事
+    #      （A18/A122 费力把它们拆开，不该在这里又合并回去）。
+    # 阈值：断线超过多少秒算「离线」（挂机惩罚生效）
+    OFFLINE_INCOME_THRESHOLD_S: int = Field(default=60, gt=0, le=86400)
+    # 倍数：离线时的收益倍数（0.1 = 十分之一）。填 1.0 等于**关闭**这个惩罚。
+    OFFLINE_INCOME_MULTIPLIER: float = Field(default=0.1, ge=0, le=1)
+
     # ==================== 认证与令牌 ====================
     JWT_SECRET: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"

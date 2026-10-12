@@ -169,8 +169,20 @@ export function useKLine(options: UseKLineOptions) {
   /** 品种中文名（取不到就原样显示代码，不显示 undefined） */
   const symbolName = computed(() => symbolStore.nameOf(symbol.value))
 
-  /** 品种静态信息（含 sigma / 隐含均分，供图上标注） */
+  /** 品种静态信息（含 sigma；均分/总分另见 currentAverage，它们会变） */
   const symbolInfo = computed(() => symbolStore.infoOf(symbol.value) ?? null)
+
+  /**
+   * ★ 当前分数（科目=均分 / 班级=平均总分）—— **实时帧优先、接口缓存兜底**。
+   *
+   * 为什么不能直接用 symbolInfo.impliedAverage：
+   *   symbolInfo 来自一次拉取的品种表（静态），而考试会改分数。
+   *   只读它的话，考试后图表头部的「均分」会一直停在开局值。
+   *   （与 MarketList / OrderPanel 三处口径完全一致：实时帧 > 接口缓存）
+   */
+  const currentAverage = computed<number | null>(() => {
+    return marketStore.averageOf(symbol.value) ?? symbolInfo.value?.impliedAverage ?? null
+  })
 
   // ---------------------------------------------------------------------------
   // 加载编排
@@ -249,6 +261,7 @@ export function useKLine(options: UseKLineOptions) {
     previousClose,
     symbolName,
     symbolInfo,
+    currentAverage,
     periodInfo,
     // 加载状态
     loading,

@@ -104,10 +104,18 @@ _tick_counter: int = 0
 
 
 def get_mode_a_engine() -> ModeAEngine:
-    """获取（惰性创建）全局 Mode A 引擎单例。"""
+    """获取（惰性创建）全局 Mode A 引擎单例。
+
+    ★ 创建后立刻把引擎的**分数**投影到 market 镜像：
+      `/api/symbols` 与 WS 首次快照可能在第一个 tick 之前就被调用（
+      启动后 500ms 内），那时镜像还是空的 —— 有这一步才能保证
+      “接口给的分数”与“引擎里的分数”从第一帧就是同一个值。
+      （不写 Redis：重启恢复由 main.py 的 refresh_quantities_from_redis 负责）
+    """
     global _engine
     if _engine is None:
         _engine = ModeAEngine()
+        market.set_quantities_local(_engine.snapshot_averages(), _engine.snapshot_class_totals())
         logger.info("Mode A 价格引擎已初始化，品种数 %d", len(_engine.snapshot()))
     return _engine
 
@@ -120,7 +128,11 @@ def reset_mode_a_engine(seed: Optional[int] = None) -> ModeAEngine:
     global _engine, _tick_counter
     _engine = ModeAEngine(seed=seed)
     _tick_counter = 0
+    # clear_price_cache 内部已一并清掉分数镜像（见 services/market），
+    # 因此这里必须重新投影一次，否则重置后镜像会空着（接口回退到初始值，
+    # 一致但会丢掉“引擎已经重置过”这个事实）。
     market.clear_price_cache()
+    market.set_quantities_local(_engine.snapshot_averages(), _engine.snapshot_class_totals())
     logger.info("Mode A 价格引擎已重置（seed=%s）", seed)
     return _engine
 
@@ -216,11 +228,32 @@ async def run_tick() -> TickStats:
         logger.exception("行情发布失败: %s", exc)
         stats.errors.append("market")
 
+    # ---- 步骤 2.5：同步**分数**（均分 / 总分）----
+    # ★★ 分数系统改造新增。两个作用：
+    #   ① 把引擎里的分数投影到 market 的内存镜像（接口/广播读它）；
+    #   ② 分数变化时落 Redis（重启后不丢）。
+    #   ⚠️ 用 try 包住且**不影响主流程**：分数同步失败绝不能让行情停摆（
+    #      价格才是交易赖以进行的量）。
+    try:
+        await market.sync_quantities(
+            engine.snapshot_averages(), engine.snapshot_class_totals()
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("分数同步失败（行情不受影响）: %s", exc)
+        stats.errors.append("quantities")
+
     # ---- 步骤 3：广播（推送给所有 WebSocket 连接）----
     # 经 services.broadcast：内部已吞掉所有异常（广播失败不能影响行情推进）。
     try:
         stats.clients_notified = await broadcast.broadcast_market(
-            applied, ts=ts, event_tag=engine.last_event_tag
+            applied,
+            ts=ts,
+            event_tag=engine.last_event_tag,
+            # ★ 带上当前分数：前端靠它更新「均分」那一列。
+            #   为什么每帧都带（而不是只在考试时带）：
+            #     前端可能中途刷新/重连，若只在变化时带，它就永远不知道当前分数；
+            #     而且一个 11 键的小字典在 JSON 里的开销可以忽略（相比 prices）。
+            averages=engine.snapshot_quantities_as_float(),
         )
         if LOG_TICK_BROADCAST:
             logger.info(

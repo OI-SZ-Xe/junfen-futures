@@ -456,6 +456,24 @@ onBeforeUnmount(() => {
       <p class="text-[10px] leading-relaxed text-text-disabled">
         比例与间隔由后端配置下发（可被环境变量调整），因此界面永远显示**当前生效**的值。
       </p>
+
+      <!-- ================= 挂机惩罚（离线收益打折） =================
+           规则：断线超过阈值秒数 → 该笔分红 ×倍数（默认 60 秒 / 1/10）。
+           ★ 文案直接用后端的 offline_penalty.description（单一真源）：
+             阈值与倍数不在前端再写一遍 —— 否则改后端配置而前端不同步时，
+             界面会把旧数字说下去（docs/09 S8「同一个量两套口径」）。
+           ★ 为什么要告诉玩家：这是一个“看不见就会吃亏”的机制
+             （离线时分红默默变成十分之一），不说就会被当成系统算错。 -->
+      <div
+        v-if="status?.offline_penalty?.enabled"
+        class="flex items-start gap-1 rounded-btn border border-border bg-bg-secondary/40 px-2 py-1.5"
+        data-testid="offline-penalty-hint"
+      >
+        <span class="text-[11px] leading-none">🌙</span>
+        <p class="text-[10px] leading-relaxed text-text-secondary">
+          {{ status.offline_penalty.description }}
+        </p>
+      </div>
     </div>
   </section>
 </template>

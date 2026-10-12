@@ -1,18 +1,31 @@
 # 文件路径: backend/app/services/engine/mode_a.py
-# 用途: Mode A 纯随机引擎 —— 开放式沙盒，不需要导演，价格完全由随机过程驱动。
+# 用途: Mode A 纯随机引擎 —— 开放式沙盒，不需要导演。
 #
-# 设计说明（设计文档 5.2 tick 生成 / 5.3 事件触发 / 7.3 Mode A 引擎）
+# ★★ 【分数系统改造（2026-10-12 拍板：方案 2a 锚定式）】
 # ------------------------------------------------------------------
-# 每个 tick 对每个品种做两步：
-#   1) 随机游走：delta ~ N(0, price × sigma)，price += delta
-#      （sigma 是收益率标准差：各科 0.0005、体育 0.0001、素养班 0.0002、
-#        平行班 0.0005、差班 0.001）
-#   2) 弱均值回归：price += 0.02 × (初始价 − price)
-#      回归目标是**初始价**，不是移动均线 —— 照设计文档 7.3 的 base = get_initial()。
-#      作用：防止长跑几百小时后价格漂移到离谱的位置。
+#   改造前：价格是**状态**（加法随机游走 + 向初始价均值回归），分数是常量。
+#   改造后：**分数是状态**，价格由分数派生：
+#
+#     平时每一 tick：
+#       锚点 = 当前均分 ÷ 10（科目）/ 初始价 × 当前总分÷初始总分（班级）
+#       price = 锚点 × (1 + 噪声)        噪声 ~ N(0, sigma)
+#     考试事件：
+#       ① 先把分数乘上 (1 + 方向×幅度)   ← 均分/总分阶跃
+#       ② 再把价格设到「新锚点 × (1 + 噪声)」← 价格跳到新分数附近
+#
+#   ⚠⚠ 三个必须知道的后果（都是**故意**的，不是缺陷）：
+#     1) **价格不再有记忆**：每帧都从锚点重算，而不是在上一帧上累加。
+#        因此「价格自由游走」的含义变成了「围绕分数的抖动」，
+#        幅度由 sigma 决定（各科 0.05%）。这是“分数不动、价格微振”的代价。
+#     2) **均值回归那一步自然消失了** —— 回归目标从「初始价」变成了
+#        「当前锚点」，而重算本身就是 100% 回归。MEAN_REVERSION_STRENGTH
+#        因此保留但**不再使用**（保留是为了不破坏外部导入与文档引用）。
+#     3) 越界的兜底仍在：clamp_price 保证价格恒正且不超上限。
 #
 # 事件冲击：
 #   方向随机（±1），幅度按 events.MAGNITUDE_BANDS 的概率分布抽取。
+#   ★ 同向（Q2）：**分数与价格用同一个乘数**（见 base._apply_quantity_impact 说明），
+#     因此不可能出现“分数跌、价格涨”这种自相矛盾。
 #
 # 与设计文档的一处差异（已确认无碍）：
 #   文档 7.3 把 _random_magnitude 写在 ModeAEngine 内部，7.4 的 Mode B 注释写「同 Mode A」。
@@ -33,16 +46,18 @@ from app.services.engine.base import (
     to_decimal,
 )
 from app.services.engine.events import EVENT_TYPES, random_magnitude
-from app.services.engine.symbols import get_all_symbols, get_initial, get_sigma
+from app.services.engine.symbols import get_all_symbols, get_sigma
 
 __all__ = ["ModeAEngine", "MEAN_REVERSION_STRENGTH", "SIGMA_BASE"]
 
-# 弱均值回归强度（设计文档 5.2 / 7.3：回归强度是 0.02）
+# ⚠️ 【已弃用但保留】改造前用 0.02 把价格往**初始价**拉。
+#    锚定式下价格每帧都从锚点重算，回归是 100%，本常量不再参与任何计算。
+#    保留它是因为：① 测试与文档仍引用这个名字；② 将来若要做“半锚定”（部分记忆），
+#    它就是那个“向锚点回拉的强度”。
 MEAN_REVERSION_STRENGTH: Decimal = Decimal("0.02")
 
-# 基准标准差倍率。文档 7.3 直接用 get_sigma(symbol)，
-# 这里保留一个可调倍率（默认 1.0），方便做「行情更疯狂/更平淡」的实验，
-# 不影响默认行为。
+# 基准标准差倍率（噪声幅度倍率）。文档 7.3 直接用 get_sigma(symbol)，
+# 这里保留一个可调倍率（默认 1.0），方便做「行情更疯狂/更平淡」的实验。
 SIGMA_BASE: Decimal = Decimal("1.0")
 
 
@@ -67,30 +82,34 @@ class ModeAEngine(PriceEngine):
         self._rng = random.Random(seed)
 
     # -----------------------------------------------------------------------
-    # tick：随机游走 + 弱均值回归
+    # tick：锚定式（price = 锚点 × (1 + 噪声)）
     # -----------------------------------------------------------------------
+    def anchored_price(self, symbol: str) -> Decimal:
+        """当前分数对应的「锚点价 × (1 + 噪声)」—— 本引擎价格规则的**唯一实现**。
+
+        tick 与 trigger_event 都调它，保证两条路径的价格口径完全一致
+        （否则“考试后的价格”与“考试后下一帧的价格”会用不同公式，
+          表现为事件效果一闪而过）。
+
+        :param symbol: 品种代码
+        :return: 量化到 4 位小数、且已过 clamp 的价格
+        """
+        anchor = self.anchor_price(symbol)
+        # sigma 是**收益率**标准差，因此直接用乘法噪声：price = anchor × (1 + z)
+        # random.gauss 只接受 float，而 Decimal 没有正态分布采样器 ——
+        # 因此这里采样 float 后立即经 to_decimal 转回（见 base.py 的 Decimal 约定）。
+        sigma = float(get_sigma(symbol) * SIGMA_BASE)
+        factor = to_decimal(1.0 + self._rng.gauss(0.0, sigma))
+        return quantize_price(clamp_price(anchor * factor))
+
     def tick(self) -> PriceMap:
-        """推进一个 tick，返回全部品种的最新价格。"""
+        """推进一个 tick：把每个品种的价格重算为「当前锚点 × (1 + 噪声)」。
+
+        ★ 分数（均分/总分）在本方法中**完全不变** ——
+          这正是用户要的「平时：分数不动，价格围绕均分/10 波动」。
+        """
         for symbol in get_all_symbols():
-            price = self.prices[symbol]
-
-            # ---- 第 1 步：随机游走 ----
-            # sigma 是收益率标准差，故实际波动幅度 = price × sigma
-            sigma = get_sigma(symbol) * SIGMA_BASE
-            # 理论上的价格标准差。用 float 采样再转 Decimal 是必须的：
-            # random.gauss 只接受 float，而 Decimal 没有正态分布采样器。
-            std = float(price * sigma)
-            delta = to_decimal(self._rng.gauss(0.0, std))
-            price = price + delta
-
-            # ---- 第 2 步：弱均值回归 ----
-            # 往初始价拉 2%。注意顺序：文档先加随机、再回归，此处保持一致。
-            base = get_initial(symbol)
-            price = price + MEAN_REVERSION_STRENGTH * (base - price)
-
-            # ---- 边界保护 + 精度对齐 ----
-            # clamp_price 兜住「加法游走可能把价格打到 ≤0」的极端情况（见 base.py 说明）
-            self.prices[symbol] = quantize_price(clamp_price(price))
+            self.prices[symbol] = self.anchored_price(symbol)
 
         self.tick_index += 1
         return self.snapshot()
@@ -104,41 +123,54 @@ class ModeAEngine(PriceEngine):
         symbols: Optional[Iterable[str]] = None,
         magnitude: Optional[float] = None,
     ) -> PriceMap:
-        """施加事件冲击（设计文档 7.3）。
+        """施加事件冲击（设计文档 7.3 + 本轮改造）。
 
         :param event_type: quiz / monthly / final / adaptive / black_swan
         :param symbols:    受影响品种；None = 全部
         :param magnitude:  指定幅度（如导演手动干预）；None = 按概率分布随机抽取
         :return: 冲击后的价格表
 
-        方向：文档为 `direction = random.choice([-1, 1])`，即每个品种独立随机取正负。
-        这符合「考试可能超常发挥也可能翻车」的设定。
+        步骤（顺序不可颠倒）：
+          1) 逐品种定向 + 取幅度  → 得到统一乘数
+          2) **改分数**（均分/总分 = 原值 × 乘数）
+          3) **重新锚定价格**（price = 新锚点 × (1 + 噪声)）
+          4) 记录元信息（event_tag / directions / magnitudes）
+
+        ★ 方向：文档为 `direction = random.choice([-1, 1])`，即**每个品种独立**随机取正负
+          —— 即“数学难、英语易”允许同时发生（Q2：科目间独立）。
+          但同一个品种内部，分数与价格**必定同向**（共用同一个乘数）。
         """
         if event_type not in EVENT_TYPES:
             raise ValueError(f"未知事件类型 {event_type!r}")
 
         target_symbols = self._resolve_symbols(symbols)
-        impacts: Dict[str, Decimal] = {}
+        multipliers: Dict[str, Decimal] = {}
         directions: Dict[str, int] = {}
 
         for symbol in target_symbols:
             # 幅度：未指定则按分布抽样；指定则取绝对值（方向仍随机，保持与文档一致）
             m = abs(magnitude) if magnitude is not None else random_magnitude(event_type)
-
-            # 方向随机
+            # 方向随机（逐品种独立）
             direction = self._rng.choice([-1, 1])
             directions[symbol] = direction
 
-            # 乘数 = 1 + 方向 × 幅度
             multiplier = Decimal("1") + Decimal(str(direction * m))
             # 理论上 multiplier 可能为负（若 magnitude > 1），clamp 兜底
             if multiplier <= 0:
                 multiplier = Decimal("0.01")
-            impacts[symbol] = multiplier
+            multipliers[symbol] = multiplier
 
-        # 先保存方向（_apply_impact 不会覆盖 directions），供新闻生成使用
+        # ---- 第 1 步：分数阶跃（均分/总分）----
+        # ★ 先改分数、再锚价格：顺序反了的话，价格会先按旧分数跳一次，
+        #   下一帧 tick 又按新分数拉回来 —— 玩家会看到“跳一下又弹回”。
+        self._apply_quantity_impact(multipliers)
+
+        # ---- 第 2 步：价格跳到新锚点附近 ----
+        for symbol in target_symbols:
+            self.prices[symbol] = self.anchored_price(symbol)
+
+        # ---- 第 3 步：元信息（与 B/C 共用同一套记录逻辑）----
         self.last_event_directions = directions
-        # 施加冲击并记录事件元信息（供 ticks.event_tag / 广播使用）
-        result = self._apply_impact(impacts, event_tag=event_type)
+        self._record_event_meta(multipliers, event_type, directions)
         self.last_event_type = event_type
-        return result
+        return self.snapshot()

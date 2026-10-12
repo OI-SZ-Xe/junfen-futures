@@ -83,23 +83,36 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 ## 二、当前规模（可自校验）
 | 项 | 数量 |
 |:--|:--|
-| REST 路径 | **58** |
-| REST 操作（路径 × 方法） | **58**（当前无同路径多方法） |
+| REST 路径 | **60** |
+| REST 操作（路径 × 方法） | **60**（当前无同路径多方法） |
 | OpenAPI schema | **113** |
 | 全局前缀 | `settings.API_PREFIX`（默认 **`/api`**）|
 | 分页上限 | `MAX_PAGE_LIMIT = 200` |
 | 默认每页 | `DEFAULT_PAGE_LIMIT = 50` |
 
 > ⚠️ 上面三个数字会随代码变化。**以 `/openapi.json` 为准**，不要照抄本节。
-> 本轮实测口径（2026-10-11）：**60 / 60 / 113** —— 其中新增了两个端点：
+> **本轮实测口径（2026-10-12）：`paths = 60 / ops = 60 / schemas = 113`。**
+> 与 2026-10-11 那次相比：**路径数没变**，变了的是两个**响应模型的字段**
+> （`/api/achievement/list` 与 `/api/achievement/unlocked` 各多一个 `condition_text`）——
+> ⚠️ 这是个值得记住的事实：**加字段不增加 `paths` 也不增加 `schemas` 数量**，
+> 所以「用规模数字没变」来证明「接口没改」是错的（`docs/09` S1 的同一类陷阱：
+> 拿一个不会变的指标当证据）。要证明字段级契约，请直接看 `/openapi.json` 的对应 schema。
+>
+> 更早一轮（2026-10-11）新增的两个端点是：
 > `GET /api/channel/{id}/my_account`（我在该频道的账户）与
 > `GET /api/channel/{id}/leaderboard`（频道榜），见 `docs/08` 第四十一节。
+>
+> 🆕 **2026-10-12（分数系统改造）**：`paths` / `ops` / `schemas` **三个数字都没变**
+> —— 变的只是 `/api/symbols` 响应模型**多了两个字段**（`current_average` / `current_total`）。
+> 也就是说：本轮推翻了 A33（一条明确的接口契约裁定），而规模数字**完全看不出来**。
+> → 再次印证上面那句提醒：**要证明“接口契约变了”，必须看 `/openapi.json` 的 schema，
+>   不能看规模数字。**
 
 **模块一览**（`app/api/`，按 `router.py` 的注册顺序）：
 
 | 模块 | 前缀 | 认证 | 说明 |
 |:--|:--|:--|:--|
-| `symbols.py` | `/symbols` | 公开 | 品种表（11 个） |
+| `symbols.py` | `/symbols` | 公开 | 品种表（11 个）+ **当前均分/总分** |
 | `market.py` | `/market` | 公开 | K 线历史 |
 | `auth.py` | `/auth` | 混合 | 注册/登录/刷新/登出/me/**改密码** |
 | `account.py` | `/account` | 需登录 | 账号重置（重新开始） |
@@ -107,7 +120,7 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | `position.py` | `/position` | 需登录 | 持仓/结算单 |
 | `loan.py` | `/loan` | 需登录 | 借款/还款/状态 |
 | `leaderboard.py` | `/leaderboard` | **可选** | 资金榜/盈利榜（未登录也能看）；**另带 `/channel` 前缀的频道榜** |
-| `achievement.py` | `/achievement` | 需登录 | 成就列表/已解锁 |
+| `achievement.py` | `/achievement` | 需登录 | 成就列表/已解锁（均带 `condition_text`；**不下发原始 `trigger`**） |
 | `dividend.py` | `/dividend` | 需登录 | 分红规则/我的分红/倒计时 |
 | `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻/**我的频道账户** |
 | `director.py` | `/director` | **导演** | 频道状态/改价/插针/事件/强平/改资金/公告/踢人/日志 |
@@ -141,6 +154,8 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | 11 | **时间一律 naive UTC** | 前端负责转本地。**审计日志的时间筛选是闭区间**（含首尾），且前端须传 `toISOString()` |
 | 12 | **金额是 JSON 数字**（不是字符串） | `Money` 类型别名，避免前端做算术时变成字符串拼接 |
 | 13 | **`liquidation` 类接口需二次密码** | `director.py` 的强平/改资金要求请求体带 `confirm_password`；**没有独立的「验证密码」接口**（那会变成离线爆破的预言机，见 `docs/08` A65） |
+| 14 | ★ **成就条件是「翻译好的成品文案」，不是原始 `trigger`** | `/api/achievement/list` 与 `/unlocked` 每个条目带 `condition_text`（中文一句话，如「第一次爆仓时解锁」），由后端 `services/achievement_condition.py` 从 `trigger` 翻译而来。<br>· **原始 `trigger` 永不下发** —— 它是判定数据，下发了会剧透且容易让前端自己算（那就成了第二套规则）；<br>· 前端**只展示、不推导**：任何「根据 code 猜条件」的写法都算缺陷；<br>· `condition_text` 为 `null` 只有一种含义：**未解锁的隐藏成就**（前端显示 `???`）。<br>· 脏数据 / 未知 `type` 时后端兜底返回「达成特定条件」（**不 500**）。依据：`docs/08` A211（**撤销** A58） |
+| 15 | ★ **品种的“分数”是当前值，不是常量** | `GET /api/symbols` 每条带：<br>· `current_average`（**科目**当前均分，班级为 `null`）<br>· `current_total`（**班级**当前平均总分，科目为 `null`）<br>两者**互斥且都用 Optional**（均分 80 / 总分 600 量纲不同，合并成一个字段前端无法格式化）。<br>· **必须由后端下发**：前端自己算 `initial × 10` 得到的是**开局分**，考试后不会变（本轮修的就是这个 bug）；<br>· 实时更新看 **WebSocket `tick` / `snapshot` 的 `averages`**（键集与 `prices` 对齐，同一时刻与接口值一致）；<br>· 未跑过调度器（未考试）时 = 初始值（镜像为空 → 回退），因此**与改造前逐字一致**。<br>· 依据：`docs/08` A215/A217（**撤销** A33） —— ⚠️ 该裁定曾被写进 `test_api_symbols` 的 `forbidden` 集，已同步移除 |
 
 ---
 
@@ -156,6 +171,13 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 - [ ] **新增了测试**（`tests/test_api_*.py`）
 - [ ] 若路径可能与其他路由冲突，确认**注册顺序**
 - [ ] 跑 `python -m pyflakes app/api/xxx.py` 与 `pytest -q`
+- [ ] ★ 若改的是**字段级契约**（新增字段 / 可空语义变化），补进本文档**第三节的约定表**
+  —— ⚠️ 别指望用「路径数 / schema 数没变」来发现自己漏了（2026-10-12 就发生过两次：
+  成就的 `condition_text`、品种的 `current_average` —— 五个数字一个都没变）
+- [ ] ★ 若**推翻/修改了旧裁定**，去 `docs/08` 把那一行标记为**已撤销**并写明理由
+  —— ⚠️ 还要搜一遍**测试里的“反向断言”**：A33 曾被写成
+  `forbidden = {"subject_averages", "implied_average"}`（“不许出现这些字段”），
+  旧裁定一倒，那条测试就变成拦路的了（不去搜就只能等它变红才发现）
 
 > ⚠️ **验证路由是否真的挂上**：用 `app.openapi()['paths']` 检查，
 > **不要**靠 `app.routes` 递归 —— FastAPI ≥0.130 的 `_IncludedRouter` 是惰性包含，

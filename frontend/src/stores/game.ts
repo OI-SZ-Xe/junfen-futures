@@ -12,8 +12,8 @@
  *   store，因为它们是**不同的频道 id**，与全局连接互不冲突。
  *
  * 数据来源（后端 services/broadcast.py 各函数的 payload）
- *   tick            {prices, event_tag}
- *   snapshot        {prices, event_tag}        ← 连上立刻给一份，不必等下一帧
+ *   tick            {prices, event_tag, averages}
+ *   snapshot        {prices, event_tag, averages}     ← 连上立刻给一份，不必等下一帧
  *   event           {event_type, symbols, magnitude, description}
  *   news            {content, symbol, source, ts}
  *   player_update   {user_id, balance, positions}
@@ -266,7 +266,7 @@ let clientEpoch = 0
   /**
    * 行情帧（tick 与 snapshot 共用同一处理器）。
    *
-   * :param data  {prices, event_tag}
+   * :param data  {prices, event_tag, averages}
    * :param tsMs  这一帧的时间戳（epoch 毫秒，取自 WS 信封）。
    *              ★ 必须是**信封上的 timestamp**而不是本地 Date.now()：
    *                本地时钟可能偏快/偏慢，用它给 K 线分桶会让最后一根
@@ -294,7 +294,8 @@ let clientEpoch = 0
     // 为什么由 game store 主动调用、而不是 market 去 watch：
     //   tick 是每 500ms 一次的热路径，显式调用比 watch 一个含 11 个键的
     //   响应式对象更便宜、也更容易看出数据流向（单向依赖：game → market）。
-    useMarketStore().ingestTick(prices, stamp)
+    // ★ 一并传分数（averages）：考试后均分/总分不会变在本地，必须由后端告知。
+    useMarketStore().ingestTick(prices, stamp, data.averages)
 
     // ---- 再把这一帧转交给持仓 store：本地重算「当前价 / 浮盈亏 / 权益 / 保证金率」----
     //

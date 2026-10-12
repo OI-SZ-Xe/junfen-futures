@@ -39,6 +39,7 @@ __all__ = [
     "DividendRecordOut",
     "DividendMineOut",
     "DividendScheduleOut",
+    "OfflinePenaltyOut",
     "DividendStatusResponse",
 ]
 
@@ -117,3 +118,27 @@ class DividendStatusResponse(OrmModel):
     dividend_symbols: List[str] = Field(
         default_factory=list, description="所有派发分红的品种代码（前端据此筛选持仓）"
     )
+    offline_penalty: OfflinePenaltyOut = Field(
+        description="挂机惩罚规则（离线时收益打折）—— 前端只展示，不自己拼数字"
+    )
+
+
+class OfflinePenaltyOut(OrmModel):
+    """挂机惩罚规则（离线期间收益打折）。
+
+    【为什么要把规则下发到前端】
+      这是一个**玩家看不见就会吃亏**的机制：离线时分红默默变成十分之一。
+      若只在后端生效、界面上一个字都不提，玩家看到一个比预期少 90% 的数字时，
+      只会认为系统算错了（而这时客服/开发者要花很多时间去证明“没算错”）。
+
+    【为什么 `description` 由后端生成】
+      阈值（60）与倍数（0.1）是两个数字，前端若自己拼文案，这两个数就会
+      在前端再写一遍 —— 改后端配置而前端不同步时，**界面会撒谎**
+      （docs/09 S8：「同一个量两套口径」）。因此文案由后端出（单一真源），
+      前端**只展示不拼装**。
+    """
+
+    threshold_s: int = Field(description="离线判定阈值（秒）：断线超过这么多秒算离线")
+    multiplier: float = Field(description="离线时的收益倍数（0.1 = 十分之一；1.0 = 已关闭）")
+    enabled: bool = Field(description="挂机惩罚是否生效（multiplier < 1 时为 true）")
+    description: str = Field(description="人类可读的规则描述（后端生成，前端直接展示）")

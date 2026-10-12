@@ -125,6 +125,18 @@ export const useMarketStore = defineStore('market', () => {
   /** 最新价（symbol → 价格）。由 tick 更新，供图表头部与涨跌幅计算使用。 */
   const livePrices = reactive<Record<string, number>>({})
 
+  /**
+   * ★ 最新分数（symbol → 当前均分/班级总分）。由 tick 更新。
+   *
+   * 【为什么要单独一张表而不是写回 symbolStore】
+   *   symbolStore.items 是**接口缓存**（一次拉取、长期复用）。若把每帧分数写进去，
+   *   就等于把一个“静态定义表”变成“每 500ms 变一次的实时表”——
+   *   而下标处还要拿它算 initial / sigma，很容易把两者搞混。
+   *   分开存后，各处读取统一写 `marketStore.averageOf(code) ?? symbol.impliedAverage`，
+   *   语义清楚：**实时帧优先，接口缓存兜底**。
+   */
+  const liveAverages = reactive<Record<string, number>>({})
+
   /** 最新 tick 的时间戳（毫秒）。用来判断实时桶是否已翻页。 */
   const liveTs = reactive<Record<string, number>>({})
 
@@ -194,6 +206,18 @@ export const useMarketStore = defineStore('market', () => {
   /** 某品种的最新价（没有 tick 时返回 null，让调用方决定显示什么） */
   function priceOf(symbol: string): number | null {
     return livePrices[symbol] ?? null
+  }
+
+  /**
+   * ★ 某品种的**当前分数**（均分/总分）；还没收到实时帧时返回 null。
+   *
+   * 调用约定（三处显示都这么写）：
+   *     marketStore.averageOf(code) ?? symbolStore.impliedAverage
+   * 即“实时帧优先，接口缓存兜底”。
+   * ⚠️ 不要写回 symbolStore —— 那是静态定义表（见 liveAverages 的说明）。
+   */
+  function averageOf(symbol: string): number | null {
+    return liveAverages[symbol] ?? null
   }
 
   /** 某缓存键是否已有可用历史 */
@@ -355,10 +379,28 @@ export const useMarketStore = defineStore('market', () => {
    * ⚠️ 这是**每 500ms 都会执行**的热路径，必须保持廉价：
    *    只做「写价格 + 更新少量桶」，绝不做网络请求或遍历全部品种。
    *
-   * :param prices 品种代码 → 最新价（一帧可能含多个品种）
-   * :param tsMs   这一帧的时间戳（毫秒）
+   * :param prices   品种代码 → 最新价（一帧可能含多个品种）
+   * :param tsMs     这一帧的时间戳（毫秒）
+   * :param averages ★ 品种代码 → 当前分数（均分/总分）。考试后会变，
+   *                 界面靠它更新「均分」那一列；不传/为空则保留旧值。
    */
-  function ingestTick(prices: Record<string, number>, tsMs: number): void {
+  function ingestTick(
+    prices: Record<string, number>,
+    tsMs: number,
+    averages?: Record<string, number> | null,
+  ): void {
+    // ★ 先处理分数：它数量少、且与价格无关，早退不会影响下面的热路径。
+    //   ⚠️ 空对象时**保留旧值**（不清空）：频道快照在引擎未就绪时会不带分数，
+    //      清空会让界面上的均分闪一下变成「—」。
+    if (averages) {
+      for (const symbol of Object.keys(averages)) {
+        const value = averages[symbol]
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+          liveAverages[symbol] = value
+        }
+      }
+    }
+
     for (const symbol of Object.keys(prices)) {
       const price = prices[symbol]
       if (typeof price !== 'number' || !Number.isFinite(price)) {
@@ -543,6 +585,8 @@ export const useMarketStore = defineStore('market', () => {
     for (const key of Object.keys(activeBuckets)) delete activeBuckets[key]
     for (const key of Object.keys(livePrices)) delete livePrices[key]
     for (const key of Object.keys(liveTs)) delete liveTs[key]
+    // ★ 分数同样要清：切频道/登出后不清的话，下一个市场源会沿用上一个的均分。
+    for (const key of Object.keys(liveAverages)) delete liveAverages[key]
     activeKeys.clear()
     inflight.clear()
     aggregateCache.clear()
@@ -572,6 +616,7 @@ export const useMarketStore = defineStore('market', () => {
   return {
     // state
     livePrices,
+    liveAverages,
     klines,
     status,
     errors,
@@ -579,6 +624,7 @@ export const useMarketStore = defineStore('market', () => {
     historyEnabled,
     // getters
     priceOf,
+    averageOf,
     hasHistory,
     statusOf,
     cachedKeys,

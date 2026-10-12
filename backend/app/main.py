@@ -119,6 +119,16 @@ async def _on_startup() -> None:
         except Exception as exc:  # noqa: BLE001 - 行情恢复失败不应阻止启动
             logger.warning("恢复行情失败（将使用初始价起步）: %s", exc)
 
+        # ---- 3.5 ★ 分数（均分 / 总分）同样从 Redis 恢复 ----
+        # ⚠️ 这一步**不能省**：价格恢复了而分数没恢复，就会出现
+        #    「价格 7.86、均分 81」这种自相矛盾的界面（而且它不报错，
+        #      属于 docs/09 S2：数据丢失但没人吵）。
+        try:
+            restored = await market.refresh_quantities_from_redis()
+            logger.info("已从 Redis 恢复 %d 个分数（均分/总分）", restored)
+        except Exception as exc:  # noqa: BLE001 - 分数恢复失败不应阻止启动
+            logger.warning("恢复分数失败（将使用初始分数起步）: %s", exc)
+
     # ---- 4. 启动后台调度器 ----
     if not settings.ENABLE_SCHEDULER:
         logger.warning("ENABLE_SCHEDULER=false，已跳过后台任务（tick/事件/分红/计息均不会运行）")

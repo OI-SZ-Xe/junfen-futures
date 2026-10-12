@@ -12,14 +12,19 @@
 #   「前端显示 8.10，后端实际从 8.20 开始」这种静默不一致。
 #   GET /api/symbols 就是为消除它而加的（前端启动拉取并缓存，本地表降级为兜底）。
 #
-# 【字段为什么只有 5 个】
-#   只暴露「前端真正需要、且确实属于品种定义」的东西：code / name / type /
-#   initial / sigma。**刻意不返回**下面这些：
-#     · SUBJECT_AVERAGES（科目均分）—— 可由 initial × 10 推出（P1 的换算约定）
-#     · CLASS_TOTALS（班级平均总分）—— 它**不是价格**，当前也不参与任何运算
-#       （engine/symbols.py 明确写着「仅作登记备查」），且「班级价格如何跟随总分浮动」
-#       这条规则（待确认项 P1）尚未裁定。等 P1 有结论时再加字段，
-#       避免现在就把一个未定概念固化成接口契约。
+# 【字段为什么只有这些（A33 已撤销，见下）】
+#   只暴露「前端真正需要、且确实属于品种定义」的东西：
+#     code / name / type / initial / sigma + **current_average / current_total**。
+#
+#   ★★ 改造前这里写着「刻意不返回 SUBJECT_AVERAGES（可由 initial × 10 推出）」
+#      —— 那是**错的**（或至少只在“分数是常量”这个前提下成立）：
+#      initial × 10 推出的是**开局均分**，而当前均分要经历考试才会变。
+#      于是前端只能永远显示 81（用户本轮报的就是这个）。
+#      现在改为由后端直接下发当前值（单一真源），前端不再自己推。
+#      → 详见 docs/08 的 A33（已撤销）与 A215。
+#
+#   CLASS_TOTALS（班级平均总分）也从“仅登记备查”升为正牌字段 ——
+#     因为班级价格现在真的按它比例浮动（Q4 / P1 已落定）。
 #
 # 【sigma 用 Number 而不是 Money】
 #   两者序列化行为相同（Decimal → JSON 数字），只有语义不同：
@@ -43,7 +48,20 @@ SymbolType = Literal["subject", "class"]
 
 
 class SymbolOut(OrmModel):
-    """单个品种的定义。"""
+    """单个品种的定义 + **当前分数**。
+
+    ★★ 【A33 已撤销：分数系统改造 2026-10-12】
+      改造前本模型只有 5 个字段，并**刻意不返回**均分/总分，理由是
+      「均分可由 initial × 10 推出，而运行期分数是常量」。
+      这个理由现在已经不成立（也从来不完全成立）：
+        · 分数成了**状态**（考试时会变），initial × 10 推出的永远只是**开局分**；
+        · 前端因此永远显示 81（本轮需求要修的就是这个）。
+      因此新增两个字段，并**下发当前值**而不是让前端推：
+        · current_average —— 科目当前均分（班级为 null）
+        · current_total   —— 班级当前平均总分（科目为 null）
+      ⚠️ 两个字段互斥且**都用 Optional**：不用“一个字段两种含义”是因为
+        均分（80）与总分（600）量纲不同，合并后前端无法判断该怎么格式化。
+    """
 
     code: str = Field(description="品种代码，如 CHN / MAT / CLS1 / PE")
     name: str = Field(description="中文名，如「数学」")
@@ -52,6 +70,20 @@ class SymbolOut(OrmModel):
     sigma: Number = Field(
         description="收益率标准差，如 0.0005 表示 0.05%。"
                     "注意实际价格波动 = price × sigma。"
+    )
+    current_average: Optional[Number] = Field(
+        default=None,
+        description=(
+            "★ 科目**当前均分**（考试后会变）；班级为 null。"
+            "价格围绕 current_average ÷ 10 波动（锚定式）。"
+        ),
+    )
+    current_total: Optional[Number] = Field(
+        default=None,
+        description=(
+            "★ 班级**当前平均总分**（考试后会变）；科目为 null。"
+            "班级价格 = initial × (current_total ÷ 初始总分)。"
+        ),
     )
 
 

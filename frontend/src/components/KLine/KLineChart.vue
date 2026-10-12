@@ -61,6 +61,7 @@ import { CHART_COLORS, PERIODS } from '@/utils/constants'
 import {
   DATE_FORMATS,
   directionTextClass,
+  formatAverage,
   formatPrice,
   formatSignedPercent,
 } from '@/utils/format'
@@ -242,6 +243,7 @@ const {
   changeFromInitialPct,
   symbolName,
   symbolInfo,
+  currentAverage,
   periodInfo,
   loading,
   error,
@@ -727,13 +729,17 @@ watch([period, () => props.symbol], () => {
         </span>
       </div>
 
-      <!-- 隐含均分：科目 = 价格 × 10，这对玩家理解「标的物」很重要 -->
+      <!-- 当前分数：科目 = 当前均分（考试后会变），班级 = 当前平均总分。
+           ★ 旧注释写的是「隐含均分：科目 = 价格 × 10」—— 不成立：
+             价格每 500ms 抖一次，而分数只在考试时变；
+             而且实现用的是 initial（常量）× 10，从来不是当前价。 -->
       <div
-        v-if="symbolInfo?.impliedAverage"
+        v-if="currentAverage"
         class="hidden items-baseline gap-1 text-[11px] text-text-secondary sm:flex"
+        data-testid="kline-current-average"
       >
-        <span>{{ symbolInfo.type === 'subject' ? '隐含均分' : '平均总分' }}</span>
-        <span class="num-mono text-text-primary">{{ symbolInfo.impliedAverage }}</span>
+        <span>{{ symbolInfo?.type === 'subject' ? '当前均分' : '平均总分' }}</span>
+        <span class="num-mono text-text-primary">{{ formatAverage(currentAverage) }}</span>
       </div>
 
       <!-- 周期切换 -->

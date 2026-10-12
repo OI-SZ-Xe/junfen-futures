@@ -83,6 +83,14 @@ const STEPS = [
     script: 'test:mobile-back-home',
     label: '手机端「返回交易大厅」置顶项（4 个页面都能回大厅）',
   },
+  {
+    script: 'test:score-system',
+    label: '分数系统（均分是状态 + 考试后前端跟着变 + 平时不动）',
+  },
+  {
+    script: 'test:offline-penalty',
+    label: '挂机惩罚（离线收益 ×0.1：规则下发 + 面板展示 + 不写死数字）',
+  },
   { script: 'test:mobile-p0', label: '手机端 P0（引导变体 / 下单面板 / 持仓卡片 / 震动）' },
   { script: 'test:mobile-p1', label: '手机端 P1 补丁（引导抽屉 + ☰ 菜单入口）' },
   { script: 'test:mobile-p1-2', label: '手机端 P1-2（频道页特化 + 贷款 Sheet）' },

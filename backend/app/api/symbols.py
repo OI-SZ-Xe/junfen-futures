@@ -32,6 +32,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Query
 
 from app.schemas.symbol import SymbolListResponse, SymbolOut, SymbolType
+from app.services import market
 from app.services.engine.symbols import (
     get_all_symbols,
     get_initial,
@@ -46,7 +47,16 @@ router = APIRouter(prefix="/symbols", tags=["品种"])
 
 
 def _to_symbol_out(code: str) -> SymbolOut:
-    """把品种代码转成响应模型（逐字段走 engine 的查询函数）。"""
+    """把品种代码转成响应模型（逐字段走 engine 的查询函数）。
+
+    ★★ 当前分数（均分/总分）从 **market 的分数镜像**读，而不是 engine 常量：
+      · 镜子由引擎驱动（tasks/tick_task 每帧把引擎的分数投影进去）；
+      · 镜像为空（未跑过调度器 / 未恢复）时自动回退到初始值 ——
+        于是**行为与改造前逐字一致**，不会因为“还没开始”就报错或给 null。
+      · 为什么不直接拿引擎实例：本接口是**公开且无状态**的（见文件头），
+        引入 get_mode_a_engine() 会让“读品种表”变成“启动一个行情引擎”。
+    """
+    is_subject = get_type(code) == "subject"
     return SymbolOut(
         code=code,
         name=get_name(code),
@@ -56,6 +66,9 @@ def _to_symbol_out(code: str) -> SymbolOut:
         type=get_type(code),  # type: ignore[arg-type]
         initial=get_initial(code),
         sigma=get_sigma(code),
+        # 科目给均分、班级给总分（互斥，另一个为 None）
+        current_average=market.get_average(code) if is_subject else None,
+        current_total=None if is_subject else market.get_class_total(code),
     )
 
 
@@ -64,9 +77,11 @@ def _to_symbol_out(code: str) -> SymbolOut:
     response_model=SymbolListResponse,
     summary="品种列表",
     description=(
-        "返回全部品种定义（8 科目 + 3 班级）。**公开接口，无需认证。**\n\n"
+        "返回全部品种定义（8 科目 + 3 班级）与**当前分数**。**公开接口，无需认证。**\n\n"
         "前端启动时拉取并缓存，用于把行情里的品种代码显示为中文名、"
-        "按科目/班级分组，以及展示隐含均分与波动率。\n\n"
+        "按科目/班级分组，以及展示**当前均分 / 当前总分**与波动率。\n\n"
+        "★ `current_average`（科目均分）与 `current_total`（班级总分）是**当前值**，"
+        "考试后会变；实时更新则看 WebSocket 的 `tick.averages`（同一份数据）。\n\n"
         "顺序固定为「8 个科目在前，3 个班级在后」（与引擎声明顺序一致），"
         "前端可以据此直接渲染列表，无需再排序。"
     ),

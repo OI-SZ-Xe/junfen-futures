@@ -41,7 +41,7 @@ from app.models.base import ChannelMemberRole, ChannelStatus, PositionStatus
 from app.models.channel import ChannelMember
 from app.models.position import Position
 from app.schemas.ws import WsMessageType, build_message, now_ms
-from app.services import market
+from app.services import channel_engine, market
 from app.services.broadcast import to_jsonable
 # ★ 频道钱包：频道 WS 首帧的 player_update 必须发**频道**余额（见下方说明）
 from app.services.wallet import ensure_channel_account, get_balance, get_channel_account
@@ -169,6 +169,10 @@ async def channel_ws(
                     #   不能读全局 get_all_prices() —— 那会把 Mode A 的行情推给频道玩家。
                     "prices": to_jsonable(market.get_all_prices(channel_id)),
                     "event_tag": None,
+                    # ★ 分数系统改造：首屏也要带分数，否则刚连上的一瞬
+                    #   前端会把「均分」显示成开局值（要等下一帧才纠正）。
+                    #   同样必须取**本频道引擎**的分数（频道各自考试）。
+                    "averages": _channel_averages_as_json(channel_id),
                 },
                 channel_id=channel_id,
             ),
@@ -278,6 +282,19 @@ async def _notify_director(channel: object, channel_id: int, actor_user_id: int)
         logger.debug("通知导演在线名单失败（忽略）uid=%s ch=%s: %s", actor_user_id, channel_id, exc)
 
 
+def _channel_averages_as_json(channel_id: int) -> Dict[str, float]:
+    """本频道引擎的当前分数（均分/总分）—— JSON 版，供快照/广播使用。
+
+    引擎不存在（频道未开始 / 已结束）时返回空字典：
+    **不编造**、不擦用全局值 —— 前端拿到空字典会保留上一次已知的分数，
+    这比“把 Mode A 的均分安到频道头上”诚实得多。
+    """
+    engine = channel_engine.get_engine(channel_id)
+    if engine is None:
+        return {}
+    return engine.snapshot_quantities_as_float()
+
+
 async def _open_positions_snapshot(session: AsyncSession, user_id: int, channel_id: int) -> List[Dict[str, Any]]:
     """该用户在**本频道**的未平仓持仓（重连后恢复界面用）。
 
@@ -321,5 +338,6 @@ __all__ = [
     "channel_ws",
     "channel_path",
     "_open_positions_snapshot",
+    "_channel_averages_as_json",
     "_notify_director",
 ]

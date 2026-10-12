@@ -135,6 +135,21 @@ class RedisKeys:
         """全品种最新价（Hash：symbol -> price），前端首屏一次性拉取。"""
         return "jf:market:prices"
 
+    # ---- 分数状态（均分 / 总分）—— 分数系统改造（2026-10-12） ----
+    # 【为什么要单独两个键，而不是塞进 market_latest_prices】
+    #   价格是“每 500ms 都在变”的量，分数是“只在考试时变”的量。
+    #   混进同一个 Hash 会让“键集 = 11 个品种”这个自洽性校验失效
+    #   （将来想校验“均分恰好 8 个科目”就做不到了）。
+    @staticmethod
+    def market_latest_averages() -> str:
+        """全科目**当前均分**（Hash：symbol -> average），8 个科目。"""
+        return "jf:market:averages"
+
+    @staticmethod
+    def market_latest_class_totals() -> str:
+        """全班级**当前平均总分**（Hash：symbol -> total），3 个班级。"""
+        return "jf:market:class_totals"
+
     # ---------- 频道（Mode B / C） ----------
     @staticmethod
     def channel_state(channel_id: int) -> str:

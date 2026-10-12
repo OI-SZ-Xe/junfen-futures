@@ -88,7 +88,13 @@ export interface SymbolInfo {
   type: SymbolType
   /** 每 tick 波动标准差（如 0.0005 = 0.05%） */
   sigma: number
-  /** 隐含均分（科目 = 价格 × 10；班级为 null，后者是班级总分） */
+  /**
+   * ★ **当前分数**（科目 = 当前均分；班级 = 当前平均总分）。
+   *
+   * 来源：`/api/symbols` 的 current_average / current_total。
+   * ⚠️ 它会在**考试时变化**，因此界面应当优先读实时帧
+   *   （`marketStore.averageOf()`），本字段是“接口缓存的那一份”。
+   */
   impliedAverage?: number | null
 }
 

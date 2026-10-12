@@ -47,6 +47,7 @@ from app.schemas.dividend import (
     DividendRuleOut,
     DividendScheduleOut,
     DividendStatusResponse,
+    OfflinePenaltyOut,
 )
 from app.services.dividend import (
     SCOPE_CLASS,
@@ -56,6 +57,7 @@ from app.services.dividend import (
     dividend_rate,
 )
 from app.services.engine.symbols import get_name
+from app.services.offline_income import offline_penalty_rule
 from app.services.position import money
 from app.tasks.dividend_task import dividend_schedule_snapshot
 
@@ -244,6 +246,9 @@ async def dividend_status(user: CurrentUser, session: DbSession) -> DividendStat
         mine=mine,
         schedule=schedule,
         dividend_symbols=list(DIVIDEND_SYMBOLS),
+        # ★ 挂机惩罚规则：数值与文案都来自 services/offline_income（**单一真源**），
+        #   这里只负责搬运。不要在 API 层重新读配置拼一份 —— 那就是两套口径了。
+        offline_penalty=OfflinePenaltyOut(**offline_penalty_rule()),
     )
 
 

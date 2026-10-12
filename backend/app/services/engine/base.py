@@ -22,7 +22,16 @@ from abc import ABC, abstractmethod
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from app.services.engine.symbols import SYMBOLS, get_all_symbols, get_initial
+from app.services.engine.symbols import (
+    CLASS_CODES,
+    CLASS_TOTALS,
+    PRICE_DIVISOR,
+    SUBJECT_AVERAGES,
+    SUBJECT_CODES,
+    SYMBOLS,
+    get_all_symbols,
+    get_initial,
+)
 
 __all__ = [
     "PriceEngine",
@@ -138,6 +147,25 @@ class PriceEngine(ABC):
         # 初始价格表：每个品种从 get_initial() 起算
         self.prices: PriceMap = {symbol: get_initial(symbol) for symbol in get_all_symbols()}
 
+        # ★★ 【分数系统改造（2026-10-12）】分数是**状态**，价格由它派生（锚定式）
+        #
+        #   为什么分数要成为状态：设计意图是「平时分数不动、考试时阶跃，
+        #   行情随之跳到新分数对应的价位」。改造前分数只是 symbols.py 里的
+        #   Final 常量（全仓 0 个写入点），于是“考试只动价格”成立，
+        #   而“考试后分数变”永远不可能发生 —— 前端也就永远显示 81。
+        #
+        #   两者分开存，是因为量纲不同（均分 80、总分 600）：
+        #     · self.averages     —— 科目均分（8 科）
+        #     · self.class_totals —— 班级平均总分（3 班）
+        #   取值一律经 quantity_of() / anchor_price()，不要在外部直接读写字典
+        #   （那是「同一个量两套口径」的起点，参见 docs/09 S8）。
+        self.averages: Dict[str, Decimal] = {
+            code: SUBJECT_AVERAGES[code] for code in SUBJECT_CODES
+        }
+        self.class_totals: Dict[str, Decimal] = {
+            code: CLASS_TOTALS[code] for code in CLASS_CODES
+        }
+
         # tick 计数器：从 0 开始，每次 tick() 调用 +1。
         # 用于前端断线重连后判断「我落后了多少帧」，以及日志排查。
         self.tick_index: int = 0
@@ -208,6 +236,123 @@ class PriceEngine(ABC):
         return {symbol: float(price) for symbol, price in self.prices.items()}
 
     # -----------------------------------------------------------------------
+    # ★ 分数（均分 / 总分）状态与锚点价
+    # -----------------------------------------------------------------------
+    def quantity_of(self, symbol: str) -> Decimal:
+        """取该品种的**当前分数**：科目 → 均分，班级 → 平均总分。
+
+        :raises KeyError: 品种不存在
+        """
+        if symbol in self.averages:
+            return self.averages[symbol]
+        if symbol in self.class_totals:
+            return self.class_totals[symbol]
+        raise KeyError(f"未知品种 {symbol!r}")
+
+    def anchor_price(self, symbol: str) -> Decimal:
+        """该品种在当前分数下的**锚点价**（价格围绕它在噪声范围内波动）。
+
+        已确认的换算（2026-10-12 拍板）：
+          · 科目：锚点价 = 当前均分 ÷ 10
+                （与「价格 = 均分/10」的原始设计一致，只是均分从常量变成状态）
+          · 班级：锚点价 = 初始价 × (当前总分 ÷ 初始总分)
+                （Q4 / P1 落定：总分 +1% → 价格 +1%；素养班 600→606 则 50 → 50.5）
+
+        ★ 为什么班级用**比例**而不是除 10：
+          班级价格本来就不是「总分 ÷ 10」（600÷10=60 ≠ 50，见 symbols.py 决策 #6），
+          它是独立给定的初始价。所以只能用“分数的相对变化”来驱动。
+
+        :raises KeyError: 品种不存在
+        """
+        if symbol in self.averages:
+            return quantize_price(self.averages[symbol] / PRICE_DIVISOR)
+        if symbol in self.class_totals:
+            # 初始总分由导入期自检保证 > 0，不会除零
+            return quantize_price(
+                get_initial(symbol) * self.class_totals[symbol] / CLASS_TOTALS[symbol]
+            )
+        raise KeyError(f"未知品种 {symbol!r}")
+
+    def _apply_quantity_impact(self, multipliers: Mapping[str, Decimal]) -> Dict[str, Decimal]:
+        """把「分数乘数」作用到均分/总分上（考试事件调用）。
+
+        :param multipliers: 品种代码 → 乘数（1.03 = 分数涨 3%，0.97 = 跌 3%）
+        :return: 实际改动了的 {品种: 新分数}
+
+        ★★ 为什么分数与价格用**同一个乘数**（同向，Q2 已拍板）：
+          “数学难 → 均分跌 3% 且价格跌 3%” 是用户的明确要求。
+          两处各自随机取方向就必然出现“分数跌、价格涨”的自相矛盾。
+          因此乘数只算一次，分数与价格共用一个值 ——
+          **同向是结构保证，不是巧合**。
+
+        ★ 量化到 4 位小数（与价格同精度）：
+          分数会经历多次考试的连乘，不量化的话小数尾巴会累积
+          （81 × 1.03 × 0.98 × …），日志与界面会出现 83.43000000000001 这种数。
+        """
+        changed: Dict[str, Decimal] = {}
+        for symbol, multiplier in multipliers.items():
+            target = self.averages if symbol in self.averages else (
+                self.class_totals if symbol in self.class_totals else None
+            )
+            if target is None:
+                continue
+            new_value = quantize_price(target[symbol] * multiplier)
+            # 分数不得非正：事件幅度上限 10%（黑天鹅），正常不会触及；
+            # 导演手输超大负值时兜底，避免出现“负分”。
+            if new_value <= 0:
+                new_value = quantize_price(Decimal("0.0001"))
+            target[symbol] = new_value
+            changed[symbol] = new_value
+        return changed
+
+    def snapshot_averages(self) -> Dict[str, Decimal]:
+        """当前 8 科均分的快照（浅拷贝，防止外部改写引擎状态）。"""
+        return dict(self.averages)
+
+    def snapshot_class_totals(self) -> Dict[str, Decimal]:
+        """当前 3 班平均总分的快照。"""
+        return dict(self.class_totals)
+
+    def snapshot_quantities(self) -> Dict[str, Decimal]:
+        """全部 11 个品种的当前分数（科目均分 + 班级总分）—— 供广播/接口。
+
+        ★ 为什么合并成一个映射（而不是两个字段）：
+          WS 的 tick 载荷只带一个 `averages`，且它的键集与 prices **完全对齐**，
+          前端可以用跟价格一模一样的写法处理；分两个字段的话，
+          前端就得记得两个都读，漏一个又是“数据在写、只缺出口”。
+        """
+        merged: Dict[str, Decimal] = dict(self.averages)
+        merged.update(self.class_totals)
+        return merged
+
+    def snapshot_quantities_as_float(self) -> Dict[str, float]:
+        """分数的 float 版本（专供 JSON / WebSocket 序列化）。"""
+        return {symbol: float(value) for symbol, value in self.snapshot_quantities().items()}
+
+    def load_quantities(
+        self,
+        averages: Optional[Mapping[str, Any]] = None,
+        class_totals: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """从快照恢复分数（进程重启 / 从 Redis 回填时使用）。
+
+        · 只接受已知品种，未知代码忽略（防止脏数据污染引擎）
+        · 非正值忽略（宁可用初始值，也不能让分数变成 0 或负数）
+        """
+        for source, target in ((averages, self.averages), (class_totals, self.class_totals)):
+            if not source:
+                continue
+            for symbol, value in source.items():
+                if symbol not in target:
+                    continue
+                try:
+                    parsed = to_decimal(value)
+                except (ValueError, TypeError):
+                    continue
+                if parsed > 0:
+                    target[symbol] = quantize_price(parsed)
+
+    # -----------------------------------------------------------------------
     # 状态恢复
     # -----------------------------------------------------------------------
     def load_state(self, prices: Mapping[str, Any], tick_index: Optional[int] = None) -> None:
@@ -223,8 +368,14 @@ class PriceEngine(ABC):
             self.tick_index = int(tick_index)
 
     def reset(self) -> PriceMap:
-        """把全部品种恢复为初始价格（账号/频道重置用）。"""
+        """把全部品种恢复为初始价格与**初始分数**（账号/频道重置用）。
+
+        ★ 分数必须一起重置：否则会出现「重置了价格，却还留着上次考试降下来的 78」，
+          而锚定式 tick 下一帧又把价格拉回 7.8 —— 表现成「重置没生效」。
+        """
         self.prices = {symbol: get_initial(symbol) for symbol in get_all_symbols()}
+        self.averages = {code: SUBJECT_AVERAGES[code] for code in SUBJECT_CODES}
+        self.class_totals = {code: CLASS_TOTALS[code] for code in CLASS_CODES}
         self.tick_index = 0
         self.last_event_type = None
         self.last_event_symbols = []
@@ -236,6 +387,26 @@ class PriceEngine(ABC):
     # -----------------------------------------------------------------------
     # 公共冲击施加逻辑（A/B/C 三种模式的 trigger_event 都走这里）
     # -----------------------------------------------------------------------
+    def _record_event_meta(
+        self,
+        impacts: Mapping[str, Decimal],
+        event_tag: Optional[str],
+        directions: Optional[Mapping[str, int]] = None,
+    ) -> None:
+        """记录本次事件的元信息（供 ticks.event_tag / 广播 / 新闻使用）。
+
+        ★ 抽出来的原因：Mode A 改造后**不再走 _apply_impact 乘价格**
+          （它改成「改分数 → 重新锚定价格」），但元信息必须与 B/C 完全一致，
+          否则 A 的事件就不会被落库/广播打标。两处各写一遍就是两套口径。
+        """
+        self.last_event_symbols = list(impacts.keys())
+        self.last_event_magnitudes = {
+            symbol: abs(multiplier - Decimal("1")) for symbol, multiplier in impacts.items()
+        }
+        self.last_event_tag = event_tag
+        if directions is not None:
+            self.last_event_directions = dict(directions)
+
     def _apply_impact(self, impacts: Mapping[str, Decimal], event_tag: Optional[str] = None) -> PriceMap:
         """按「乘数」施加价格冲击，并记录事件元信息。
 
@@ -252,11 +423,7 @@ class PriceEngine(ABC):
             new_price = self.prices[symbol] * multiplier
             self.prices[symbol] = quantize_price(clamp_price(new_price))
 
-        self.last_event_symbols = list(impacts.keys())
-        self.last_event_magnitudes = {
-            symbol: abs(multiplier - Decimal("1")) for symbol, multiplier in impacts.items()
-        }
-        self.last_event_tag = event_tag
+        self._record_event_meta(impacts, event_tag)
         return self.snapshot()
 
     @staticmethod

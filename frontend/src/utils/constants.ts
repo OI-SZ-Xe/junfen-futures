@@ -28,12 +28,12 @@ import { fetchSymbols } from '@/api/symbol'
 // 品种：本地兜底表
 // ===========================================================================
 /**
- * 班级平均总分（仅用于展示「隐含均分」这一列）。
+ * 班级平均总分（**旧后端兜底表**，不参与任何运算）。
  *
- * ⚠️ 它**不是价格**，也不参与任何运算 —— 后端 engine/symbols.py 里同样写着
- *    「仅作登记备查」，且「班级价格如何跟随总分浮动」（待确认项 P1）尚未裁定。
- *    因此后端 /api/symbols **刻意不返回**它，本表只用于界面展示，
- *    等 P1 有结论后由接口提供。
+ * ★ 分数系统改造后：正常的当前总分来自 `/api/symbols` 的 `current_total`
+ *   （会随考试变化）。本表只在**后端没下发**时用（旧后端 / 接口降级），
+ *   保证界面不会因为版本不匹配而空掉。
+ *   ⚠️ 因此它**不是**真源，不要拿它做计算或判断。
  */
 export const CLASS_TOTALS_FALLBACK: Record<string, number> = {
   CLS1: 600,
@@ -95,10 +95,18 @@ export interface SymbolLoadResult {
  * 两件事：
  *   1) **防御性校验**：接口返回畸形数据（字段缺失/类型不对）时返回空数组，
  *      由调用方回退到缓存/兜底 —— 绝不能让一个坏响应把页面搞崩。
- *   2) 补上**展示用**的 impliedAverage（接口刻意不返回它）：
- *        · 科目：initial × 10（后端不变量「价格 = 均分 ÷ 10」），
- *          从接口值现算，因此后端改均分时这里自动跟随
- *        · 班级：取本地登记的平均总分（CLASS_TOTALS_FALLBACK，仅展示）
+ *   2) 把**当前分数**规范化成展示用的 impliedAverage：
+ *        · 科目：current_average（后端下发的**当前**均分）
+ *        · 班级：current_total（后端下发的**当前**平均总分）
+ *        · 旧后端（无这两个字段）→ 回退到 initial × 10 / 本地登记值，
+ *          保证与改造前的显示一致（不会因为后端没升级就变成空白）
+ *
+ *   ★★ 【分数系统改造】这里改掉了一个**真 bug**：
+ *      改造前是 `impliedAverage = initial × 10`，注释还写着「后端改均分时自动跟随」
+ *      —— 但 initial 是**常量**，永远不会变，所以考试后分数变了它也纹丝不动
+ *      （界面上数学永远显示 81，正是用户本轮报的现象）。
+ *      现在改为“**后端下发当前值**”，前端不再自己推。
+ *      注释里那句“= 价格 × 10”也是错的（用的是 initial），已一并改掉。
  */
 export function normalizeSymbolPayload(raw: unknown): SymbolInfo[] {
   // 兼容两种形状：{symbols: [...]} 与裸数组（便于将来后端简化响应）
@@ -115,7 +123,8 @@ export function normalizeSymbolPayload(raw: unknown): SymbolInfo[] {
   const result: SymbolInfo[] = []
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
-    const { code, name, type, initial, sigma } = item as Partial<ApiSymbol>
+    const { code, name, type, initial, sigma, current_average, current_total } =
+      item as Partial<ApiSymbol>
 
     // 必需字段缺一不可；价格与 sigma 必须为正数（与后端不变量一致）
     if (typeof code !== 'string' || !code) continue
@@ -124,17 +133,24 @@ export function normalizeSymbolPayload(raw: unknown): SymbolInfo[] {
     if (typeof initial !== 'number' || !Number.isFinite(initial) || initial <= 0) continue
     if (typeof sigma !== 'number' || !Number.isFinite(sigma) || sigma <= 0) continue
 
+    /** 只有正数才算有效分数（0/负数/非数字一律当作“后端没给”而回退） */
+    const validNumber = (value: unknown): value is number =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0
+
     result.push({
       code,
       name,
       type,
       initial,
       sigma,
-      // 隐含均分：科目现算（权威），班级用本地登记值（展示用）
-      impliedAverage:
-        type === 'subject'
-          ? Math.round(initial * 10 * 10) / 10 // 保留 1 位小数（53.5 这类均分）
-          : (CLASS_TOTALS_FALLBACK[code] ?? FALLBACK_BY_CODE[code]?.impliedAverage ?? null),
+      // 当前分数：优先用后端下发的当前值，缺失时回退（见函数头注释）
+      impliedAverage: validNumber(current_average)
+        ? current_average
+        : validNumber(current_total)
+          ? current_total
+          : type === 'subject'
+            ? Math.round(initial * 10 * 10) / 10 // 旧后端兜底：开局均分（保留 1 位小数）
+            : (CLASS_TOTALS_FALLBACK[code] ?? FALLBACK_BY_CODE[code]?.impliedAverage ?? null),
     })
   }
 

@@ -9,7 +9,7 @@
 #   TestSymbols —— 品种表不变量：科目价格 = 均分÷10、sigma 取值、班级价格独立给定
 #   TestEvents  —— 事件幅度分布（含决策 #4 的 0.02625）、冲突裁决（决策 #5）、
 #                  黑天鹅概率与冷却、受影响品种数量规则
-#   TestModeA   —— 纯随机：随机游走 + 均值回归 0.02、价格恒正、振幅与 sigma 同序
+#   TestModeA   —— 纯随机：**锚定式**（价格 = 当前均分÷10 × 噪声），价格恒正、振幅与 sigma 同序
 #   TestModeB   —— 导演趋势：路径格式（决策 #3）、线性插值、
 #                  累加式公式逐步复现（决策 #1）、参数区间、插针（决策 #2）
 #   TestModeC   —— 全手动：不产生随机波动、改价校验
@@ -364,7 +364,12 @@ class TestEventGeneration:
 # 组 3：Mode A（13 项）
 # ===========================================================================
 class TestModeA:
-    """验证目标：纯随机引擎 —— 随机游走 + 均值回归 0.02，价格恒正、无漂移。"""
+    """验证目标：纯随机引擎 —— **锚定式**（价格 = 当前均分÷10 × (1 + 噪声)）、
+    价格恒正、长跑不漂移、事件同时改分数与价格。
+
+    ★ 改造前这里是「随机游走 + 均值回归 0.02」。两者已被锚定式取代：
+      价格每帧从锚点重算，因此“不漂移”不再是回归的功劳，而是**结构保证**。
+    """
 
     def test_long_run_keeps_price_positive(self):
         """6000 tick（=50 分钟）后价格全为正。"""
@@ -391,7 +396,12 @@ class TestModeA:
         assert engine.tick_index == 6000, f"实际 {engine.tick_index}"
 
     def test_mean_reversion_prevents_drift(self):
-        """均值回归 0.02 把价格锁在初始价附近（长跑不漂移）。"""
+        """价格锁在锚点（= 当前均分 ÷ 10）附近，长跑不漂移。
+
+        ★ 改造说明：旧实现靠「向初始价回归 0.02」实现不漂移；
+          锚定式下每帧从锚点重算，偏离天然被限制在几个 sigma 内。
+          本用例保留（结论相同、机制不同），阈值不变。
+        """
         engine = ModeAEngine(seed=2026)
         for _ in range(6000):
             engine.tick()
@@ -456,13 +466,34 @@ class TestModeA:
         assert engine.last_event_tag == "quiz", f"实际 {engine.last_event_tag}"
 
     def test_explicit_magnitude(self):
-        """指定 5% 幅度时价格恰好变动 ±5%（方向随机）。"""
+        """指定 5% 幅度时：**均分恰好变动 ±5%**，价格跟着变到新锚点附近。
+
+        ★★ 【分数系统改造（2026-10-12）】本用例曾被改过，原因值得记下：
+          改造前价格直接乘 (1 ± 5%)，因此当时断言的是“价格比 ≈ 1.05/0.95”（容差 2e-4）。
+          锚定式下价格是「新锚点 × (1 + 噪声)」，而噪声本身就有 ±0.15%（≈ 3σ）的抖动，
+          拿 2e-4 去卡它必然随机失败。
+          正确的做法是：**分数卡精确值**（它是确定的），**价格卡合理区间**（它带噪声）。
+        """
         engine = ModeAEngine(seed=11)
-        before = engine.snapshot()
+        before_price = engine.get_price("ENG")
+        before_avg = engine.averages["ENG"]
+
         engine.trigger_event("monthly", ["ENG"], magnitude=0.05)
-        ratio = engine.get_price("ENG") / before["ENG"]
-        assert abs(float(ratio) - 1.05) < 0.0002 or abs(float(ratio) - 0.95) < 0.0002, (
-            f"比值 {float(ratio):.6f}"
+
+        # ① 分数：5% 是精确的（方向随机，只看绝对值）
+        ratio_avg = engine.averages["ENG"] / before_avg
+        assert (
+            abs(float(ratio_avg) - 1.05) < 1e-9 or abs(float(ratio_avg) - 0.95) < 1e-9
+        ), f"均分比值 {float(ratio_avg):.9f}"
+
+        # ② 价格：与新锚点同向、幅度相差不超过 1%（噪声上限远小于此）
+        anchor = engine.anchor_price("ENG")
+        assert abs(engine.get_price("ENG") - anchor) / anchor < Decimal("0.01"), (
+            f"价格 {engine.get_price('ENG')} 偏离新锚点 {anchor} 过多"
+        )
+        # ③ 同向：分数跌 → 价格也跌（Q2 的核心要求）
+        assert (ratio_avg - 1) * (engine.get_price("ENG") - before_price) > 0, (
+            "分数与价格必须同向"
         )
 
     def test_all_symbols_when_none(self):

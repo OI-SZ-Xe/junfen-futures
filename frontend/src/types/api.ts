@@ -494,6 +494,18 @@ export interface ApiSymbol {
   initial: number
   /** 收益率标准差（如 0.0005） */
   sigma: number
+  /**
+   * ★ 科目**当前均分**（考试后会变）；班级为 null。
+   *
+   * 旧后端没有这个字段 → undefined。统一用 `?? initial * 10` 兜底。
+   */
+  current_average?: number | null
+  /**
+   * ★ 班级**当前平均总分**（考试后会变）；科目为 null。
+   *
+   * 班级价格 = initial × (current_total ÷ 初始总分)。
+   */
+  current_total?: number | null
 }
 
 /**

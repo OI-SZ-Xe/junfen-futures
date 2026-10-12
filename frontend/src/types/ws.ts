@@ -90,12 +90,23 @@ export interface WsClientMessage {
 // ===========================================================================
 // 各类型的载荷（字段名与后端 broadcast_* 的 payload 逐字对应）
 // ===========================================================================
-/** tick 与 snapshot 共用：{prices, event_tag} */
+/** tick 与 snapshot 共用：{prices, event_tag, averages} */
 export interface WsPricesData {
   /** 品种代码 → 当前价 */
   prices: Record<string, number>
   /** 本帧是否受某事件影响（如 "quiz"），便于前端短暂高亮 */
   event_tag?: string | null
+  /**
+   * ★ 品种代码 → **当前分数**（科目均分 / 班级总分）。
+   *
+   * 【为什么每帧都带，而不是另开一条「分数变化」消息】
+   *   ① 前端可能中途刷新/重连，只在变化时发的话它就永远不知道当前分数；
+   *   ② 一条独立通道要额外处理乱序/丢失/重放，而分数本来就跟价格同属“市场状态”；
+   *   ③ 11 个小数字相比 prices 的开销可以忽略。
+   *
+   * 旧后端不带该字段 → undefined；处理时**保留旧值**，不要把它当成“分数清空”。
+   */
+  averages?: Record<string, number> | null
 }
 
 /** event：事件触发 */

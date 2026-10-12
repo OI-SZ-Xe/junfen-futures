@@ -297,13 +297,20 @@ async def broadcast_prices(
     """把频道价格广播给该频道内的连接（type=tick）。
 
     :return: 入队成功的连接数
+
+    ★★ 分数系统改造：同时广播**该频道引擎自己的**分数。
+      为什么必须区分：Mode B/C 的引擎是**每个频道一份**（价格/分数都独立），
+      若像以前那样不下发（或误读全局引擎），频道玩家看到的均分就是 Mode A 的。
+      引擎不存在时（理论上走不到这里）退化为不下发，不抛异常。
     """
     entry = _REGISTRY.get(int(channel_id))
+    engine = get_engine(channel_id)
     sent = await broadcast_market(
         prices,
         ts=now_ms(),
         event_tag=event_tag,
         channel_id=int(channel_id),
+        averages=engine.snapshot_quantities_as_float() if engine is not None else None,
     )
     if entry is not None:
         entry.broadcast_count += 1

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,6 +42,7 @@ from app.models.position import Position
 from app.models.user import User
 from app.services.engine.base import now_ms
 from app.services.market import get_current_price
+from app.services.offline_income import apply_offline_factor, offline_income_factor
 from app.services.position import money, unrealized_pnl
 
 __all__ = [
@@ -363,9 +364,22 @@ class DividendResult:
     #:     把域放在结果里，这两件事就不可能忘（结果自带上下文）。
     #:   ⚠️ 默认值为 None（Mode A）：保证测试与旧调用点不需要改。
     channel_id: Optional[int] = None
-    recipients: Dict[int, Decimal] = field(default_factory=dict)   # user_id -> 收到金额
+    recipients: Dict[int, Decimal] = field(default_factory=dict)   # user_id -> 实际收到金额
+    #: user_id -> 因**离线**被少发的金额（原始应收 − 实际发放）。
+    #: 【为什么单独存一份】
+    #:   ① 任务层要打「玩家 X 离线，分红 500 → 50」的日志（要两个数才写得出来）；
+    #:   ② 审计日志/复盘要能回答「这笔为什么少了 90%」。
+    #: ⚠️ 契约：`recipients` 里永远是**实际发放**金额（= 玩家余额真实的变化量），
+    #:    所以原始应收 = `recipients[uid] + offline_discounts.get(uid, 0)`。
+    #:    不要反过来把原始值放进 recipients —— 那样余额与明细会对不上账。
+    offline_discounts: Dict[int, Decimal] = field(default_factory=dict)
     plan: Optional[FundingPlan] = None
     position_count: int = 0  # 参与分红的持仓笔数
+
+    @property
+    def offline_forgone_total(self) -> Decimal:
+        """本期因离线被少发的总额（对账用：实发 + 少发 = 理论应收）。"""
+        return money(sum(self.offline_discounts.values(), Decimal("0")))
 
     @property
     def system_covered(self) -> Decimal:
@@ -384,6 +398,8 @@ class DividendResult:
             "total_dividend": float(self.total_dividend),
             "recipient_count": len(self.recipients),
             "position_count": self.position_count,
+            "offline_penalized_count": len(self.offline_discounts),
+            "offline_forgone_total": float(self.offline_forgone_total),
             "system_covered": float(self.system_covered),
             "deducted_total": float(self.deducted_total),
             "funding": self.plan.as_dict() if self.plan is not None else None,
@@ -409,6 +425,7 @@ async def distribute_dividend(
     now: Optional[int] = None,
     *,
     channel_id: Optional[int] = None,
+    factor_for: Optional[Callable[[int], Decimal]] = None,
 ) -> DividendResult:
     """执行一次分红（设计文档 9）。
 
@@ -417,6 +434,11 @@ async def distribute_dividend(
     :param symbols: 直接指定派息品种，覆盖 scope
     :param now:     epoch 毫秒时间戳（写入审计日志与结果）
     :param channel_id: None = **Mode A**；数字 = 该频道。
+    :param factor_for: 挂机惩罚的倍数取数函数（user_id → 倍数）。
+        None = 用真实的在线状态判定（`services/offline_income.offline_income_factor`）。
+        ★ 可注入的目的是**让测试不依赖 WS 层**：传一个 lambda 就能确定性地
+          验证「离线 ×0.1」与「在线全额」，而不需要真去建 WebSocket 连接。
+          生产路径**不要**传这个参数（传了就等于绕过了真实在线判定）。
 
     ★★ 为什么必须按域分别调用（不能一次把全部持仓捞进来）——
       分红的钱是**从钱包里进出**的：
@@ -474,6 +496,28 @@ async def distribute_dividend(
         recipients[position.user_id] = money(recipients.get(position.user_id, Decimal("0")) + amount)
         result.position_count += 1
 
+    # ---- 2.5 ★ 挂机惩罚：离线超过阈值的玩家，本期分红 ×0.1 ----
+    # ★★ 必须**在求和之前按人打折**，而不是「算出总额后再打一刀」。
+    #    理由（这是很容易做反的地方）：分红资金池有一个硬约束——
+    #      Σ从亏损者扣的钱 + 系统补的差额 = 分红总额
+    #    （allocate_funding 就是按这个恒等式实现的，且有一条测试钉住了它）。
+    #    而分红总额 = Σ各人的分红（↓下面那行）。所以：
+    #      · 按人打折 → 总额自动变小 → 扣款/系统补同步变小 → 恒等式天然成立；
+    #      · 先算总额再打折 → 总额小了一份，但亏損者仍被按**原额**扣款 →
+    #        那少发的 90% **凭空消失**（钱从亏損者兜里出去、没有任何人收到）。
+    #    两种写法的“分红数字”一模一样，但账目一个平、一个不平。
+    discount_factor_of = offline_income_factor if factor_for is None else factor_for
+    for user_id in list(recipients):
+        factor = money(discount_factor_of(int(user_id)))
+        if factor >= 1:
+            continue  # 在线（或不打折）：保持原值，不多做一次乘除
+        raw_amount = recipients[user_id]
+        paid = apply_offline_factor(raw_amount, factor)
+        if paid == raw_amount:
+            continue  # 打折后四舍五入无变化（极小金额）：不必记一笔
+        recipients[user_id] = paid
+        result.offline_discounts[user_id] = money(raw_amount - paid)
+
     total_dividend = money(sum(recipients.values(), Decimal("0")))
     result.recipients = recipients
     result.total_dividend = total_dividend
@@ -524,6 +568,8 @@ async def distribute_dividend(
     for user_id in sorted(involved):
         received = recipients.get(user_id, Decimal("0.0000"))
         deducted = plan.deductions.get(user_id, Decimal("0.0000"))
+        # ★ 挂机惩罚：本笔因离线被少发的金额（在线时为 0）
+        forgone = result.offline_discounts.get(user_id, Decimal("0.0000"))
         session.add(
             AuditLog(
                 user_id=user_id,
@@ -531,6 +577,7 @@ async def distribute_dividend(
                 detail={
                     "scope": scope,
                     "symbols": list(target),
+                    # ⚠️ received 始终是**实发**金额（下面的对账公式靠它成立）
                     "received": float(received),
                     "deducted": float(deducted),
                     "total_dividend": float(total_dividend),
@@ -538,6 +585,11 @@ async def distribute_dividend(
                     # ★ 审计必须标注钱包域：频道与大厅各有一份分红流水，
                     #   不带这个字段事后无法复盘“这 50 块到底进了哪个钱包”。
                     "channel_id": channel_id,
+                    # ★★ 挂机惩罚的两个字段：为的是事后能回答「这笔为什么少了 90%」。
+                    #    对账公式：received + offline_forgone = 理论应收。
+                    #    （received 已是实发值，offline_forgone 是差额；两者不可互换）
+                    "offline_discounted": forgone > 0,
+                    "offline_forgone": float(forgone),
                     "ts": stamp,
                 },
             )

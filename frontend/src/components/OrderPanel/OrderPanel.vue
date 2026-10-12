@@ -55,8 +55,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import LeverageSlider from './LeverageSlider.vue'
 import OrderTypeTabs from './OrderTypeTabs.vue'
 
-import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
-import { formatCountdown, formatMoney, formatPrice, nowMs } from '@/utils/format'
+import { useGameStore, useMarketStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+import { formatAverage, formatCountdown, formatMoney, formatPrice, nowMs } from '@/utils/format'
 // ★ 数字输入框统一取值入口（同时接受 string 与 number）+ 数字输入的 ref 类型
 import {
   isBlankInput,
@@ -98,6 +98,7 @@ const symbolStore = useSymbolStore()
 const positionStore = usePositionStore()
 const gameStore = useGameStore()
 const userStore = useUserStore()
+const marketStore = useMarketStore()
 
 // ===========================================================================
 // 表单状态
@@ -129,6 +130,18 @@ let countdownTimer: number | null = null
 // ===========================================================================
 /** 当前品种的静态信息 */
 const symbolInfo = computed(() => symbolStore.infoOf(symbol.value) ?? null)
+
+/**
+ * ★ 当前分数（科目=均分 / 班级=平均总分）—— **实时帧优先、接口缓存兜底**。
+ *
+ * 为什么要做成 computed 而不是直接写 `symbolInfo.impliedAverage`：
+ *   考试会改分数（后端每帧下发 averages），而 symbolInfo 只是一次性拉取的静态表；
+ *   直接读它的话，考试后界面上会一直显示开局分（本轮要修的就是这个）。
+ */
+const currentAverage = computed<number | null>(() => {
+  const code = symbol.value
+  return marketStore.averageOf(code) ?? symbolInfo.value?.impliedAverage ?? null
+})
 
 /** 当前品种中文名 */
 const symbolName = computed(() => symbolStore.nameOf(symbol.value))
@@ -695,10 +708,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 隐含均分：本游戏特有标的物说明，让玩家知道自己在交易什么 -->
+        <!-- 当前分数：本游戏特有标的物说明，让玩家知道自己在交易什么。
+             ★ 显示的是**当前**均分/总分（考试后会变），不再写成「隐含均分 = 价格 × 10」——
+               渲染公式早就是 initial × 10（一个常量），文案与实现从来对不上。 -->
         <p v-if="symbolInfo" class="text-[11px] text-text-disabled">
-          {{ symbolInfo.type === 'subject' ? '隐含均分' : '平均总分' }}
-          <span class="num-mono text-text-secondary">{{ symbolInfo.impliedAverage ?? '—' }}</span>
+          {{ symbolInfo.type === 'subject' ? '当前均分' : '平均总分' }}
+          <span class="num-mono text-text-secondary">{{ formatAverage(currentAverage) }}</span>
           · 波动率
           <span class="num-mono text-text-secondary">{{ (symbolInfo.sigma * 100).toFixed(2) }}%</span>
         </p>

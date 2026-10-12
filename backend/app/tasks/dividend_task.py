@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.database import session_scope
 from app.core.db_guard import run_db_task
 from app.models.base import ChannelStatus
@@ -421,7 +422,7 @@ async def _notify_participants(result: DividendResult) -> None:
 
 
 def _log_result(result: DividendResult) -> None:
-    """记录一次分红的结果（含资金来源明细）。"""
+    """记录一次分红的结果（含资金来源明细 + 挂机惩罚明细）。"""
     # ★ 日志带钱包域：一个 tick 里可能连发【大厅 + N 个频道】的多份结果，
     #   不带 channel 的话日志会变成一堆看起来重复的行。
     scope_label = f"{result.scope}@{'modeA' if result.channel_id is None else result.channel_id}"
@@ -438,3 +439,43 @@ def _log_result(result: DividendResult) -> None:
         result.deducted_total,
         result.system_covered,
     )
+
+    _log_offline_penalties(result)
+
+
+def _log_offline_penalties(result: DividendResult) -> None:
+    """逐人打印挂机惩罚（不发通知，只写日志）。
+
+    ★ 为什么要逐人一条：这是**静默扣减**（玩家离线时根本没人在看界面），
+      事后玩家来问“为什么我这轮分红少了 90%”时，唯一能回答的就是这行日志。
+      因此两个数都要打出来（原始 → 实发），而不只是打“×0.1”。
+
+    ★ 为什么**不**写进审计日志的额外字段就算完：审计日志只有超管能查，
+      而这一行是运维/开发排查时最先看到的东西（两者互补，都要有）。
+
+    ⚠️ 本函数只写日志，**不做任何判定**：谁被打折、打几折已由
+      services/dividend 在算钱时确定（单一真源），这里只做展示。
+    """
+    if not result.offline_discounts:
+        return
+
+    multiplier = str(get_settings().OFFLINE_INCOME_MULTIPLIER)
+    scope_label = f"{result.scope}@{'modeA' if result.channel_id is None else result.channel_id}"
+    for user_id, forgone in sorted(result.offline_discounts.items()):
+        paid = result.recipients.get(user_id, Decimal("0.0000"))
+        # 原始应收 = 实发 + 少发（见 DividendResult.offline_discounts 的契约）
+        raw = money(paid + forgone)
+        logger.info(
+            "分红（%s）玩家 %s 离线，分红 %s → %s（×%s，本期少发 %s）",
+            scope_label,
+            user_id,
+            _fmt(raw),
+            _fmt(paid),
+            multiplier,
+            _fmt(forgone),
+        )
+
+
+def _fmt(amount: Decimal) -> str:
+    """金额的日志显示格式（2 位小数，带符号意义清楚）。"""
+    return f"{money(amount):.2f}"

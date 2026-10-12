@@ -152,6 +152,32 @@ export function formatCompact(value: number | null | undefined, digits = 2): str
 }
 
 /**
+ * ★ 分数格式化（科目均分 / 班级平均总分）—— 分数系统改造新增。
+ *
+ * 为什么要单独一个函数（而不是直接用模板插值）：
+ *   分数现在会随考试变化（81 → 78.57 → 78.0…），后端保留 4 位小数。
+ *   直接插值会显示成 78.5700，而玩家预期的是「78.6」这个量级。
+ *
+ * 规则：
+ *   · 1 位小数（与旧的 initial × 10 展示口径一致，53.5 这类分数能正确显示）
+ *   · 整数则**不显示小数**（81 而不是 81.0）—— 界面更干净，
+ *     也与“开局时各科都是整数分”的观感一致
+ *   · 无效值显示「—」（与全项目其它格式化函数的约定一致）
+ *
+ * @example formatAverage(81)      → "81"
+ * @example formatAverage(78.57)   → "78.6"
+ * @example formatAverage(606)     → "606"
+ * @example formatAverage(null)    → "—"
+ */
+export function formatAverage(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '—'
+  }
+  const rounded = Math.round(value * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+/**
  * 数量格式化（手数）。
  *
  * 规则来自文字版 6.4：「1 手 = 1 币，最小 1 手，大于 1 手允许小数」。

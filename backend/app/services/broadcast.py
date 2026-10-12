@@ -101,6 +101,7 @@ async def broadcast_market(
     event_tag: Optional[str] = None,
     channel_id: int = GLOBAL_CHANNEL_ID,
     channel_ids: Optional[Iterable[int]] = None,
+    averages: Optional[Mapping[str, Any]] = None,
 ) -> int:
     """推送行情（type=tick）。
 
@@ -108,14 +109,27 @@ async def broadcast_market(
     「这一帧受某事件影响」。
 
     :param channel_ids: 指定多个目标频道；None 且 channel_id 为全局 → 广播给所有连接
+    :param averages:    ★ 分数系统改造新增：当前均分/总分（键集与 prices 对齐）。
+        前端用它更新「均分」那一列 —— 考试后分数会变，不随帧下发的话
+        前端永远停在开局值（本轮要修的正是这个）。
+        None 表示不下发该字段（兼容旧调用方与旧测试）。
     :return: 入队成功的连接数
     """
+    payload: Dict[str, Any] = {
+        "prices": {symbol: to_jsonable(price) for symbol, price in prices.items()},
+        "event_tag": event_tag,
+    }
+    # ★ 始终下发该键（传 None 时给空字典而不是省略）——
+    #   省略会让前端要写两套分支（有无该字段）；空字典语义清晰：“本帧没带分数”。
+    payload["averages"] = (
+        {symbol: to_jsonable(value) for symbol, value in averages.items()}
+        if averages is not None
+        else {}
+    )
+
     message = build_message(
         WsMessageType.TICK,
-        {
-            "prices": {symbol: to_jsonable(price) for symbol, price in prices.items()},
-            "event_tag": event_tag,
-        },
+        payload,
         channel_id=channel_id,
         timestamp=ts,
     )

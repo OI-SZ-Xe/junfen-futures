@@ -159,6 +159,14 @@ class ModeCEngine(PriceEngine):
             directions[symbol] = 1 if m >= 0 else -1
 
         self.last_event_directions = directions
+
+        # ★★ 【分数系统改造】分数（均分/总分）与价格用**同一个乘数**（同向，Q2）
+        #   Mode C 的价格仍完全由导演控制（本轮不改价格规则），
+        #   但分数要跟着导演给出的方向/幅度同步变化。
+        #   ⚠️ **只对事件生效**：导演的 set_price / adjust_price / manual_pin
+        #      属于“市场操作”，**不会**改分数 —— 见文件头说明。
+        self._apply_quantity_impact(impacts)
+
         result = self._apply_impact(impacts, event_tag=event_type)
         self.last_event_type = event_type
 

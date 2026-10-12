@@ -56,7 +56,14 @@ from app.core.exceptions import SymbolNotFoundError
 from app.core.redis import RedisKeys, get_redis_client
 from app.core.redis_guard import redis_available_now, run_redis_task
 from app.services.engine.base import clamp_price, now_ms, quantize_price, to_decimal
-from app.services.engine.symbols import SYMBOLS, get_all_symbols, get_initial
+from app.services.engine.symbols import (
+    CLASS_CODES,
+    CLASS_TOTALS,
+    SUBJECT_AVERAGES,
+    SYMBOLS,
+    get_all_symbols,
+    get_initial,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +82,16 @@ __all__ = [
     "clear_price_cache",
     "mirror_snapshot",
     "is_price_known",
+    # ★ 分数（均分 / 总分）镜像 —— 分数系统改造新增
+    "get_average",
+    "get_class_total",
+    "get_quantity",
+    "get_all_averages",
+    "get_all_class_totals",
+    "get_all_quantities",
+    "set_quantities_local",
+    "quantities_mirror_snapshot",
+    "clear_quantities_mirror",
     # 频道价格（Mode B / C）
     "get_channel_price",
     "set_channel_prices_local",
@@ -84,6 +101,8 @@ __all__ = [
     "update_price",
     "update_prices",
     "refresh_from_redis",
+    "refresh_quantities_from_redis",
+    "sync_quantities",
     "publish_tick",
     # K 线
     "append_tick_to_kline",
@@ -143,6 +162,32 @@ _PRICE_MIRROR: Dict[str, Decimal] = {}
 #   否则（没传 / 频道没有该价） → 回退全局价
 #   这样 Mode A 的调用方（不传 channel_id）行为完全不变（向后兼容）。
 _CHANNEL_PRICE_MIRROR: Dict[int, Dict[str, Decimal]] = {}
+
+# ---------------------------------------------------------------------------
+# ★★ 分数（均分 / 总分）镜像 —— 分数系统改造（2026-10-12）
+# ---------------------------------------------------------------------------
+# 为什么分数需要镜像（而不只是活在引擎实例里）：
+#   1) `/api/symbols` 是**公开且无状态**接口（不持有引擎引用），
+#      它要把「当前均分」下发出去，只能读一个进程级快照；
+#   2) 进程重启后引擎要能恢复上次的分数（与价格用同一条路：Redis）。
+#
+# 与价格镜像的关键差异：
+#   · 价格镜像由 tick 每 500ms 覆一遍；分数**只在考试时变**，
+#     因此写 Redis 前会先比一下镜像与当前值，**没变就不写**（见 sync_quantities）。
+#   · 分数的主人是**引擎实例**（PriceEngine.averages / .class_totals）；
+#     镜像只是“引擎状态的对外投影”，引擎才是真源。
+#     ⚠️ 因此**不**提供 set_quantity_local 之类的单点写入接口 ——
+#        能从两个地方改分数，就必然出现两套口径（docs/09 S8）。
+#
+# 只存“已变化”的那些键：镜像里没有的键 → 回退到 symbols.py 的初始值。
+_AVERAGE_MIRROR: Dict[str, Decimal] = {}
+_CLASS_TOTAL_MIRROR: Dict[str, Decimal] = {}
+
+# “已经写进 Redis 的那一份”分数快照（进程级）。
+# ★ 为什么不能拿镜像当“已持久化”的依据：镜像在 sync_quantities 里**先于** Redis
+#   写入被更新，拿它比较永远相等（每次都少写一遍，于是重启后丢分）。
+#   因此用一个独立的快照记录“Redis 里那一份是多少”（见 sync_quantities）。
+_QUANTITY_PERSISTED: Dict[str, Decimal] = {}
 
 # K 线「读-改-写」的串行锁。
 # tick 任务虽是单写入者，但 API/事件任务也可能追加，读改写（LINDEX → LSET/RPUSH）
@@ -334,11 +379,14 @@ def set_prices_local(prices: Mapping[str, Any]) -> Dict[str, Decimal]:
 def clear_price_cache() -> None:
     """清空内存镜像（测试隔离、频道重置用）。
 
-    ⚠️ 同时清空**频道价格镜像**：只清全局而留着频道价，会导致
-    测试之间互相污染（上一个用例设的频道价会在下一个用例里继续生效）。
+    ⚠️ 同时清空**频道价格镜像**与**分数镜像**：只清一部分，
+    会导致测试之间互相污染（上一个用例设的频道价/考过的分数继续生效）。
     """
     _PRICE_MIRROR.clear()
     _CHANNEL_PRICE_MIRROR.clear()
+    _AVERAGE_MIRROR.clear()
+    _CLASS_TOTAL_MIRROR.clear()
+    _QUANTITY_PERSISTED.clear()
 
 
 def mirror_snapshot(channel_id: Optional[int] = None) -> Dict[str, Decimal]:
@@ -350,6 +398,208 @@ def mirror_snapshot(channel_id: Optional[int] = None) -> Dict[str, Decimal]:
     if channel_id is None:
         return dict(_PRICE_MIRROR)
     return get_all_prices(channel_id)
+
+
+# ===========================================================================
+# ★ 分数（均分 / 总分）镜像 —— 分数系统改造（2026-10-12）
+# ===========================================================================
+def set_quantities_local(
+    averages: Optional[Mapping[str, Any]] = None,
+    class_totals: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """把引擎当前的分数同步到内存镜像（同步、无 IO）。
+
+    调用时机：引擎初始化完成后、以及每次 tick 后（见 tasks/tick_task）。
+    ⚠️ 本函数**不写 Redis**（写 Redis 是 async 的 sync_quantities 的事）：
+      拆开的理由是“热路径不该因 Redis 卡住”—— 镜像先更新，
+      即使 Redis 挂了，接口/广播照样能拿到正确分数。
+    """
+    if averages:
+        for symbol, value in averages.items():
+            try:
+                _AVERAGE_MIRROR[symbol] = quantize_price(to_decimal(value))
+            except (ValueError, TypeError):
+                continue
+    if class_totals:
+        for symbol, value in class_totals.items():
+            try:
+                _CLASS_TOTAL_MIRROR[symbol] = quantize_price(to_decimal(value))
+            except (ValueError, TypeError):
+                continue
+
+
+def get_average(symbol: str) -> Decimal:
+    """**科目**当前均分（镜像优先；镜像没有则回退初始均分）。
+
+    ★ 为什么可以回退：镜像只在“引擎跑过至少一轮”后才会被填充。
+      未启动调度器（测试、或 ENABLE_SCHEDULER=false）时镜像为空，
+      此时回退到初始值 → 行为与改造前**逐字一致**。
+    """
+    if symbol in _AVERAGE_MIRROR:
+        return _AVERAGE_MIRROR[symbol]
+    return SUBJECT_AVERAGES.get(symbol, get_initial(symbol))
+
+
+def get_class_total(symbol: str) -> Decimal:
+    """**班级**当前平均总分（镜像优先；否则回退初始总分）。"""
+    if symbol in _CLASS_TOTAL_MIRROR:
+        return _CLASS_TOTAL_MIRROR[symbol]
+    return CLASS_TOTALS.get(symbol, get_initial(symbol))
+
+
+def get_quantity(symbol: str) -> Decimal:
+    """取该品种的当前分数：科目→均分，班级→平均总分。"""
+    if symbol in SUBJECT_AVERAGES:
+        return get_average(symbol)
+    if symbol in CLASS_TOTALS:
+        return get_class_total(symbol)
+    raise SymbolNotFoundError(symbol)
+
+
+def get_all_averages() -> Dict[str, Decimal]:
+    """全部 8 科的当前均分（未变化的用初始值补齐）。"""
+    return {code: get_average(code) for code in SUBJECT_AVERAGES}
+
+
+def get_all_class_totals() -> Dict[str, Decimal]:
+    """全部 3 班的当前平均总分。"""
+    return {code: get_class_total(code) for code in CLASS_TOTALS}
+
+
+def get_all_quantities() -> Dict[str, Decimal]:
+    """全部 11 个品种的当前分数（键集与 get_all_prices() 对齐）。
+
+    ★ 前端就拿它更新「均分」那一列（WS 的 tick 载荷 averages 用的就是这个映射）。
+    """
+    merged: Dict[str, Decimal] = {}
+    merged.update(get_all_averages())
+    merged.update(get_all_class_totals())
+    # 按 SYMBOLS 声明顺序重排：保证与 prices / 前端列表顺序一致
+    return {symbol: merged[symbol] for symbol in get_all_symbols() if symbol in merged}
+
+
+def quantities_mirror_snapshot() -> Dict[str, Decimal]:
+    """分数镜像的浅拷贝（供调试与断言）。只含“已变化”的键。"""
+    merged: Dict[str, Decimal] = dict(_AVERAGE_MIRROR)
+    merged.update(_CLASS_TOTAL_MIRROR)
+    return merged
+
+
+def clear_quantities_mirror() -> None:
+    """清空分数镜像（测试隔离用）。"""
+    _AVERAGE_MIRROR.clear()
+    _CLASS_TOTAL_MIRROR.clear()
+    _QUANTITY_PERSISTED.clear()
+
+
+async def sync_quantities(
+    averages: Optional[Mapping[str, Any]] = None,
+    class_totals: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """把分数同步到内存镜像 + Redis（仅在**发生变化**时才写）。
+
+    :return: 是否真的发出了 Redis 写（False = 没必要写 / Redis 不可用）
+
+    ★ 为什么要“没变就不写”：
+      本函数在 500ms 热路径上被调用（tick 后），而分数**只在考试时才变**。
+      不加判断的话，每秒会往 Redis 写两遍平均分与总分 ——
+      而它们几十秒都不动一下，纯属浪费带宽与连接。
+    """
+    set_quantities_local(averages, class_totals)
+
+    # 只有“本轮传入的值与镜像里的不一致”的那些键才需要落 Redis。
+    # 注意：镜像刚被 set_quantities_local 覆盖，所以这里要拿**传入值**重算 diff。
+    changed: Dict[str, str] = {}
+    # ★ “已落库快照”必须存 **Decimal**（与比较对象同类型）：
+    #   第一版把它和 Redis 载荷（str）混用一个字典 →
+    #   `Decimal("81.0000") != "81.0000"` 永远成立 → **每帧都重写**，
+    #   “没变就不写”静默失效（D2 当场变红，被脚本抓到）。
+    persisted: Dict[str, Decimal] = {}
+    if averages:
+        for symbol, value in averages.items():
+            normalized = quantize_price(to_decimal(value))
+            persisted[symbol] = normalized
+            if _QUANTITY_PERSISTED.get(symbol) != normalized:
+                changed[symbol] = str(normalized)
+    if class_totals:
+        for symbol, value in class_totals.items():
+            normalized = quantize_price(to_decimal(value))
+            persisted[symbol] = normalized
+            if _QUANTITY_PERSISTED.get(symbol) != normalized:
+                changed[symbol] = str(normalized)
+
+    if not changed:
+        return False
+
+    # ★ 分开写两类键（而不是混一个 Hash）：科目均分与班级总分量纲不同，
+    #   混在一起后“键集”就无法自证是 8 科还是 3 班（将来新增品种也没法校验）。
+    avg_items = {
+        symbol: payload
+        for symbol, payload in changed.items()
+        if symbol in SUBJECT_AVERAGES
+    }
+    total_items = {
+        symbol: payload
+        for symbol, payload in changed.items()
+        if symbol in CLASS_TOTALS
+    }
+
+    async def _job() -> None:
+        redis = get_redis_client()
+        pipe = redis.pipeline()
+        if avg_items:
+            pipe.hset(RedisKeys.market_latest_averages(), mapping=avg_items)
+        if total_items:
+            pipe.hset(RedisKeys.market_latest_class_totals(), mapping=total_items)
+        await pipe.execute()
+
+    # 与价格同源：Redis 挂掉时 2s 内返回并熔断，镜像保持已更新（不影响行情与接口）
+    await run_redis_task(_job, label="market.sync_quantities", fallback=None, allow_probe=False)
+    # 只有真的写成功（没过熔断）才推进“已落库”快照；
+    # 否则 Redis 恢复后这批变化就永远不会被重写 —— 重启后会丢分。
+    if redis_available_now():
+        _QUANTITY_PERSISTED.update(persisted)
+        return True
+    return False
+
+
+async def refresh_quantities_from_redis() -> int:
+    """从 Redis 把分数拉回内存镜像（应用启动时调用）。
+
+    :return: 成功刷新的分数个数（两类键合计）
+
+    ★ 不做这一步的后果：进程重启后镜像为空 → 接口与广播都回退到**初始值**，
+      而价格却从 Redis 恢复了 → 出现「价格 7.86、均分 81」这种自相矛盾，
+      而且它不报任何错（属于 docs/09 S2：数据丢了但没人吵）。
+    """
+
+    async def _job() -> Dict[str, Dict[str, str]]:
+        redis = get_redis_client()
+        pipe = redis.pipeline()
+        pipe.hgetall(RedisKeys.market_latest_averages())
+        pipe.hgetall(RedisKeys.market_latest_class_totals())
+        rows = await pipe.execute()
+        return {"averages": rows[0] or {}, "class_totals": rows[1] or {}}
+
+    raw = await run_redis_task(_job, label="market.refresh_quantities", fallback=None)
+    if raw is None:
+        return 0
+
+    refreshed = 0
+    for key, mirror in (("averages", _AVERAGE_MIRROR), ("class_totals", _CLASS_TOTAL_MIRROR)):
+        for symbol, value in (raw.get(key) or {}).items():
+            if symbol not in SYMBOLS:
+                continue
+            try:
+                parsed = _normalize_price(value)
+            except (ValueError, ArithmeticError):
+                continue
+            if parsed <= 0:
+                continue
+            mirror[symbol] = parsed
+            _QUANTITY_PERSISTED[symbol] = parsed
+            refreshed += 1
+    return refreshed
 
 
 # ===========================================================================
