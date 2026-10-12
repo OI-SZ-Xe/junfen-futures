@@ -997,9 +997,16 @@ class TestLiquidation:
         assert result.closed[0].reason == "liquidated"
         assert len(result.closed) == 1, "平掉 MAT 后应已恢复，不再平 PHY"
         assert result.remaining_count == 1
-        # 平仓后：18368.45 − 20000 − 79.2（平仓手续费）+ 81000（解冻保证金）= 79289.25
-        assert result.balance_after == Decimal("79289.25")
-        assert result.total_fee == Decimal("79.20"), "强平手续费要带出来（弹窗显示净盈亏用）"
+        # 平仓后：18368.45 − 20000 − 79.00（平仓手续费）+ 81000（解冻保证金）= 79289.45
+        #
+        # ⚠️ 本行修正（两处都是**数值过时**，不是行为变了）：
+        #   · 触发价从 7.92 改成 7.90 后，**平仓手续费也跟着变**：
+        #     7.90 × 100000 × 0.0001 = **79.00**（旧预期用的是 7.92 的 79.20）。
+        #   · 旧预期 79289.25 正是用 79.20 算出来的 → 差 0.20。
+        #   余额本身是对的（日志：平仓后余额=79289.4500）。
+        assert result.balance_after == Decimal("79289.45")
+        # `total_fee` 是**平仓侧**手续费（开仓费单独放在 total_open_fee，见 A140）
+        assert result.total_fee == Decimal("79.00"), "强平手续费要带出来（弹窗显示净盈亏用）"
 
     async def test_stops_when_recovered(self, session, user):
         """恢复即停：强平后保证金率应回到安全区。"""

@@ -57,15 +57,52 @@ const loanStore = useLoanStore()
 const userStore = useUserStore()
 
 // ===========================================================================
-// 字号映射（一处定义，模板里只用变量，避免满屏 magic number）
-// ===========================================================================
+// 字号与控件尺寸映射（一处定义，模板里只用变量，避免满屏 magic number）
+// =========================================================================
 const isLarge = computed(() => props.size === 'lg')
-/** 关键数字（可借额度 / 欠款） */
-const bigNumber = computed(() => (isLarge.value ? 'text-[28px]' : 'text-[24px]'))
-/** 次级数字（利息 / 应还） */
-const midNumber = computed(() => (isLarge.value ? 'text-[20px]' : 'text-[18px]'))
+
+/**
+ * 关键数字（可借额度 / 当前欠款）。
+ *
+ * ★★ 手机端一律 ≥28px（本轮需求）
+ *   实现方式：md 档在**窄屏下**升到 28px（`mobile:` 变体）。
+ *   为什么不直接把 md 改成 28px：md 档还用于**桌面**的其它窄容器，
+ *   文字放大会导致数字被截断（等宽字体下 200,000.00 需要约 150px）。
+ *   ⚠️ 桌面端（≥1024px）字号**完全不变** —— `mobile:` 是 max-width 变体。
+ */
+const bigNumber = computed(() =>
+  isLarge.value ? 'text-[28px]' : 'text-[24px] mobile:text-[28px]',
+)
+
+/** 次级数字（利息 / 应还）—— 手机端抬到 20px 保证可读 */
+const midNumber = computed(() =>
+  isLarge.value ? 'text-[20px]' : 'text-[18px] mobile:text-[20px]',
+)
+
 /** 卡片内边距 */
 const cardPadding = computed(() => (isLarge.value ? 'p-5' : 'p-4'))
+
+/**
+ * 输入框高度。
+ *
+ * ★★ 手机端必须 ≥48px（本轮需求）
+ *   这不只是“好点”的问题：**iOS Safari 对字号 < 16px 的输入框会在聚焦时自动放大页面**，
+ *   而放大后布局错位、需要手动缩回。48px 高度 + 16px 字号两者都要。
+ * ⚠️ 桌面端保持 h-11（44px）不变，否则弹窗在 560px 宽下会被无谓拉高。
+ */
+const inputHeight = 'h-11 mobile:h-12'
+
+/**
+ * 主按钮高度。
+ *
+ * ★★ 手机端 ≥56px（本轮需求，比 Apple HIG 的 44px 下限更宽裕）
+ *   借款/还款是**不可逆的资金操作**，误触代价高，因此给更大的触摸面积。
+ * ⚠️ 桌面端保持 h-11 不变。
+ */
+const buttonHeight = 'h-11 mobile:h-14'
+
+/** 主按钮最小宽度与字号（手机端加宽，避免“两个字被挤成一行高”） */
+const buttonWidth = 'min-w-[104px] mobile:min-w-[120px] mobile:text-[16px]'
 
 // ===========================================================================
 // 表单状态
@@ -392,6 +429,7 @@ watch(
         <div
           class="num-mono mt-0.5"
           :class="[bigNumber, available > 0 ? 'text-text-primary' : 'text-text-disabled']"
+          data-testid="loan-available"
         >
           {{ formatMoney(available) }}
         </div>
@@ -407,6 +445,7 @@ watch(
         <div
           class="num-mono mt-0.5"
           :class="[bigNumber, loanStore.totalDebt > 0 ? 'text-danger' : 'text-text-disabled']"
+          data-testid="loan-debt"
         >
           {{ loanStore.hasLoan ? money(loanStore.totalDebt) : '0.00' }}
         </div>
@@ -420,6 +459,7 @@ watch(
         <div
           class="num-mono mt-0.5"
           :class="[midNumber, loanStore.accruedInterest > 0 ? 'text-warning' : 'text-text-disabled']"
+          data-testid="loan-interest"
         >
           {{ loanStore.hasLoan ? money(loanStore.accruedInterest) : '—' }}
         </div>
@@ -498,17 +538,20 @@ watch(
           min="0"
           step="1000"
           inputmode="decimal"
-          class="num-mono h-11 min-w-0 flex-1 rounded-btn border bg-bg-primary px-3 text-[16px] text-text-primary outline-none focus:border-accent"
-          :class="borrowHint ? 'border-danger' : 'border-border'"
+          class="num-mono min-w-0 flex-1 rounded-btn border bg-bg-primary px-3 text-[16px] text-text-primary outline-none focus:border-accent"
+          :class="[inputHeight, borrowHint ? 'border-danger' : 'border-border']"
           placeholder="0"
           :disabled="loanStore.submitting"
+          data-testid="loan-borrow-input"
         />
-        <!-- 按钮加宽：等宽+最小 44px 高（触摸友好），不再挤成一小块 -->
+        <!-- 按钮加宽：等宽 + 最小 44px 高（触摸友好）→ 手机端抬到 56px（本轮需求） -->
         <button
           type="button"
-          class="h-11 min-w-[104px] shrink-0 rounded-btn px-5 text-[15px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+          class="shrink-0 rounded-btn px-5 text-[15px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+          :class="[buttonHeight, buttonWidth]"
           style="background-color: var(--color-up)"
           :disabled="loanStore.submitting || borrowDisabled"
+          data-testid="loan-borrow-btn"
           @click="handleBorrow"
         >
           {{ loanStore.submitting ? '处理中…' : '借款' }}
@@ -555,16 +598,19 @@ watch(
           min="0"
           step="1000"
           inputmode="decimal"
-          class="num-mono h-11 min-w-0 flex-1 rounded-btn border bg-bg-primary px-3 text-[16px] text-text-primary outline-none focus:border-accent"
-          :class="repayHint ? 'border-danger' : 'border-border'"
+          class="num-mono min-w-0 flex-1 rounded-btn border bg-bg-primary px-3 text-[16px] text-text-primary outline-none focus:border-accent"
+          :class="[inputHeight, repayHint ? 'border-danger' : 'border-border']"
           placeholder="0"
           :disabled="loanStore.submitting"
+          data-testid="loan-repay-input"
         />
         <button
           type="button"
-          class="h-11 min-w-[104px] shrink-0 rounded-btn px-5 text-[15px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+          class="shrink-0 rounded-btn px-5 text-[15px] font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+          :class="[buttonHeight, buttonWidth]"
           style="background-color: var(--color-down)"
           :disabled="loanStore.submitting"
+          data-testid="loan-repay-btn"
           @click="handleRepay"
         >
           {{ loanStore.submitting ? '处理中…' : '还款' }}

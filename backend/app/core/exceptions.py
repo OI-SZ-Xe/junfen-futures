@@ -344,6 +344,7 @@ class LiquidationImminentError(AppException):
         max_quantity: Optional[float] = None,
         used_ratio: Optional[float] = None,
         leverage: Optional[int] = None,
+        channel_id: Optional[int] = None,
     ) -> None:
         """
         :param margin_ratio_after: 开仓后的预估保证金率（**风控口径**，保留向后兼容）
@@ -352,6 +353,20 @@ class LiquidationImminentError(AppException):
         :param used_ratio:         本单占用“下单前可用资金”的比例（= 金额+手续费 ÷ 可用资金）
                                    —— 新文案的主线数字；旧前端不认识它也不会出问题
         :param leverage:           归一化后的有效杠杆（0 → 1），供前端展示与诊断
+        :param channel_id:         ★★ 钱包域（None = Mode A；数字 = 该频道）。
+
+        ★★ `channel_id` 为什么必需（这是一个真实缺陷的修复）：
+           `services/trade.py` 在预检拦下订单时会传 `channel_id=`，
+           而本类此前**没有这个参数** —— 于是每次“拦住一笔危险的限价单/市价单”
+           都会在构造异常时抛 `TypeError: __init__() got an unexpected keyword
+           argument 'channel_id'`。
+           后果非常隐蔽：
+             · 本该返回 **400 + LIQUIDATION_IMMINENT**（前端据此显示“风险极高”文案）
+             · 实际返回 **500 内部错误**（前端只能显示“服务器错误”）
+           而**只有真正触发预检的那一类订单**才会走到这里 ——
+           恰恰是“最需要给玩家一个明确解释”的那一种。
+           （本项由 `tests/test_trade.py::TestLiquidationImminentGuard` 与
+             `tests/test_maintenance_margin_tiers.py` 发现。）
         """
         super().__init__(
             message,
@@ -361,6 +376,8 @@ class LiquidationImminentError(AppException):
                 "max_quantity": max_quantity,
                 "used_ratio": used_ratio,
                 "leverage": leverage,
+                # 多个频道并行时，排查能看出是哪一次请求被拦（与强平日志同一口径）
+                "channel_id": channel_id,
             },
         )
 

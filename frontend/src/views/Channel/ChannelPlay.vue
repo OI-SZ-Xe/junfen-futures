@@ -65,6 +65,10 @@ import AppDrawer from '@/components/common/AppDrawer.vue'
 import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
 import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
+// ★ 手机端专用组件（P1-2）：与交易大厅用**同一套**，两页交互保持一致。
+//   ⚠️ PC 的 OrderPanel / PositionList **仍然保留**（桌面分支继续用它们）。
+import MobileOrderPanel from '@/components/Mobile/MobileOrderPanel.vue'
+import MobilePositionList from '@/components/Mobile/MobilePositionList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
 import PositionList from '@/components/Position/PositionList.vue'
 // ★ 不再导入 LoanForm（D1：频道内不支持贷款，本页不渲染贷款抽屉）
@@ -132,8 +136,24 @@ const { isMobile, isDesktop } = useMobileLayout((nowMobile) => {
   if (!nowMobile) mobilePane.value = null
 })
 
-/** 手机端当前打开的抽屉（null = 正在看图） */
+/**
+ * 手机端当前打开的抽屉（null = 正在看图）。
+ *
+ * ⚠️ 排行榜**不在**这个联合类型里：它是**额外**的弹层（不由底部导航驱动），
+ *    且它可以与其它抽屉共存（看图时用），因此单独一个布尔。
+ */
 const mobilePane = ref<MobilePane | null>(null)
+
+/**
+ * 手机端「频道排行」抽屉的开关。
+ *
+ * ★ 为什么排行榜在手机上改成抽屉（本轮 P1-2 需求）：
+ *   原先底部常驻一个 104px 高的列表，在 375×667 的屏幕上它占掉了约 16% 的高度 ——
+ *   而手机端主体是 K 线图（看盘是高频、看榜是低频）。
+ *   改成抽屉后：需要时点一下就有，不要时把屏幕还给 K 线。
+ *   ⚠️ 桌面端**保持底部常驻**不变（宽度充足，常驻反而方便对照行情）。
+ */
+const mobileBoardOpen = ref(false)
 
 /** 底部导航点击（与 Home.vue 同一逻辑，保持两页交互一致） */
 function onMobileNav(pane: MobilePane): void {
@@ -149,6 +169,30 @@ function onMobileSelect(code: string): void {
   selectSymbol(code)
   mobilePane.value = null
 }
+
+/**
+ * 手机端是否**因为断线而不可下单**。
+ *
+ * ★★ 手机端把「行情中断遮罩」换成**提示条**（本轮 P1-2 需求），
+ *    但“不要在过期价格上做决策”这条安全语义必须保住 ——
+ *    因此同时**禁用下单入口**（底部导航的「下单」变灰，并给出原因）。
+ *    两者加起来 = 桌面遮罩的保护力度，但对小屏友好得多
+ *    （遮罩会盖住整屏，玩家连排行榜都看不了）。
+ */
+const haltedByInterruption = computed(() => channelStore.showInterruptionMask)
+
+/** 手机端下单被拦截的原因（先看断线，再看角色/状态） */
+const mobileOrderBlockedReason = computed<string | null>(() => {
+  if (haltedByInterruption.value) {
+    return `${channelStore.interruptionText}\n\n连不上行情时不应基于过期价格下单。`
+  }
+  return tradeBlockedReason.value
+})
+
+/** 手机端是否允许下单（同时驱动底部导航的置灰与抽屉内容） */
+const mobileCanTrade = computed(
+  () => canTradeNow.value && !haltedByInterruption.value,
+)
 
 // ===========================================================================
 // 派生
@@ -196,6 +240,28 @@ const statusBadge = computed(() => {
 const modeLabel = computed(() =>
   channel.value ? (CHANNEL_MODE_LABELS[channel.value.mode] ?? channel.value.mode) : '',
 )
+
+/**
+ * 状态**圆点**的底色（手机端信息条用）。
+ *
+ * ★★ 为什么用圆点而不是只写文字：
+ *   手机上「频道到底在不在跑」是**最需要一眼确认**的事（不在跑就不能下单）。
+ *   一个带颜色的点比两三个汉字更快被扫到，而且占宽不到 12px。
+ * ★ 颜色复用 `statusBadge` 的**同一套令牌**（同一 switch 顺序）——
+ *   否则会出现“点一个颜色、字另一个颜色”这种自相矛盾的提示。
+ */
+const statusDotClass = computed(() => {
+  switch (channel.value?.status) {
+    case 'running':
+      return 'bg-up'
+    case 'paused':
+      return 'bg-warning'
+    case 'ended':
+      return 'bg-text-disabled'
+    default:
+      return 'bg-accent'
+  }
+})
 
 /** 是否可以交易：频道 running + 我的角色是 trader */
 // （不再单独导出一个 canTrade 常量给模板用 —— 模板只需要“不能交易时的原因”，
@@ -403,7 +469,108 @@ function reconnect(): void {
 
     <!-- ================= 频道信息条 ================= -->
     <template v-else>
+      <!-- ---------- 手机端信息条（本轮 P1-2） ---------- -->
+      <!--
+        ★ 与桌面信息条分开：手机上横向只有 375px，
+          桌面那 6 个徽标（模式/状态/角色/在线/余额/两个按钮）会折成三四行，
+          把 K 线挤到只剩半屏。手机只保留「状态圆点 + 频道名 + 余额 + 排行入口」。
+        ★ 离开频道与刷新移到「菜单/抽屉」里？→ 不，它们留在抽屉里太深了：
+          「离开频道」是逃生口（需要时找不到会很恼火），因此它在手机上也常驻
+          ——但只用一个图标，不占文字宽度。
+      -->
       <header
+        v-if="isMobile"
+        class="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-secondary px-3 py-2"
+        data-testid="channel-mobile-header"
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <!-- 状态圆点：颜色令牌与桌面徽标同一套（见 statusDotClass 的说明） -->
+          <span
+            class="h-2.5 w-2.5 shrink-0 rounded-full"
+            :class="statusDotClass"
+            :title="statusBadge.text"
+            data-testid="channel-status-dot"
+          />
+          <span class="truncate-1 text-title-sm text-text-primary">
+            {{ channel?.name ?? '频道' }}
+          </span>
+          <span class="shrink-0 rounded-tag border px-1.5 py-0.5 text-[10px]" :class="statusBadge.cls">
+            {{ statusBadge.text }}
+          </span>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-2">
+          <span class="text-[10px] text-text-secondary">余额</span>
+          <span
+            class="num-mono text-num-sm"
+            :class="hasChannelBalance && channelBalance < 0 ? 'text-danger' : 'text-text-primary'"
+            :title="initialFund !== null ? `本场初始资金 ${formatMoney(initialFund)}` : undefined"
+            data-testid="channel-mobile-balance"
+          >
+            {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
+          </span>
+
+          <!-- 排行榜入口（改为抽屉，见 mobileBoardOpen 的说明） -->
+          <button
+            type="button"
+            class="flex h-touch w-touch shrink-0 items-center justify-center rounded-btn border border-border text-title-sm transition-colors active:bg-bg-tertiary"
+            title="频道排行"
+            data-testid="channel-board-button"
+            @click="mobileBoardOpen = true"
+          >
+            🏆
+          </button>
+
+          <!-- 离开频道：逃生口，必须常驻可见（见上方说明） -->
+          <button
+            type="button"
+            class="flex h-touch w-touch shrink-0 items-center justify-center rounded-btn border border-danger/50 text-title-sm text-danger transition-colors active:bg-danger/10"
+            title="离开频道"
+            data-testid="channel-leave-button"
+            @click="handleLeave"
+          >
+            🚪
+          </button>
+        </div>
+      </header>
+
+      <!-- ---------- 手机端：断线提示条（本轮 P1-2） ---------- -->
+      <!--
+        ★★ 为什么手机端不用全屏遮罩：
+          遮罩会盖住整屏（375×667 下尤其粗暴）—— 玩家连排行榜、频道信息都看不到，
+          而且它盖住了底部导航，连“离开频道”都要靠遮罩上那个按钮。
+          换成顶部提示条后：信息仍然可见，但**下单入口被禁用** ——
+          “不要在过期价格上做决策”这条安全语义完整保留（见 mobileCanTrade）。
+        ⚠️ 桌面端**仍用原遮罩**（宽屏下它不会把关键信息挤没，且更醒目）。
+      -->
+      <div
+        v-if="isMobile && haltedByInterruption"
+        class="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger/10 px-3 py-1.5 text-[11px] text-danger"
+        role="alert"
+        data-testid="channel-interruption-banner"
+      >
+        <span class="min-w-0 flex-1 truncate-1">📵 {{ channelStore.interruptionText }}</span>
+        <span class="shrink-0 text-danger/80">已暂停下单</span>
+        <button
+          type="button"
+          class="shrink-0 rounded-btn border border-danger/40 px-2 py-0.5"
+          @click="reconnect"
+        >
+          重连
+        </button>
+      </div>
+
+      <!--
+        ★★ 这里用 `v-if="!isMobile"` 而**不是** `v-else`（这是一个真实陷阱）：
+          中间隔着一条「手机端断线提示条」（它自己也是一个 v-if）。
+          Vue 的 `v-else` 必须**紧跟**在 v-if/v-else-if 之后 ——
+          写 v-else 会把它挂到**提示条**上，语义变成
+          “不是（手机且断线）” → 手机端未断线时也会渲染出桌面信息条
+          （而手机信息条同时也在渲染 → 一个屏幕两个头部）。
+          显式写 `!isMobile` 就没有任何依赖相邻性的隐患。
+      -->
+      <header
+        v-if="!isMobile"
         class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-secondary px-3 py-1.5"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -570,13 +737,14 @@ function reconnect(): void {
           且只占 104px（可滚动），性价比比藏进抽屉高。
       -->
       <div v-if="isMobile" class="flex min-h-0 flex-1 flex-col">
-        <div class="min-h-0 flex-1">
+        <div class="min-h-0 flex-1" data-testid="channel-mobile-kline">
           <KLineChart :key="selectedSymbol" :symbol="selectedSymbol" />
         </div>
 
         <!-- 常驻精简摘要（手机上横向空间紧张，只放最关键的两个数） -->
         <div
           class="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bg-secondary px-3 py-1.5"
+          data-testid="channel-mobile-summary"
         >
           <div class="flex min-w-0 items-baseline gap-1.5">
             <span class="shrink-0 text-[10px] text-text-secondary">余额</span>
@@ -610,7 +778,11 @@ function reconnect(): void {
         ★ 上榜资格沿用全局规则：**导演与匿名玩家不上榜** ——
           因此这里要能解释“我明明在名单里却看不到自己”（见下方空态文案）。
       -->
-      <footer class="shrink-0 border-t border-border bg-bg-secondary">
+      <footer
+        v-if="isDesktop"
+        class="shrink-0 border-t border-border bg-bg-secondary"
+        data-testid="channel-board-footer"
+      >
         <div class="flex h-7 items-center justify-between px-3">
           <h3 class="text-title-sm text-text-primary">
             频道排行
@@ -673,26 +845,94 @@ function reconnect(): void {
         height="auto"
         @update:model-value="(open) => { if (!open && mobilePane === 'order') mobilePane = null }"
       >
-        <!-- ★ `:channel-id` 必传（同桌面端，见那里的长说明） -->
-        <OrderPanel
+        <!--
+          ★★ 手机端用 MobileOrderPanel（大控件 + 底部常驻主按钮），
+             而不是 PC 的 OrderPanel（320px 窄栏、小字号）——
+             与交易大厅的手机端保持一致（两页交互一致是本项目的硬要求）。
+          ⚠️ `:channel-id` 必传（同桌面端，见那里的长说明）。
+             漏传 → 订单落到大厅钱包，两套账对不上且**不报错**。
+        -->
+        <MobileOrderPanel
+          v-if="mobileCanTrade"
           :default-symbol="selectedSymbol"
           :channel-id="channelId"
-          class="block"
           @update:symbol="selectedSymbol = $event"
           @ordered="onMobileOrdered"
         />
+
+        <!--
+          不能交易时（观察者 / 频道未开始 / 断线）**不渲染表单**，只给原因。
+          ★ 为什么不渲染表单：看着价格去填单、点下去才被拒，是最差的体验；
+            而且填了一半的表单会让人以为“也许再试一次就行”。
+        -->
+        <div
+          v-else
+          class="flex flex-col items-center justify-center gap-2 px-6 py-10 text-center"
+          data-testid="channel-order-blocked"
+        >
+          <span class="text-2xl">🚫</span>
+          <p class="pre-line-message text-caption leading-relaxed text-text-secondary">
+            {{ mobileOrderBlockedReason ?? '当前不可下单' }}
+          </p>
+        </div>
       </AppDrawer>
 
       <!-- 抽屉：持仓 -->
       <AppDrawer
         :model-value="mobilePane === 'positions'"
-        title="持仓"
-        height="70vh"
+        title="持仓与账目"
+        height="80vh"
         @update:model-value="(open) => { if (!open && mobilePane === 'positions') mobilePane = null }"
       >
-        <div class="h-[60vh]">
-          <!-- ★ 传频道域（同桌面端） -->
-          <PositionList :channel-id="channelId" />
+        <!-- ★ 手机端用卡片流（与交易大厅一致），并传频道域 -->
+        <MobilePositionList :channel-id="channelId" />
+      </AppDrawer>
+
+      <!--
+        ============ 抽屉：频道排行（本轮 P1-2 新增） ============
+        ★ 手机端把底部常驻榜改成抽屉：375×667 下那个 104px 的列表占掉约 16% 高度，
+          而手机主体是 K 线（看盘高频、看榜低频）。
+        ⚠️ 列表内容与桌面端**完全同一份数据与同一套渲染**（都用 channelBoard），
+          只是容器不同 —— 不做第二份实现。
+      -->
+      <AppDrawer
+        :model-value="mobileBoardOpen"
+        title="频道排行"
+        height="70vh"
+        @update:model-value="(open) => { mobileBoardOpen = open }"
+      >
+        <div data-testid="channel-board-drawer">
+          <p class="px-3 py-2 text-[11px] text-text-disabled">
+            按**频道钱包余额**排序 · 导演与匿名玩家不上榜
+          </p>
+          <ul class="border-t border-border/60">
+            <li
+              v-if="channelBoard.length === 0"
+              class="px-3 py-3 text-[12px] text-text-disabled"
+            >
+              {{ boardLoading ? '正在加载排行…' : '暂无排行数据（导演与匿名玩家不上榜）' }}
+            </li>
+            <li
+              v-for="entry in channelBoard"
+              :key="entry.user_id"
+              class="flex items-center gap-3 border-b border-border/40 px-3 py-2.5 text-[13px]"
+              :class="entry.is_me ? 'bg-accent/[0.08]' : ''"
+            >
+              <span class="num-mono w-7 shrink-0 text-text-secondary">{{ entry.rank }}</span>
+              <span class="min-w-0 flex-1 truncate-1" :class="entry.is_me ? 'text-accent' : 'text-text-primary'">
+                {{ entry.display_name }}
+              </span>
+              <span class="num-mono shrink-0 text-text-primary">{{ formatCompact(entry.value) }}</span>
+            </li>
+          </ul>
+          <div class="p-3">
+            <router-link
+              :to="{ name: 'channel-leaderboard', params: { id: String(channelId) } }"
+              class="flex min-h-touch items-center justify-center rounded-btn border border-accent/50 text-caption text-accent"
+            >
+              查看完整排行 →
+            </router-link>
+          </div>
         </div>
       </AppDrawer>
 
@@ -707,22 +947,28 @@ function reconnect(): void {
       <!-- 底部导航（hide-loan：频道内没有贷款这个 Tab） -->
       <MobileBottomNav
         :open-pane="mobilePane"
-        :order-disabled="!canTradeNow"
-        :order-disabled-reason="tradeBlockedReason ?? '当前不可下单'"
+        :order-disabled="!mobileCanTrade"
+        :order-disabled-reason="mobileOrderBlockedReason ?? '当前不可下单'"
         hide-loan
         @select="onMobileNav"
       />
     </template>
 
-    <!-- ================= 行情中断遮罩 ================= -->
+    <!-- ================= 行情中断遮罩（**仅桌面**） ================= -->
     <!--
       需求明确要求「断线时显示行情中断遮罩」。
       覆盖整页（含行情/图表/下单）而不是只挡图表：
       连不上行情时，**任何**基于价格的决策都不该做 ——
       包括看着「上一个价格」去下单。
+
+      ★★ 手机端改用**顶部提示条 + 禁用下单**（本轮 P1-2）：
+        全屏遮罩在 375×667 上会盖住频道信息与排行榜，连“离开频道”都只能靠
+        遮罩上那个按钮（而底部导航也被盖住）。提示条方案下：
+          信息仍可见 + 下单入口被禁用（mobileCanTrade）——
+          “不在过期价格上做决策”的保护力度**没有降低**。
     -->
     <div
-      v-if="channelStore.showInterruptionMask && !initializing && !loadFailed"
+      v-if="channelStore.showInterruptionMask && !initializing && !loadFailed && isDesktop"
       class="absolute inset-0 z-[1000] flex flex-col items-center justify-center gap-3 bg-bg-primary/85 backdrop-blur-sm"
       role="alert"
     >

@@ -24,10 +24,24 @@
        用 overflow:hidden 而不是 position:fixed —— 后者会让页面滚回顶部。
        ⚠️ 必须**保存并恢复**原来的值，否则会把其它地方设的样式冲掉。
     3) **ESC 关闭**：键盘用户的基本预期；只在打开时挂监听、关闭时移除。
+
+  ★★ 手机端改为**真正的底部 Sheet**（本轮需求）
+     旧实现：手机上是 `items-end` 的贴底 div —— 看上去像底部弹层，但它**没有把手**、
+     不能拖动关闭，本质仍是一个“贴底的居中弹窗”。
+     现在：手机端直接复用 `AppDrawer`（项目已有的底部抽屉原语）——
+       · 带把手且支持**向下拖动关闭**（带速度/位移双阈值判定）；
+       · 处理了 `env(safe-area-inset-bottom)`（iPhone 的虚拟 Home 条）；
+       · 与行情/下单/持仓/贷款 Tab 的弹层**完全同一套手感**。
+     ⚠️ 桌面端（≥1024px）**一行没改**：仍是居中大卡片（`sm:items-center`）。
+     两边用 `v-if` 切换而不是 CSS 隐藏 —— 否则两套弹窗会**同时挂载**
+     （两份 LoanForm、两个滚动锁定、两个 ESC 监听）。
 -->
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
+
+import AppDrawer from '@/components/common/AppDrawer.vue'
+import { useMobileLayout } from '@/composables/useMobileLayout'
 
 import LoanForm from './LoanForm.vue'
 
@@ -50,6 +64,9 @@ const emit = defineEmits<{
 function close(): void {
   emit('update:modelValue', false)
 }
+
+/** 是否手机端（< 1024px）—— 决定用底部 Sheet 还是居中大卡片 */
+const { isMobile } = useMobileLayout()
 
 /** 表单操作成功后的回调（借到钱/还完钱不自动关：玩家常要接着做下一步） */
 const lastAction = ref<'borrow' | 'repay' | null>(null)
@@ -93,6 +110,9 @@ function unbindEsc(): void {
 watch(
   () => props.modelValue,
   (open) => {
+    // ★★ 手机端不自己做滚动锁定/ESC —— 那些由 AppDrawer 负责。
+    //   两边都做会出现「先关 A 再关 B」的恢复顺序问题（body overflow 被提前恢复）。
+    if (isMobile.value) return
     if (open) {
       lockScroll()
       bindEsc()
@@ -104,6 +124,17 @@ watch(
   { immediate: true },
 )
 
+/** 跨越断点时的收尾：从桌面切到手机时要**交还**滚动锁定与 ESC（交给 AppDrawer） */
+watch(isMobile, (nowMobile) => {
+  if (nowMobile) {
+    unlockScroll()
+    unbindEsc()
+  } else if (props.modelValue) {
+    lockScroll()
+    bindEsc()
+  }
+})
+
 /** 组件卸载务必恢复（否则整个页面再也滚不动） */
 onBeforeUnmount(() => {
   unlockScroll()
@@ -112,7 +143,32 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Teleport to="body">
+  <!--
+    ★★ 两套容器用 v-if 切换（不用 CSS 隐藏）：
+       否则桌面卡片与手机 Sheet 会**同时挂载** ——
+       两份 LoanForm（两份输入状态）、两个滚动锁定、两个 ESC 监听，
+       而且“哪个在屏幕上”会变得很难判断。
+  -->
+
+  <!-- ============ 手机端：底部 Sheet（复用 AppDrawer） ============ -->
+  <AppDrawer
+    v-if="isMobile"
+    :model-value="modelValue"
+    :title="title"
+    height="auto"
+    @update:model-value="emit('update:modelValue', $event)"
+  >
+    <div data-testid="loan-sheet">
+      <!--
+        ⚠️ 不把 `done` 转成自动关闭：借到钱之后玩家多半还要按「全部还清」规划，
+           还款之后也可能想再借。自动关掉会强迫他再点一次打开。
+      -->
+      <LoanForm size="lg" @done="onDone" />
+    </div>
+  </AppDrawer>
+
+  <!-- ============ 桌面端：居中大卡片（未改） ============ -->
+  <Teleport v-else to="body">
     <div
       v-if="modelValue"
       class="fixed inset-0 z-[950] flex items-end justify-center sm:items-center"

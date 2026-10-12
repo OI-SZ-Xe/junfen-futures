@@ -1271,7 +1271,12 @@ class TestOtherTasksDegraded:
 
         assert stats.ran_class is True
         assert stats.results == []
-        assert "class" in stats.db_skipped
+        # ⚠️ 键名自「频道资金独立」改造起带上了域：
+        #   同一个 tick 里会分别跑【大厅 + N 个频道】的班级/体育分红，
+        #   旧键名 'class'/'pe' 无法区分是哪一场，日志与 db_skipped 都会含混。
+        #   现在的格式是 `dividend.<scope>.<modeA|频道ID>`。
+        #   （断言意图不变：**这类工作确实被跳过并且有记录**。）
+        assert "dividend.class.modeA" in stats.db_skipped
         assert stats.errors == [], f"降级不应记为错误：{stats.errors}"
 
     async def test_loan_task_records_skipped(self, cfg, monkeypatch):
@@ -1305,5 +1310,5 @@ class TestOtherTasksDegraded:
         stats = await dividend_task.run_dividend_task()
 
         assert probes == []
-        assert "class" in stats.db_skipped
+        assert "dividend.class.modeA" in stats.db_skipped  # 键名带域，同上
         assert stats.errors == []

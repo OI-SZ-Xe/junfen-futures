@@ -24,7 +24,13 @@
     "test:channel": "node scripts/run-test-channel-reentry.mjs",
     "test:channel-wallet": "node scripts/run-test-channel-wallet.mjs",
     "test:mobile-p0": "node scripts/run-test-mobile-p0.mjs",
-    "test:ui": "npm run test:loan && npm run test:kline && npm run test:tour && npm run test:channel && npm run test:channel-wallet && npm run test:mobile-p0"
+    "test:mobile-p1": "node scripts/run-test-mobile-p1.mjs",
+    "test:mobile-p1-2": "node scripts/run-test-mobile-p1-2.mjs",
+    "test:ui": "npm run test:loan && npm run test:kline && npm run test:tour && npm run test:channel && npm run test:channel-wallet && npm run test:mobile-p0 && npm run test:mobile-p1 && npm run test:mobile-p1-2",
+    "check:all": "npm run check:css && npm run check:pct && npm run check:pct:self && npm run check:number-input",
+    "test:all": "npm run test:ws && npm run test:ui",
+    "verify:all": "node scripts/run-all-tests.mjs",
+    "verify:fast": "node scripts/run-all-tests.mjs --fast"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

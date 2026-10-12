@@ -61,7 +61,20 @@ import LoanPanel from '@/components/Loan/LoanPanel.vue'
 import { useAdminStore, useChannelStore, usePositionStore, useUserStore } from '@/stores'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 import { formatCompact } from '@/utils/format'
-import { CHANNEL_SWITCH_QUERY, CHANNEL_SWITCH_QUERY_ON } from '@/utils/constants'
+// ★★ 导航项的**单一真源**（本轮从本文件抽到 utils/navItems.ts）：
+//   手机端的 ☰ 菜单（MobileMenuSheet）消费同一份，两边不会再漂移。
+//   ⚠️ 渲染结果逐字不变（标签/图标/顺序/高亮/权限条件全部保持）—— 有测试守住这一点。
+import {
+  ACCOUNT_NAV_ITEMS,
+  CHANNEL_SWITCH_ITEM,
+  DIRECTOR_NAV_ITEMS,
+  HELP_NAV_ITEMS,
+  MAIN_NAV_ITEMS,
+  SUPER_DIRECTOR_NAV_ITEMS,
+  buildChannelNavItem,
+  isNavItemActive,
+  type NavItem,
+} from '@/utils/navItems'
 
 const route = useRoute()
 const userStore = useUserStore()
@@ -75,141 +88,42 @@ const COLLAPSE_KEY = 'sidebar:collapsed'
 /** 是否收起（只显示图标） */
 const collapsed = ref(false)
 
-/** 导航项 */
-interface NavItem {
-  name: string
-  label: string
-  icon: string
-  /**
-   * 用于判定高亮的路径前缀。
-   * 空字符串 = **不高亮**（用于「入口类」项，如「加入其它频道」——
-   * 它不该在停留于本页时说自己“是当前页面”）。
-   */
-  match: string
-  /** 路由参数（如 channel-play 需要 id） */
-  params?: Record<string, string>
-  /** 查询参数（如「加入其它频道」需要 ?switch=1） */
-  query?: Record<string, string>
-  /** 次要信息（如频道名），显示在标签右侧 */
-  badge?: string
-}
+// ★ NavItem 类型已抽到 utils/navItems.ts（与手机端菜单共用同一形状）——
+//   这里不再本地声明，否则会与 import 的 `type NavItem` 冲突（TS 会报重名）。
 
-/**
- * 频道导航项（动态）。
- *
- * ★ 两种情况必须分开（见文件头说明）：
- *   在频道内 → 「返回当前频道」，指向 channel-play（并把频道名当作 badge）
- *   不在频道 → 「加入频道」，指向输入邀请码页
- *
- * ★ match 为什么写成 `/channel/5/` 而不是 `/channel/5`：
- *   否则频道 5 会命中频道 50（`'/channel/50/play'.startsWith('/channel/5')` 为真）。
- *   带上结尾斜杠后，`/channel/50/play` 不再匹配 `/channel/5/`。
- */
-const channelNavItem = computed<NavItem>(() => {
-  const channel = channelStore.current
-  if (channel) {
-    return {
-      name: 'channel-play',
-      params: { id: String(channel.id) },
-      label: '返回当前频道',
-      icon: '📡',
-      match: `/channel/${channel.id}/`,
-      badge: channel.name,
-    }
-  }
-
-  return { name: 'channel-join', label: '加入频道', icon: '🎫', match: '/channel/join' }
-})
+/** 频道导航项（动态）—— 由共享配置生成（见 utils/navItems.ts）。 */
+const channelNavItem = computed<NavItem>(() => buildChannelNavItem(channelStore.current))
 
 /** 主导航（最后一顶是动态的频道入口） */
-const navItems = computed<NavItem[]>(() => [
-  { name: 'home', label: '交易大厅', icon: '📈', match: '/' },
-  { name: 'game-positions', label: '持仓与账目', icon: '💼', match: '/game/positions' },
-  { name: 'game-leaderboard', label: '排行榜', icon: '🏅', match: '/game/leaderboard' },
-  { name: 'game-achievements', label: '成就', icon: '🏆', match: '/game/achievements' },
-  channelNavItem.value,
-])
+const navItems = computed<NavItem[]>(() => [...MAIN_NAV_ITEMS, channelNavItem.value])
+
+/** 「加入其它频道」入口（**仅在频道内时显示**，见共享配置里的长说明）。 */
+const channelSwitchItem: NavItem = CHANNEL_SWITCH_ITEM
+
+/** 账号类导航（所有登录用户可见） */
+const accountNavItems: NavItem[] = ACCOUNT_NAV_ITEMS
+
+/** 导演专属导航（仅导演/超管可见） */
+const directorNavItems: NavItem[] = DIRECTOR_NAV_ITEMS
+
+/** 超级导演专属导航（仅超管可见） */
+const superDirectorNavItems: NavItem[] = SUPER_DIRECTOR_NAV_ITEMS
+
+/** 帮助导航（所有登录用户可见，放最下面） */
+const helpNavItems: NavItem[] = HELP_NAV_ITEMS
 
 /**
- * 「加入其它频道」入口（**仅在频道内时显示**）。
+ * 当前是否在某导航项下（高亮用）。
  *
- * ★ 为什么必须有它：
- *   加入页在「已在频道内」时会跳回当前频道（防止重复输码），
- *   而玩家确实需要能进入第二个频道 —— 带上 `?switch=1` 告诉那一页
- *   「这次是来换频道的，请把输入框给我」。
+ * ★ 规则本身在共享模块里（isNavItemActive）—— 手机端菜单用**同一套**判定，
+ *   否则会出现「同一个页面，侧边栏说在、菜单说不在」这种不一致。
  */
-const channelSwitchItem: NavItem = {
-  name: 'channel-join',
-  label: '加入其它频道',
-  icon: '🔀',
-  // 不高亮：它是一个动作入口，不是“当前所在页面”
-  match: '',
-  query: { [CHANNEL_SWITCH_QUERY]: CHANNEL_SWITCH_QUERY_ON },
-}
-
-/**
- * 账号类导航（所有登录用户可见）。
- *
- * ⚠️ 与 navItems 分开一组：这一组是「账号层」而不是「游戏内」（改密码、导出数据、重置）。
- *    混在一起会让「个人中心」看起来跟「持仓」同级 ——
- *    而它实际上是一个很少进、但进去就要办事的页面。
- */
-const accountNavItems: NavItem[] = [
-  { name: 'profile', label: '个人中心', icon: '👤', match: '/profile' },
-]
-
-/**
- * 导演专属导航（仅导演/超管可见）。
- *
- * ⚠️ 前端藏起来只是「不让玩家看到无用的入口」，**不是权限**：
- *    真正的权限在后端（/api/channel/create 校验角色）
- *    与路由守卫（meta.roles）两处共同把守。
- */
-const directorNavItems: NavItem[] = [
-  { name: 'director-home', label: '导演控制台', icon: '🎬', match: '/director' },
-]
-
-/**
- * 超级导演专属导航（仅超管可见）。
- *
- * ⚠️ 与导演导航分开两组，因为它们的**权限要求不同**：
- *    `/director`  → roles: ['director', 'super_director']
- *    `/admin`     → roles: ['super_director']
- * 导演**不能**进后台（后台能封禁任意账号、审批导演申请）。
- * 若合成一组，普通导演会看到一个点进去就被守卫退回首页的入口。
- */
-const superDirectorNavItems: NavItem[] = [
-  { name: 'admin', label: '超级后台', icon: '🛡️', match: '/admin' },
-]
-
-/** 当前是否在某导航项下（高亮用） */
 function isActive(item: NavItem): boolean {
-  // ③ match 为空 = 纯入口项（如「加入其它频道」），不高亮任何页面
-  if (!item.match) return false
-  if (item.match === '/') {
-    // 交易大厅：精确匹配，否则所有路径都会命中 '/'
-    return route.path === '/'
-  }
-  return route.path.startsWith(item.match)
+  return isNavItemActive(item, route.path)
 }
 
-/** 是否显示导演导航 */
+/** 是否显示导演导航（导演与超管都算） */
 const showDirectorNav = computed(() => userStore.isDirector)
-
-/**
- * 帮助导航（所有登录用户可见）。
- *
- * ★ 为什么单独一组、且在**最下面**：
- *   它不是「游戏内」也不是「账号层」，而是**说明书**。
- *   放在最下面既不会干扰日常操作的视觉动线，又总能在需要时找到。
- *
- * ⚠️ 与 /help 路由的 requiresAuth=false 不矛盾：
- *   侧边栏只在登录后才显示，但路由本身是公开的 ——
- *   未登录的访客可以通过登录页的链接或直接输 URL 打开帮助。
- */
-const helpNavItems: NavItem[] = [
-  { name: 'help', label: '帮助', icon: '❓', match: '/help' },
-]
 
 /** 是否显示超级导演导航（仅超管，见上方说明） */
 const showSuperDirectorNav = computed(() => userStore.isSuperDirector)

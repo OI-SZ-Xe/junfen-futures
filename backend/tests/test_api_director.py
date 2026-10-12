@@ -54,10 +54,13 @@ from app.models.base import (
     UserRole,
 )
 from app.models.achievement import Achievement, UserAchievement
-from app.models.channel import Channel, ChannelMember
+from app.models.channel import Channel, ChannelAccount, ChannelMember
 from app.models.director_log import DirectorLog
 from app.models.position import Position
 from app.models.user import User
+# ★ 钱包抽象层：导演端“改资金”现在改的是**频道钱包**（A209），
+#   断言必须走同一个抽象层去读，不能直接读 user.balance。
+from app.services.wallet import get_balance as get_wallet_balance
 from app.services import channel_engine, market
 from app.services.position import set_current_price
 
@@ -749,7 +752,12 @@ class TestForceLiquidate:
         assert Decimal(str(data["total_pnl"])) == Decimal("5.00")
         # 余额 = 100000 + 5.00 − 0.0085 + 8.00
         assert Decimal(str(data["balance_after"])) == Decimal("100012.9915")
-        assert data["action_code"] in ("buji", "stay"), "资产充足，不应上天台"
+        # ★ 频道内强平**不判去向**（用户拍板：结局只属 Mode A 主线，D2/A157）。
+        #   旧断言 `in ("buji", "stay")` 是改造前的行为（那时不分局）。
+        #   断言意图保留（要证明的是“**不该上天台**”）——None 比 buji/stay 更强：
+        #   频道域根本不会产生任何去向。
+        assert data["action_code"] is None, "频道内强平不判去向（绝不上天台）"
+        assert data["action_label"] is None
 
         positions = (
             await session.execute(
@@ -941,10 +949,17 @@ class TestAdjustBalance:
         assert resp.status_code == 422, resp.text
 
     async def test_wrong_password_no_change(self, client, channel_env, session):
-        """★★ 错误密码 → 403 且余额不变。"""
+        """★★ 错误密码 → 403 且余额不变。
+
+        ★ 断言目标改为**频道钱包**（A209）：导演“改资金”改的是
+          `channel_accounts.balance`（本频道），不是大厅。
+          同时**额外断言大厅余额也没被动** —— 那是本项要修的 bug 的正向证据。
+        """
         env = await channel_env()
+        cid = env["channel_id"]
         player = await session.get(User, env["player_id"])
-        before = player.balance
+        before_channel = await get_wallet_balance(session, player, cid)
+        before_lobby = player.balance
 
         resp = await client.post(
             "/api/director/balance",
@@ -958,12 +973,24 @@ class TestAdjustBalance:
         )
 
         assert resp.status_code == 403, resp.text
-        await session.refresh(player)
-        assert player.balance == before, "★ 验证失败时余额必须原封不动"
+        session.expire_all()
+        # ⚠️ expire_all() 后必须重取 ORM 对象：否则访问属性会触发惰性刷新，
+        #    在异步会话下直接抛 MissingGreenlet（同类问题见 test_channel_account）
+        player = await session.get(User, env["player_id"])
+        assert await get_wallet_balance(session, player, cid) == before_channel, (
+            "★ 验证失败时频道钱包余额必须原封不动"
+        )
+        assert player.balance == before_lobby, "★ 验证失败时大厅余额也必须原封不动"
 
     async def test_add_balance(self, client, channel_env, session):
-        """加钱生效。"""
+        """加钱生效 —— ★ 加进的是**频道钱包**，大厅余额一行不动（A209）。
+
+        ★ 数值预期不变（100000 → 150000）：因为加入频道时发放的初始资金
+          正好是 100000（频道未指定 initial_fund → settings.INITIAL_BALANCE）。
+          变的是**这笔钱落在哪个钱包**。
+        """
         env = await channel_env()
+        cid = env["channel_id"]
 
         resp = await client.post(
             "/api/director/balance",
@@ -981,13 +1008,19 @@ class TestAdjustBalance:
         assert Decimal(str(data["balance_before"])) == Decimal("100000")
         assert Decimal(str(data["balance_after"])) == Decimal("150000")
 
+        session.expire_all()
         player = await session.get(User, env["player_id"])
-        await session.refresh(player)
-        assert player.balance == Decimal("150000.0000")
+        # ★★ 核心断言：钱进了**频道钱包**
+        assert await get_wallet_balance(session, player, cid) == Decimal("150000.0000")
+        # ★★ 且大厅余额**一分未动**（旧实现会把它也改成 150000 —— 那就是本项要修的 bug）
+        assert player.balance == Decimal("100000.0000"), (
+            "导演在频道里加钱不该改大厅余额（A209）"
+        )
 
     async def test_subtract_balance(self, client, channel_env, session):
-        """扣钱生效（负数金额）。"""
+        """扣钱生效（负数金额）—— ★ 同样扣的是频道钱包。"""
         env = await channel_env()
+        cid = env["channel_id"]
 
         resp = await client.post(
             "/api/director/balance",
@@ -1002,6 +1035,11 @@ class TestAdjustBalance:
 
         assert resp.status_code == 200, resp.text
         assert Decimal(str(resp.json()["balance_after"])) == Decimal("70000")
+
+        session.expire_all()
+        player = await session.get(User, env["player_id"])
+        assert await get_wallet_balance(session, player, cid) == Decimal("70000.0000")
+        assert player.balance == Decimal("100000.0000"), "★ 大厅余额不该被扣"
 
     async def test_zero_amount_rejected(self, client, channel_env):
         """金额为 0 → 400。"""
@@ -1070,7 +1108,11 @@ class TestAdjustBalance:
             assert "confirm_password" not in payload
 
     async def test_negative_balance_unlocks_achievement(self, client, channel_env, session):
-        """★ 把玩家扣成负数 → 解锁「负翁」。"""
+        """★ 把玩家在**频道钱包**里扣成负数 → 解锁「负翁」。
+
+        ★ A209 后余额类成就看的是**频道钱包**（玩家在本频道的处境），
+          与强平 / 插针两条路径同一口径。数值预期不变（100000 − 150000 = -50000）。
+        """
         env = await channel_env()
         await _seed_achievements(session)
 
@@ -1090,6 +1132,59 @@ class TestAdjustBalance:
 
         codes = await _unlocked_codes(session, env["player_id"])
         assert "first_negative" in codes, f"应解锁「负翁」，实际 {sorted(codes)}"
+
+    async def test_balance_works_for_old_member_without_wallet(
+        self, client, channel_env, session
+    ):
+        """★★ 老成员（没有 channel_accounts 行）也能被改资金 —— 不能报 409。
+
+        ★ 这是真实部署场景，不是假设：
+          `channel_accounts` 是「频道资金独立」改造新加的表；
+          **改造之前**就已加入频道的成员在库里没有钱包行
+          （清库脚本刻意不删 channel_members，因为成员关系不是交易数据）。
+          对这些成员直接 get/add 会抛 CHANNEL_ACCOUNT_NOT_FOUND（409）——
+          导演想给一个老玩家加点钱却收到 409，界面上无法解释。
+
+        ★ 修法：与 join_channel / 频道 WS 连接处**同一条路径**（ensure，幂等），
+          首次以频道的 initial_fund 建钱包。
+        """
+        env = await channel_env()
+        cid = env["channel_id"]
+
+        # 造出“老成员”状态：删掉钱包行，但保留成员关系
+        account = (
+            await session.execute(
+                select(ChannelAccount).where(
+                    ChannelAccount.user_id == env["player_id"],
+                    ChannelAccount.channel_id == cid,
+                )
+            )
+        ).scalars().first()
+        assert account is not None, "前置条件：加入频道时应已建好钱包"
+        await session.delete(account)
+        await session.commit()
+
+        resp = await client.post(
+            "/api/director/balance",
+            json={
+                "channel_id": cid,
+                "user_id": env["player_id"],
+                "amount": 500,
+                "confirm_password": PASSWORD,
+            },
+            headers=env["director_headers"],
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        # 钱包被自动补建：initial_fund 100000 + 500
+        assert Decimal(str(data["balance_before"])) == Decimal("100000")
+        assert Decimal(str(data["balance_after"])) == Decimal("100500")
+
+        session.expire_all()
+        player = await session.get(User, env["player_id"])
+        assert await get_wallet_balance(session, player, cid) == Decimal("100500.0000")
+        assert player.balance == Decimal("100000.0000"), "大厅余额不该被动"
 
 
 # ===========================================================================
@@ -1276,6 +1371,43 @@ class TestKickPlayer:
             )
         ).scalars().all()
         assert all(not item.is_open for item in positions)
+
+    async def test_kick_reports_channel_wallet_balance(self, client, channel_env, session):
+        """★★ 踢人平仓的钱回到**频道钱包**，上报的 balance_after 也必须是频道钱包的数。
+
+        ★ 为什么要测（真实缺陷）：
+          `close_position` 按 `position.channel_id` 把钱写回**频道钱包**（这一层是对的），
+          但旧实现在上报 `balance_after` 与 WS 推送时读的是 `target.balance`（大厅）——
+          导演看到的“平仓后余额”与钱的实际去向对不上。
+
+        手算（开仓价 8.00、频道价 8.00、数量 10、杠杆 10）：
+          保证金 8.00；平仓盈亏 0；平仓手续费 = 8.00×10×0.0001 = 0.0080
+          余额 = 100000 + 0（盈亏）− 0.0080（平仓费）+ 8.00（释放保证金）= **100007.9920**
+        """
+        env = await channel_env()
+        cid = env["channel_id"]
+
+        await _add_position(session, user_id=env["player_id"], channel_id=cid)
+        market.set_channel_prices_local(cid, {"MAT": "8.00"})
+
+        resp = await client.post(
+            "/api/director/kick",
+            json={"channel_id": cid, "user_id": env["player_id"]},
+            headers=env["director_headers"],
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["closed_count"] == 1
+
+        session.expire_all()
+        player = await session.get(User, env["player_id"])
+        wallet = await get_wallet_balance(session, player, cid)
+
+        # ★★ 核心断言：上报值 == 频道钱包实际值（不是大厅的那个数）
+        assert Decimal(str(resp.json()["balance_after"])) == wallet
+        assert wallet == Decimal("100007.9920")
+        # ★★ 大厅余额一分未动
+        assert player.balance == Decimal("100000.0000"), "★ 踢人平仓不该动大厅的钱"
 
     async def test_kick_without_closing(self, client, channel_env, session):
         """close_positions=False 时保留持仓。"""

@@ -45,6 +45,29 @@ from app.services.wallet import add_balance, ensure_channel_account, get_balance
 SYMBOL = "MAT"
 
 
+async def _reload_user(session, user_id: int) -> User:  # noqa: ANN001
+    """重新取一次 User 对象（**必须在 `session.expire_all()` 之后调用**）。
+
+    ★★ 为什么本文件需要它（这是一个真实测试缺陷的修复）：
+      用例里经常要写 `session.expire_all()` —— 因为接口用的是**另一个 session**，
+      不 expire 的话 `select()` 会返回身份映射缓存的**陈旧属性**
+      （断言看着“很对”，其实没读到库里的新值）。
+
+      ⚠️ 但 `expire_all()` 会把用例自己持有的 `user` 对象**也**标记为过期；
+      而过期的 ORM 对象上访问**任何**属性（例如 wallet 内部要用的 `user.id`、
+      或者 Mode A 分支要读的 `user.balance`）都会触发一次**惰性刷新**：
+      在异步会话里那会直接抛
+        `MissingGreenlet: greenlet_spawn has not been called; can't call
+         await_() here. Was IO attempted in an unexpected place?`
+      表现得像产品代码坏了（SQL 都打出来了：SELECT users … WHERE users.id = ?），
+      实际上只是夹具把对象用“过期”了。
+
+    ★ 修法：expire 之后若要继续把 User 交给 wallet / service，先重新取一次。
+      `session.get()` 会就地刷新这个身份映射实例（异步会话下是合法的 await）。
+    """
+    return await session.get(User, user_id)
+
+
 @pytest_asyncio.fixture
 async def promote_to_director(session, client):
     """建一个**导演**账号并返回 (user_dict, headers)。
@@ -269,6 +292,8 @@ class TestArchiveSemantics:
 
         # ★ 同上的跨 session 陈旧风险：先 expire 再断言
         session.expire_all()
+        # ⚠️ expire_all() 把 user 也过期了 → 先重新取（见 _reload_user 的长说明）
+        user = await _reload_user(session, player["id"])
         balance = await get_balance(session, user, channel["id"])
         assert balance == Decimal("50000.0000"), "再次进入不应重置余额"
 
@@ -361,6 +386,8 @@ class TestWalletIsolation:
         assert order.status_code == 201, f"频道内下单应当成功: {order.text}"
 
         session.expire_all()
+        # ⚠️ 同上：expire 后必须重取 user，否则 MissingGreenlet
+        user = await _reload_user(session, player["id"])
         channel_after = await get_balance(session, user, channel["id"])
         mode_a_after = await get_balance(session, user, None)
 
@@ -415,6 +442,8 @@ class TestWalletIsolation:
         assert close.status_code == 200, close.text
 
         session.expire_all()
+        # ⚠️ 同上：expire 后必须重取 user，否则 MissingGreenlet
+        user = await _reload_user(session, player["id"])
         channel_after_close = await get_balance(session, user, channel["id"])
         assert channel_after_close > channel_after_open, "平仓应把保证金释放回频道钱包"
         assert await get_balance(session, user, None) == mode_a_before, "大厅余额不该变"
@@ -473,6 +502,8 @@ class TestWalletIsolation:
         assert result.rooftop is None, "频道强平不应写上天台记录"
         # ★★ 关键断言 2：大厅余额完全没动
         session.expire_all()
+        # ⚠️ 同上：expire 后必须重取 user（Mode A 分支要读 user.balance → 惰性刷新）
+        user = await _reload_user(session, player["id"])
         assert await get_balance(session, user, None) == mode_a_before, (
             "频道爆仓不该动大厅的钱"
         )
@@ -833,6 +864,8 @@ class TestResetAccountScoped:
         assert resp.status_code in (200, 201), resp.text
 
         session.expire_all()
+        # ⚠️ 同上：expire 后必须重取 user，否则 MissingGreenlet
+        user = await _reload_user(session, player["id"])
         # 大厅被清空
         mode_a_positions = (
             await session.execute(

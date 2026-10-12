@@ -216,9 +216,40 @@ class ShimNode {
    *
    * 桩里没有布局引擎，默认返回全 0 矩形（= 不可见）；
    * 测试用 setRect(node, {...}) 显式指定一个包围盒。
+   *
+   * ★★ `enableAutoLayout()` 打开后（P1 新增，默认**关闭**）：
+   *   模拟浏览器**最关钢**的一条布局行为 —— **祖先 `display:none` 时尺寸归零**。
+   *   为什么需要它：手机端引导有 3 步高亮**抽屉里**的元素，而抽屉是 v-show 控制的。
+   *   若尺寸不随 display 变化，测试就无法区分“抽屉开了”与“抽屉没开”，
+   *   也就**测不出“引导没把抽屉打开”这个真 bug**（而那正是 P1 要修的）。
+   *
+   * ⚠️ 默认关闭是为了**不影响既有测试**：它们靠“默认不可见 + setRect 显式标记”
+   *    来验证“目标缺失 → 跳过/中止”的分支。
    */
   getBoundingClientRect() {
+    // ★★ 开关同时看**模块级 flag 与全局 flag**（为什么要两个：见 enableAutoLayout 的说明）
+    if (autoLayout.enabled || globalThis.__JF_AUTO_LAYOUT__ === true) {
+      if (this._isEffectivelyHidden()) return ZERO_RECT
+      return this._rect ?? autoLayout.defaultRect
+    }
     return this._rect ?? ZERO_RECT
+  }
+
+  /**
+   * 自身或任意祖先是否 `display:none`（+ 自身/祖先 `hidden` 属性）。
+   *
+   * ★ 只认 display 这一条件，**不**模拟 width/height 继承、flex 收缩等：
+   *   本测试要回答的问题只是“抽屉开着吗”，而这恰好就是 display 的差别。
+   *   多模拟反而会引入与真实布局不一致的假设。
+   */
+  _isEffectivelyHidden() {
+    let node = this
+    while (node) {
+      if (node.style && node.style.display === 'none') return true
+      if (node.attributes && node.attributes.hidden === '') return true
+      node = node.parentNode
+    }
+    return false
   }
 
   /** 桩里没有滚动容器，忽略即可（真实浏览器会把目标滚进视口） */
@@ -552,6 +583,61 @@ export function setRect(node, rect) {
     height,
   })
   return node
+}
+
+// ===========================================================================
+// 可选：布局模拟（P1 新增）
+// ===========================================================================
+/**
+ * 布局模拟开关。
+ *
+ * ★★ 打开后的行为（只模拟两件最关键的事）：
+ *   1) **祖先 `display:none` → 尺寸归零**（真实浏览器的行为）；
+ *   2) 否则目标元素返回一个“看起来正常”的默认矩形（可被 setRect 覆盖）。
+ *
+ * ⚠️ 为什么做成**显式开关**而不是改默认行为：
+ *   既有测试（test-tour-replay 等）依赖“默认不可见”来验证取消/跳过分支。
+ *   改默认会让它们全部变绿/变红的含义失真 —— 那是把测试改成适应实现。
+ */
+export const autoLayout = {
+  enabled: false,
+  /** 默认矩形：足够大且落在常见视口内（dom-shim 的 innerHeight=800） */
+  defaultRect: Object.freeze({
+    x: 0,
+    y: 100,
+    top: 100,
+    left: 0,
+    right: 375,
+    bottom: 300,
+    width: 375,
+    height: 200,
+  }),
+}
+
+/**
+ * 打开布局模拟（调用方一般是“要验证可见性”的测试）。
+ *
+ * ★★ 为什么要**同时**设一个全局 flag（这是本轮真实踩到的坑）
+ *   测试包是用 esbuild 把测试文件连同它 import 的模块一起打包的 ——
+ *   也就是说，**测试包里有一份 dom-shim 的副本**，
+ *   而 `installDom()` 是在 runner（`run-test-*.mjs`）里调用的 ——
+ *   它用的是**另一份**副本。
+ *   于是测试里调 `enableAutoLayout()` 改的是自己那份的 flag，
+ *   而**创建 DOM 节点的类是 runner 那份** —— 根本读不到 → 静默失效
+ *   （表现为“所有元素都不可见”，而测试会以为已经在模拟布局了）。
+ *
+ *   把开关也写进 `globalThis` 就跨过模块实例边界了：两份副本读的是同一个值。
+ *   （`setRect` 不受影响：它直接改节点对象。）
+ */
+export function enableAutoLayout() {
+  autoLayout.enabled = true
+  globalThis.__JF_AUTO_LAYOUT__ = true
+}
+
+/** 关闭布局模拟（恢复“默认不可见 + setRect 显式指定”的旧行为） */
+export function disableAutoLayout() {
+  autoLayout.enabled = false
+  globalThis.__JF_AUTO_LAYOUT__ = false
 }
 
 export function installDom() {

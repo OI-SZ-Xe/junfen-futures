@@ -78,11 +78,14 @@ EXPECTED_TABLES: Set[str] = {
     "director_applications",
 }
 
-# 首个迁移（initial_schema）负责建的表：16 张。
-# director_applications 是后续的**增量迁移**加的，所以两个
-# 「只看首个迁移源码」的用例（建表 / 删表）必须与 EXPECTED_TABLES 区分开 ——
+# 首个迁移（initial_schema）负责建的表。
+# 后续**增量迁移**加的表都不属于它，两个「只看首个迁移源码」的用例
+# （建表 / 删表）必须与 EXPECTED_TABLES 区分开 ——
 # 否则每次新增一个增量迁移，这两个用例都会假失败。
-INITIAL_MIGRATION_TABLES: Set[str] = EXPECTED_TABLES - {"director_applications"}
+#   · director_applications —— P24 导演申请审批
+#   · channel_accounts     —— 频道资金独立改造（第二批增量迁移）
+INITIAL_INCREMENTAL_TABLES: Set[str] = {"director_applications", "channel_accounts"}
+INITIAL_MIGRATION_TABLES: Set[str] = EXPECTED_TABLES - INITIAL_INCREMENTAL_TABLES
 
 # 期望使用 JSONB 的列（表名, 列名）
 EXPECTED_JSONB_COLUMNS: Set[Tuple[str, str]] = {
@@ -354,19 +357,23 @@ class TestMigrationSource:
     """验证目标：迁移文件本身包含了模型要求的全部结构与类型。"""
 
     def test_creates_all_sixteen_tables(self, initial_migration_source):
-        """首个迁移必须建 16 张表（director_applications 属于后续增量迁移）。"""
+        """首个迁移必须建 16 张表（后加的增量表不属于它）。
+
+        ⚠️ 表数不再写死 16 而由集合推导：新增增量迁移时只需改上面的集合，
+           不会出现「集合对了但数字忘了改」这种一半对一半错的状态。
+        """
         blocks = _split_create_table_blocks(initial_migration_source)
         assert set(blocks) == INITIAL_MIGRATION_TABLES, (
             f"缺失: {INITIAL_MIGRATION_TABLES - set(blocks)}；"
             f"多出: {set(blocks) - INITIAL_MIGRATION_TABLES}"
         )
-        assert len(blocks) == 16
+        assert len(blocks) == len(INITIAL_MIGRATION_TABLES)
 
     def test_downgrade_drops_all_tables(self, initial_migration_source):
-        """首个迁移的 downgrade 必须把 16 张表全部删掉（顺序为 upgrade 的逆序）。"""
+        """首个迁移的 downgrade 必须把它建的 16 张表全部删掉（顺序为 upgrade 的逆序）。"""
         drops = re.findall(r"op\.drop_table\('(\w+)'", initial_migration_source)
         assert set(drops) == INITIAL_MIGRATION_TABLES
-        assert len(drops) == 16
+        assert len(drops) == len(INITIAL_MIGRATION_TABLES)
 
     def test_jsonb_columns_use_postgresql_jsonb(self, initial_migration_source):
         """5 个 JSONB 列必须用 postgresql.JSONB，且嵌套类型带 sa. 前缀。

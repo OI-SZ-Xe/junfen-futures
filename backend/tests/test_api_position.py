@@ -41,6 +41,8 @@ from app.models.position import Position
 from app.models.user import User
 from app.services import market
 from app.services.position import set_current_price
+# ★ 频道钱包抽象层：为“直接写库造仓”的用例补上频道钱包（与 join 同一条路径）
+from app.services.wallet import ensure_channel_account
 
 PASSWORD = "pass123456"
 
@@ -134,6 +136,30 @@ async def add_position(session):  # noqa: ANN001
     return _add
 
 
+@pytest_asyncio.fixture
+async def grant_channel_wallet(session):  # noqa: ANN001
+    """给玩家在指定频道建一个钱包（与 `/api/channel/join` 内部**同一条路径**）。
+
+    ★★ 为什么这个夹具必须存在：
+      `/api/position/list?channel_id=X` 的余额取自 `channel_accounts`
+      （频道钱包，见 api/position.py 与 wallet.py）。本文件用「直接写库」造持仓，
+      绕过了「加入频道」那一步 —— 于是库里没有钱包行，
+      接口会以 **409 CHANNEL_ACCOUNT_NOT_FOUND** 拒绝。
+      （那是**刻意**的：频道域取不到钱包时报错，而不是猜一个 0。）
+      所以夹具要补上钱包 —— 用的是 `ensure_channel_account`，
+      即 `join_channel` 接口自己调的那一个函数（不是另一条捷径）。
+
+    ★ 初始余额 = 频道的 `initial_fund`（测试里建频道未指定时 = 100000），
+      因此这些用例的权益预期值保持不变（100000 + 保证金 + 浮盈）。
+    """
+
+    async def _grant(user_id: int, channel_id: int) -> None:
+        await ensure_channel_account(session, user_id, channel_id)
+        await session.commit()
+
+    return _grant
+
+
 # ===========================================================================
 # 组 1：Mode A（回归 —— 改动前行为必须完全不变）
 # ===========================================================================
@@ -169,17 +195,24 @@ class TestChannelPrices:
     """频道持仓必须用**它自己频道**的行情。"""
 
     async def test_channel_position_uses_channel_price(
-        self, client, make_trader, make_channel, add_position
+        self, client, make_trader, make_channel, add_position, grant_channel_wallet
     ):
         """★ 核心回归：全局 8.00、频道 8.50 → 明细必须取 8.50。"""
         uid, headers = await make_trader("channel_holder")
         channel_id = await make_channel()
+        await grant_channel_wallet(uid, channel_id)  # 频道钱包（余额按域取）
         await add_position(uid, channel_id=channel_id)
 
         set_current_price("MAT", GLOBAL_PRICE)          # Mode A 的价
         market.set_channel_prices_local(channel_id, {"MAT": CHANNEL_PRICE})  # 频道的价
 
-        body = (await client.get("/api/position/list", headers=headers)).json()
+        # ★★ 必须显式传 channel_id：列表接口自「频道资金独立」改造起**按域过滤**
+        #   （不传 = Mode A，只会返回 `channel_id IS NULL` 的仓）——
+        #   旧用例不传参数，于是拿到空列表并 IndexError。
+        #   断言本身（价格/浮盈/汇总口径）完全不变。
+        body = (
+            await client.get(f"/api/position/list?channel_id={channel_id}", headers=headers)
+        ).json()
         item = body["items"][0]
 
         assert item["channel_id"] == channel_id
@@ -209,7 +242,7 @@ class TestChannelPrices:
         assert body["unrealized_pnl"] == 5.0
 
     async def test_mixed_domains_each_use_own_price(
-        self, client, make_trader, make_channel, add_position
+        self, client, make_trader, make_channel, add_position, grant_channel_wallet
     ):
         """★ 混合持仓：Mode A 的仓用全局价、频道仓用频道价，互不串味。
 
@@ -219,38 +252,70 @@ class TestChannelPrices:
         手算（两笔都是 MAT 多单 10 手、开仓价 8.00、保证金 8.00）：
           全局 7.50 → Mode A 仓浮盈 = (7.50 − 8.00) × 10 = −5.00
           频道 9.00 → 频道仓浮盈   = (9.00 − 8.00) × 10 = +10.00
-          合计浮盈 = +5.00；合计保证金 = 16.00
-          权益 = 100000 + 16 + 5 = 100021.00
+          各自域的汇总：
+            Mode A 域：保证金 8.00、浮盈 −5.00、权益 = 100000 + 8 − 5 = 100003
+            频道域：  保证金 8.00、浮盈 +10.00、权益 = 100000 + 8 + 10 = 100018
+
+        ★★ 本用例结构上的调整（如实说明，**断言意图完全不变**）：
+           列表接口自「频道资金独立」改造起**按域过滤**，
+           不再存在“一个响应里同时返回两个域”的调用方式。
+           因此改成「按域各查一次 + 逐笔看单笔详情」——
+           “两笔仓各用自己域的价”这个不变式反而被钉得更死：
+           单笔详情能直接把两笔同品种、同开仓价的仓，
+           在**同一个测试里**比出 7.50 与 9.00 两个不同的当前价。
         """
         uid, headers = await make_trader("mixed_holder")
         channel_id = await make_channel(name="三班", director_name="pos_dir_3")
+        await grant_channel_wallet(uid, channel_id)
         await add_position(uid, channel_id=None)          # Mode A 的仓
-        await add_position(uid, channel_id=channel_id)    # 频道的仓
+        channel_position_id = await add_position(uid, channel_id=channel_id)  # 频道的仓
 
         set_current_price("MAT", "7.50")
         market.set_channel_prices_local(channel_id, {"MAT": "9.00"})
 
-        body = (await client.get("/api/position/list", headers=headers)).json()
-        items = body["items"]
-        assert len(items) == 2
+        mode_a_body = (await client.get("/api/position/list", headers=headers)).json()
+        channel_body = (
+            await client.get(f"/api/position/list?channel_id={channel_id}", headers=headers)
+        ).json()
 
-        by_scope = {item["channel_id"]: item for item in items}
-        mode_a = by_scope[None]
-        channel = by_scope[channel_id]
+        assert len(mode_a_body["items"]) == 1, "Mode A 域只应看到大厅的仓"
+        assert len(channel_body["items"]) == 1, "频道域只应看到本频道的仓"
 
+        mode_a = mode_a_body["items"][0]
+        channel = channel_body["items"][0]
+
+        assert mode_a["channel_id"] is None
+        assert channel["channel_id"] == channel_id
         assert mode_a["current_price"] == 7.50
         assert mode_a["unrealized_pnl"] == -5.0
         assert channel["current_price"] == 9.00
         assert channel["unrealized_pnl"] == 10.0
 
-        assert body["total_unrealized_pnl"] == 5.0
-        assert body["total_margin"] == 16.0
-        assert body["account_equity"] == 100021.0
-        # 保证金率 = (权益 − 保证金) ÷ 保证金 = (100021 − 16) ÷ 16
-        assert body["margin_ratio"] == pytest.approx((100021.0 - 16.0) / 16.0)
+        # 各域汇总只含本域的仓（两个钱包不相互相加）
+        assert mode_a_body["total_unrealized_pnl"] == -5.0
+        assert mode_a_body["total_margin"] == 8.0
+        assert mode_a_body["account_equity"] == 100003.0
+        assert channel_body["total_unrealized_pnl"] == 10.0
+        assert channel_body["total_margin"] == 8.0
+        assert channel_body["account_equity"] == 100018.0
+
+        # 保证金率 = (权益 − 保证金) ÷ 保证金（S7 的同一口径）
+        assert mode_a_body["margin_ratio"] == pytest.approx((100003.0 - 8.0) / 8.0)
+        assert channel_body["margin_ratio"] == pytest.approx((100018.0 - 8.0) / 8.0)
+
+        # ★★ “不串味”的最直接证据：同一品种、同一开仓价的两笔仓，
+        #    在各自的单笔详情里拿到**不同**的当前价。
+        detail_mode_a = (
+            await client.get(f"/api/position/{mode_a['id']}", headers=headers)
+        ).json()
+        detail_channel = (
+            await client.get(f"/api/position/{channel_position_id}", headers=headers)
+        ).json()
+        assert detail_mode_a["current_price"] == 7.50
+        assert detail_channel["current_price"] == 9.00
 
     async def test_channel_position_without_channel_price_falls_back_to_global(
-        self, client, make_trader, make_channel, add_position
+        self, client, make_trader, make_channel, add_position, grant_channel_wallet
     ):
         """频道还没设过价 → 回退全局价（与 market.get_current_price 的回退规则一致）。
 
@@ -259,12 +324,16 @@ class TestChannelPrices:
         """
         uid, headers = await make_trader("fallback_holder")
         channel_id = await make_channel(name="四班", director_name="pos_dir_4")
+        await grant_channel_wallet(uid, channel_id)
         await add_position(uid, channel_id=channel_id)
 
         set_current_price("MAT", "8.30")
         market.clear_channel_prices(channel_id)  # 该频道没有任何价位
 
-        body = (await client.get("/api/position/list", headers=headers)).json()
+        # ★ 同样要传 channel_id（见上一个用例的说明）
+        body = (
+            await client.get(f"/api/position/list?channel_id={channel_id}", headers=headers)
+        ).json()
         assert body["items"][0]["current_price"] == 8.30
         assert body["items"][0]["unrealized_pnl"] == pytest.approx((8.30 - 8.00) * 10)
 

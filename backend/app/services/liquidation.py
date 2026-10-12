@@ -242,12 +242,25 @@ async def liquidate(
     positions: Optional[Sequence[Position]] = None,
     *,
     channel_id: Optional[int] = None,
+    force: bool = False,
 ) -> LiquidationResult:
     """强制平仓（设计文档 8.3）。
 
     :param channel_id: None = Mode A（大厅）；数字 = 该频道。
         ★★ 必传且必须与 `positions` **同一个域** —— 否则会用大厅的余额
            去对频道的仓算保证金率，然后据此把钱平掉。
+    :param force: ★★ 是否**忽略逐笔门槛**、把传入的持仓全部平掉。
+        · False（默认）—— **自动巡检**的语义：只在“该笔自己的门槛被击穿”时才平，
+          平到恢复即可（`check_liquidation` 用这条）。
+        · True          —— **人工强平**的语义：导演点了按钮就是要平掉它，
+          不看门槛（`api/director.py` 的 `/liquidate` 用这条）。
+        ⚠️ 为什么必须区分（这是一个真实缺陷的修复）：
+          A145 分档改制把本函数改成“逐笔判门槛、恢复即停”之后，
+          **导演强平也变成受门槛门控** —— 于是一个保证金率 12500%（很安全）的账号
+          被导演强平时会“平仓 0 笔”，而接口仍然返回 200。
+          导演会以为自己点了、系统却什么都没做（而且**不报错**）。
+          接口文档写的契约是「强制平掉指定玩家在本频道的持仓（亏损最大优先）」，
+          所以人工路径必须 force。
 
     流程：
       1) 取全部未平仓持仓，按「亏损最大优先」排序
@@ -290,9 +303,10 @@ async def liquidate(
     #   否则出现“为什么平了它、却没平另一笔”时无法回答。
     # ★ 本轮新增 channel=%s：多个频道并行时，日志必须能区分是哪一场爆仓。
     logger.warning(
-        "强平开始 user=%s channel=%s 快照ratio=%s 逐笔门槛=%s | %s",
+        "强平开始 user=%s channel=%s force=%s 快照ratio=%s 逐笔门槛=%s | %s",
         user.id,
         channel_id,
+        force,
         ratio_before,
         {p.id: str(position_maintenance_margin(p)) for p in open_positions},
         risk_snapshot(user, open_positions, balance=balance),
@@ -337,7 +351,11 @@ async def liquidate(
         remaining = open_only(positions)
         if not remaining:
             break  # 已无持仓，无需再平
-        if calc_margin_ratio(user, remaining, balance=balance) > position_maintenance_margin(position):
+        # ★ force=True（人工强平）时跳过门槛判断：导演要的就是“平掉它”，
+        #   而不是“看它该不该被平”。其余（巡检）路径仍然逐笔判门槛。
+        if not force and calc_margin_ratio(
+            user, remaining, balance=balance
+        ) > position_maintenance_margin(position):
             continue
 
         close_result = await close_position(

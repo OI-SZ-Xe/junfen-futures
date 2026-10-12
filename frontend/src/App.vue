@@ -28,9 +28,14 @@ import NewsTicker from '@/components/News/NewsTicker.vue'
 import AchievementToast from '@/components/Achievement/AchievementToast.vue'
 import EndingModal from '@/components/Ending/EndingModal.vue'
 import LiquidationModal from '@/components/Liquidation/LiquidationModal.vue'
+// ★ 手机端 ☰ 菜单（本轮 P1 补丁）：补回侧边栏在手机上隐藏后丢失的入口。
+//   挂在根组件（与其它全局浮层同层）：它需要能覆盖任何页面，
+//   而它内部用 AppDrawer 的 Teleport 渲染到 body。
+import MobileMenuSheet from '@/components/Mobile/MobileMenuSheet.vue'
 import RooftopScreen from '@/components/Rooftop/RooftopScreen.vue'
 import { SignalModal, SignalToast } from '@/components/Signal'
 import AppTour from '@/components/Tour/AppTour.vue'
+import { useMobileLayout } from '@/composables/useMobileLayout'
 import { setSessionExpiredHandler } from '@/utils/request'
 import { useGameStore, useSymbolStore, useThemeStore, useTourStore, useUserStore } from '@/stores'
 
@@ -47,6 +52,16 @@ const tourStore = useTourStore()
  * （UI 文档 6.6 要求上天台是全屏黑，不能有导航栏）。
  */
 const isBlankLayout = computed(() => route.meta.layout === 'blank')
+
+/**
+ * 是否手机端（决定要不要挂 ☰ 菜单）。
+ *
+ * ★★ 用 `v-if="isMobile"` 而不是 CSS 隐藏：
+ *   菜单里有 router-link 与登出按钮，CSS 隐藏会留一堆“看不见但可被 Tab 聚焦”
+ *   的链接（无障碍问题），也会让侧边栏与菜单两份导航同时在 DOM 里。
+ *   ⚠️ 手机端与桌面端的导航**本来就是不同结构**，不存在“同一份 DOM 两种样式”之说。
+ */
+const { isMobile } = useMobileLayout()
 
 /**
  * 全局连接状态条：任何页面都应能看到「行情中断」。
@@ -252,6 +267,17 @@ onBeforeUnmount(() => {
     <EndingModal />
     <SignalModal />
     <AppTour />
+
+    <!--
+      ================== 手机端 ☰ 菜单（本轮 P1 补丁） ==================
+      ★ 只在手机端挂载（v-if，见 script 里 isMobile 的说明）。
+      ★ 放在**最后**（层级最高）：它要被其它浮层能盖住（如强平弹窗），
+        但自己不能被侧边栏之类遮住 —— 放在列表末尾即可。
+      ⚠️ 它内部用 AppDrawer（Teleport 到 body，z-[900]），
+         而强平弹窗是 z-[3000]，因此爆仓时菜单会被盖住（这是对的：
+         损失信息优先于导航）。
+    -->
+    <MobileMenuSheet v-if="isMobile" />
   </div>
 </template>
 

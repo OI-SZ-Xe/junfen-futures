@@ -39,6 +39,7 @@ declare module 'vue' {
     LoanPanel: typeof import('./src/components/Loan/LoanPanel.vue')['default']
     MarketList: typeof import('./src/components/Market/MarketList.vue')['default']
     MobileBottomNav: typeof import('./src/components/common/MobileBottomNav.vue')['default']
+    MobileMenuSheet: typeof import('./src/components/Mobile/MobileMenuSheet.vue')['default']
     MobileOrderPanel: typeof import('./src/components/Mobile/MobileOrderPanel.vue')['default']
     MobilePositionCard: typeof import('./src/components/Mobile/MobilePositionCard.vue')['default']
     MobilePositionList: typeof import('./src/components/Mobile/MobilePositionList.vue')['default']

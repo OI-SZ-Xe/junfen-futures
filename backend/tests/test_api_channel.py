@@ -45,6 +45,8 @@ from app.models.position import Position
 from app.models.user import User
 from app.services import channel_engine, market
 from app.services.position import set_current_price
+# ★ 频道钱包抽象层：频道内的余额读写必须走它（不能碰 users.balance）
+from app.services.wallet import set_balance
 
 PASSWORD = "pass123456"
 
@@ -517,9 +519,19 @@ class TestPlayerList:
         set_current_price("MAT", "8.00")
         market.set_channel_prices_local(cid, {"MAT": "8.50"})
 
-        # ★ 同步把保证金从余额里扣掉（与 place_order 的行为保持一致）
+        # ★ 同步把保证金从**频道钱包**里扣掉（与 place_order 的行为保持一致）。
+        #
+        # ⚠️ 本轮修正：旧写法改的是 `holder.balance`（= users.balance，**大厅**的钱），
+        #   而 `/channel/{id}/players` 自「频道资金独立」改造起读的是
+        #   `channel_accounts.balance`（见 api/channel.py list_players）——
+        #   两边口径不同，于是断言会看到“没扣过保证金”的 100000。
+        #   频道仓的保证金本来就该从频道钱包出，所以这里改成走 wallet 抽象层。
+        #   预期值不变（100000 − 8 = 99992），因为加入频道时发放的初始资金
+        #   正好也是 100000（settings.INITIAL_BALANCE）。
         holder = (await session.execute(select(User).where(User.id == uid))).scalars().one()
-        holder.balance = Decimal("100000") - Decimal("8.00")
+        await set_balance(
+            session, holder, Decimal("100000") - Decimal("8.00"), channel_id=cid
+        )
 
         session.add(
             Position(
@@ -541,6 +553,7 @@ class TestPlayerList:
         item = resp.json()["players"][0]
 
         assert item["position_count"] == 1
+        # 频道钱包可用资金（已扣保证金 8.00）
         assert Decimal(str(item["balance"])) == Decimal("99992.00"), "余额（可用资金）已扣保证金"
         assert Decimal(str(item["unrealized_pnl"])) == Decimal("5.00")
         assert Decimal(str(item["margin_used"])) == Decimal("8.00")

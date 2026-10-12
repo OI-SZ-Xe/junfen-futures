@@ -188,3 +188,58 @@ export async function waitForAnyTourTarget(options: WaitForTargetOptions = {}): 
     })
   }
 }
+
+// ---------------------------------------------------------------------------
+// 等待**某一步的目标**变得可见（P1 补丁新增）
+// ---------------------------------------------------------------------------
+/** `waitForTargetVisible` 的参数 */
+export interface WaitForTargetVisibleOptions {
+  /** 超时（毫秒）。超时返回 false，**不抛异常** */
+  timeoutMs?: number
+  /** 轮询间隔（毫秒） */
+  intervalMs?: number
+  /** 可见性判定（测试可注入；默认用真实的 queryVisibleBox） */
+  isVisible?: (selector: string) => boolean
+}
+
+/**
+ * 等待某个选择器的目标变得**可见**。
+ *
+ * ★★ 为什么需要它（P1 实际 bug）
+ *   手机端的「行情 / 下单 / 持仓」三步在**抽屉里**。引导会先请求页面打开抽屉，
+ *   然后测量目标位置。但抽屉是 `v-show` 切换的：
+ *     · 打开动作是**异步**的（页面的 watch → 一次渲染 flush）；
+ *     · 且 `display:none` → 可见之间可能还隔着一帧布局。
+ *   只等固定两个 tick 就测量，**在真机上很容易测到尺寸为 0 的时刻** →
+ *   被判为「不可见」→ 整步被跳过（而那几步恰是手机端最该讲的）。
+ *   改成**轮询到可见为止**（有上限），既快又稳。
+ *
+ * ★★ 两种“不可见”必须区分开（否则会把“走错页面”拖慢 500ms）
+ *   ① 目标**根本不存在** → 立即返回 false，不等待。
+ *      这是“布局差异”（手机端没有 PC 的目标）或“整页无目标”（走错页面），
+ *      应由 `decideMissingTarget` 立即判定；等待只会拖慢提示的出现。
+ *   ② 目标**存在但不可见**（尺寸为 0 / 在视口外）→ 这很可能是“马上就好”
+ *      （抽屉正在打开），因此轮询等待，最多 `timeoutMs`。
+ *
+ * ⚠️ 超时返回 false 而**不抛异常**：调用方照常走 measure 的失败分支
+ *    （跳过 / 中止 + 可见提示），行为可控且可测。
+ */
+export async function waitForTargetVisible(
+  selector: string,
+  options: WaitForTargetVisibleOptions = {},
+): Promise<boolean> {
+  const { timeoutMs = 500, intervalMs = 40, isVisible = (s) => queryVisibleBox(s) !== null } = options
+  const deadline = Date.now() + timeoutMs
+
+  for (;;) {
+    if (isVisible(selector)) return true
+    // ① 根本不存在 → 不等（见上方说明）
+    if (typeof document !== 'undefined' && document.querySelector(selector) === null) {
+      return false
+    }
+    if (Date.now() >= deadline) return false
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, intervalMs)
+    })
+  }
+}

@@ -36,7 +36,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useTourStore } from '@/stores/tour'
 
-import { decideMissingTarget, hasAnyVisibleTourTarget, queryVisibleBox } from './guard'
+import { decideMissingTarget, hasAnyVisibleTourTarget, queryVisibleBox, waitForTargetVisible } from './guard'
 
 const tourStore = useTourStore()
 
@@ -212,25 +212,35 @@ watch(
      * 而“打开抽屉”是页面的事（引导不能直接改页面的 ref），
      * 因此只写请求值，由页面 watch 它并打开。
      *
-     * ⚠️ 处理一个“谁先执行”的时序问题：
-     *    页面的 watch 是**异步**的（Vue 的 watch 默认 pre-flush，在下一个 tick 前跑），
-     *    所以这里必须等两帧：一帧让页面应用 paneRequest，
-     *    一帧让抽屉的 v-show/transition 生效、元素有尺寸。
-     *    PC 步骤的 `step.mobilePane` 为 undefined → requestPane(null)，
-     *    于是自动关闭上一次的抽屉（保证进入无目标步骤时屏幕是干净的）。
+     * ★★ 为什么不再只等两个 tick（P1 修复）
+     *   打开抽屉是**异步**的（页面 watch → 一次渲染 flush），
+     *   而且 display:none → 可见之间可能还隔着一帧布局。
+     *   只等固定两个 tick 就测量，**在真机上很容易测到尺寸为 0 的时刻**
+     *   → 被判“不可见” → 整步跳过（而这几步恰是手机端最该讲的）。
+     *
+     *   现在改成：先等一次 flush（让 paneRequest 生效），
+     *   再**轮询等待目标真的可见**（最多 waitForTargetVisible 的 timeoutMs）。
+     *   ⚠️ 若目标**根本不存在**，`waitForTargetVisible` 会**立即**返回
+     *      （不等待）—— 否则“走错页面/手机端没有 PC 目标”这类情况
+     *      会被白白拖慢，手机上会表现为“点了下一步没反应”。
+     *
+     * PC 步骤的 `step.mobilePane` 为 undefined → requestPane(null)，
+     * 于是自动关闭上一次的抽屉（保证进入无目标步骤时屏幕是干净的）。
      */
     tourStore.requestPane(step.value?.mobilePane ?? null)
-    await nextTick()
-    // 抽屉是同一 tick 内切换 v-show 的，再等一帧让布局稳定（测试里也是这个节奏）
+    // 先等一次 flush：让页面把 paneRequest 应用到 mobilePane 上（异步 watcher）
     await nextTick()
 
-    // 先滚动目标到视口中央，再测量
+    // 再滚动目标到视口中央（如果它已经存在）
     const target = step.value?.target
     if (target) {
       const el = document.querySelector(target)
       el?.scrollIntoView({ block: 'center', behavior: 'auto' })
+
+      // 轮询等它真的可见（抽屉打开 / 布局稳定）——最多 500ms，不存在则立即返回
+      await waitForTargetVisible(target)
+      await nextTick()
     }
-    await nextTick()
     // ★ measure() 内部的失败分支已交给 guard：
     //   本步目标不可见时，要么**跳过**（布局差异），要么**中止 + 提示**
     //   （整页没有目标）。绝不再「无条件 next()」—— 那会让重播一路跳到结束页。

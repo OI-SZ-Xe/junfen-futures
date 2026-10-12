@@ -11,7 +11,18 @@
    · 未登录时右侧显示「登录」占位按钮：登录页尚未实现，点击给出明确提示，
      而不是给一个点了没反应的死按钮；
    · 手机端隐藏部分次要信息（余额仍保留），保证关键数字可见。
--->
+ *
+ *  ★★ 手机端 ☰ 菜单按钮（本轮 P1 补丁）
+ *     背景：手机端此前只有底部 5 个 Tab，**排行榜 / 成就 / 个人中心 /
+ *     加入频道 / 帮助 / 导演控制台 / 超级后台 全部没有入口**（真实可用性缺陷）。
+ *     桌面侧边栏是 `hidden lg:flex`（手机端隐藏），所以必须另给一个入口。
+ *
+ *     ★ 按钮只在**手机端**渲染（`v-if="isMobile"`，不是 CSS 隐藏）：
+ *       桌面端已经有完整侧边栏，再放一个 ☰ 是多余的视觉噪声；
+ *       而且 CSS 隐藏会留一个“看不见但可被 Tab 聚焦”的按钮（无障碍问题）。
+ *     ★ 它在最左侧（Logo 之前）：拇指从左边缘滑入是单手最容易够到的区域。
+ *     ★ 尺寸 ≥44px（`h-touch w-touch`）—— 触摸目标的硬要求。
+ -->
 
 <script setup lang="ts">
 import { computed } from 'vue'
@@ -20,11 +31,18 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import ThemeToggle from '@/components/common/ThemeToggle.vue'
+import { useMobileLayout } from '@/composables/useMobileLayout'
+import { useMobileMenu } from '@/composables/useMobileMenu'
 import { ROLE_LABELS, formatCompact } from '@/utils/format'
 import { useUserStore } from '@/stores'
 
 const userStore = useUserStore()
 const router = useRouter()
+
+/** 是否手机端（决定要不要显示 ☰） */
+const { isMobile } = useMobileLayout()
+/** 菜单开关（与根组件里的 MobileMenuSheet 共享同一份状态） */
+const { toggleMenu } = useMobileMenu()
 
 /** 角色徽标文案（导演/超管需要显眼，避免误操作） */
 const roleLabel = computed(() => ROLE_LABELS[userStore.role] ?? userStore.role)
@@ -96,8 +114,24 @@ async function handleLogout(): Promise<void> {
   <header
     class="flex h-app-header shrink-0 items-center justify-between gap-3 border-b border-border bg-bg-secondary px-3 sm:px-4"
   >
-    <!-- ---------- 左：Logo 与模式 ---------- -->
+    <!-- ---------- 左：☰（仅手机） + Logo 与模式 ---------- -->
     <div class="flex min-w-0 items-center gap-2 sm:gap-3">
+      <!--
+        ★★ 手机端 ☰ 菜单按钮（本轮 P1 补丁）：补回侧边栏在手机上隐藏后
+           丢失的全部入口（排行榜/成就/个人中心/频道/帮助/导演/超管）。
+      -->
+      <button
+        v-if="isMobile"
+        type="button"
+        class="flex h-touch w-touch shrink-0 items-center justify-center rounded-btn border border-border text-title-md text-text-primary transition-colors active:bg-bg-tertiary"
+        title="菜单（排行榜、成就、个人中心、频道、帮助…）"
+        aria-label="打开菜单"
+        data-testid="mobile-menu-button"
+        @click="toggleMenu"
+      >
+        ☰
+      </button>
+
       <span class="text-title-md leading-none">📊</span>
       <span class="truncate-1 text-title-sm text-text-primary">均分期货</span>
 

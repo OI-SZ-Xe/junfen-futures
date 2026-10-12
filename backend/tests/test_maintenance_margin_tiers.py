@@ -326,7 +326,9 @@ class TestPreCheckUsesOwnTier:
         margin = self._margin_for_usage(Decimal("100000"), "0.995")
         quantity = self._quantity_for_margin("8.10", 1, margin)
         result = await place_order(session, user, "MAT", "buy", quantity, 1)
-        assert result.symbol == "MAT"
+        # ⚠️ `OrderResult` 上**没有** `symbol` 字段（它的字段是 order/trade/position/price/…，
+        #    symbol 只在 `as_dict()` 里现拼）。旧写法 `result.symbol` 会抛 AttributeError。
+        assert result.order.symbol == "MAT"
         assert result.position is not None
         # 落库的持仓必须带上锁定的低杠杆门槛
         assert result.position.maintenance_margin_rate == LOW_RATE

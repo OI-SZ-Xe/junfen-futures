@@ -561,6 +561,12 @@ class TestDividendNotification:
             received=None,
             ts=None,
             event_type="dividend",
+            # ★ 本轮同步（频道资金独立）：`notify_dividend` 新增了 `channel_id`
+            #   （把分红通知归到对应钱包域的页面）。
+            #   正如上面 docstring 警告的：间谍签名没跟上时，
+            #   推送会全部抛 `unexpected keyword argument` 并被 except 吞掉 ——
+            #   表现就是“一条都没推”，日志里只有一行 WARNING。
+            channel_id=None,
         ):
             sent.append(
                 {
@@ -571,6 +577,7 @@ class TestDividendNotification:
                     "deducted": deducted,
                     "received": received,
                     "event_type": event_type,
+                    "channel_id": channel_id,
                 }
             )
             return 1
@@ -626,6 +633,8 @@ class TestDividendNotification:
         item = sent[0]
         assert item["user_id"] == user["id"]
         assert item["scope"] == "class"
+        # ★ Mode A 的分红通知 channel_id 应为 None（前端据此归到交易大厅）
+        assert item["channel_id"] is None
         assert item["event_type"] == "dividend", item
         assert Decimal(str(item["amount"])) == Decimal("50")
         assert Decimal(str(item["received"])) == Decimal("50")

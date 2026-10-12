@@ -162,22 +162,35 @@ function onMobileSelect(code: string): void {
  *   拿不到页面的 ref。因此在 tour store 里放一个请求值（paneRequest），
  *   页面 watch 它并执行 —— 引导只管声明意图，页面只管实现。
  *
- * ⚠️ 处理完必须 `clearPaneRequest()`：否则请求会一直留着，
- *    下次引导重播时抽屉会被“莫名其妙”地打开（而玩家可能已经在别的步骤）。
+ * ★★★ 这里曾经有一个真 bug（P1 修复）：**回声环**
+ *   原来页面处理完请求后调了 `tourStore.clearPaneRequest()`。于是：
+ *     ① 引导写 paneRequest = 'market'
+ *     ② 页面 watch 触发 → mobilePane = 'market' → 顺手把它清成 null
+ *     ③ 清成 null **又触发一次 watch**（值变了）→ mobilePane = null
+ *        → **抽屉被立刻关掉**
+ *     ④ 引导随后测量 → 元素尺寸为 0 → 判定“不可见” → 跳过整步
+ *   现象就是：抽屉闪一下就不见了，且那 3 步全被跳过。
+ *
+ *   修法：**paneRequest 是“期望状态”，不是一次性命令** ——
+ *     · 页面只负责把 UI 调成期望的样子，**不回写** store；
+ *     · 清空由引导自己负责（start / finish / skip / abort 时置 null）。
+ *   不再回写，回声环就不可能存在。
+ *
+ * ★ 为什么 watch **两个源**（paneRequest 与 index）：
+ *   只 watch paneRequest 时，若玩家在两步之间**手动关掉**了抽屉
+ *   （拖下把手），而下一步请求的又是同一个抽屉，值没变 → watch 不触发
+ *   → 抽屉不会重新打开 → 那一步又被跳过。
+ *   加上 index 后，每一步都会重新应用一次期望状态（同值时 Vue 不重渲染，代价为零）。
+ *
  * ⚠️ 只有 `isMobile` 时才处理：PC 端步骤的 mobilePane 恒为 undefined，
- *    这里即使被调到也只是把请求清掉，不会碰 PC 布局。
+ *    这里即使被调到也只是把 mobilePane 设回 null，不会碰 PC 布局。
  */
 watch(
-  () => tourStore.paneRequest,
-  (pane) => {
-    if (!isMobile.value) {
-      // PC 布局没有抽屉；把请求丢掉（保持 store 干净）
-      if (pane !== null) tourStore.clearPaneRequest()
-      return
-    }
-    // undefined/null 都表示“不需要任何抽屉” → 关掉当前那个
+  () => [tourStore.paneRequest, tourStore.index] as const,
+  ([pane]) => {
+    if (!isMobile.value) return
+    // undefined / null 都表示“不需要任何抽屉” → 关掉当前那个
     mobilePane.value = pane ?? null
-    tourStore.clearPaneRequest()
   },
 )
 // ===========================================================================

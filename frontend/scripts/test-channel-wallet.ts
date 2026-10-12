@@ -712,15 +712,28 @@ async function main(): Promise<void> {
     //   而 `[\s\S]*?` 可以跨过多个标签，于是只要**任意一处**带了 channel-id 就通过。
     //   实测：把桌面端那处删掉后 H6 仍然绿（假通过）—— 而那正是最需要抓的场景。
     //   改成计数后，少传一处就会变红。
+    //
+    // ★★ P1-2 更新（如实说明）：手机分支的**组件换了** ——
+    //   · 之前：桌面与手机**都是** `<OrderPanel>`（两处）
+    //   · 现在：桌面 `<OrderPanel>` + 手机 `<MobileOrderPanel>`（各一处）
+    //   断言意图（“两个分支都必须把 channel_id 传下去”）**完全不变**，
+    //   只是手机那处换成了另一个组件名。因此这里改成分别计数：
+    //   两种组件各一处，**合起来仍然是两处**（漏一个分支就会变红）。
+    //   ⚠️ 这个“两处”的约束是频道钱包的命门：漏传 = 订单落到大厅钱包，且不报错。
+    const pcOrderHits = (play.match(/<OrderPanel[^>]*?channel-id="channelId"/g) || []).length
+    const mobileOrderHits = (play.match(/<MobileOrderPanel[^>]*?channel-id="channelId"/g) || []).length
     check(
-      (play.match(/<OrderPanel[^>]*?channel-id="channelId"/g) || []).length === 2,
-      'H6 频道页把 channelId 传给 OrderPanel（桌面 + 手机两处）',
-      String((play.match(/<OrderPanel[^>]*?channel-id="channelId"/g) || []).length),
+      pcOrderHits === 1 && mobileOrderHits === 1,
+      'H6 频道页把 channelId 传给下单面板（桌面 OrderPanel + 手机 MobileOrderPanel 各一处）',
+      `PC ${pcOrderHits} / 手机 ${mobileOrderHits}`,
     )
+
+    const pcPosHits = (play.match(/<PositionList[^>]*?channel-id="channelId"/g) || []).length
+    const mobilePosHits = (play.match(/<MobilePositionList[^>]*?channel-id="channelId"/g) || []).length
     check(
-      (play.match(/<PositionList[^>]*?channel-id="channelId"/g) || []).length === 2,
-      'H7 频道页把 channelId 传给 PositionList（桌面 + 手机两处）',
-      String((play.match(/<PositionList[^>]*?channel-id="channelId"/g) || []).length),
+      pcPosHits === 1 && mobilePosHits === 1,
+      'H7 频道页把 channelId 传给持仓列表（桌面 PositionList + 手机 MobilePositionList 各一处）',
+      `PC ${pcPosHits} / 手机 ${mobilePosHits}`,
     )
     check(/hide-loan/.test(play), 'H8 频道页底部导航带 hide-loan')
     check(!/mobilePane === 'loan'/.test(play), 'H9 ★ 频道页**不再渲染**贷款抽屉')

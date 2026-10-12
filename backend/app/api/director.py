@@ -110,6 +110,12 @@ from app.services.engine import (
 )
 from app.services.liquidation import liquidate, sort_by_loss_desc
 from app.services.position import close_position, money
+from app.services.wallet import (
+    add_balance as add_wallet_balance,
+    ensure_channel_account,
+    get_balance as get_wallet_balance,
+    get_channel_account,
+)
 from app.ws.manager import manager
 
 logger = logging.getLogger(__name__)
@@ -239,6 +245,52 @@ async def _channel_positions(session: DbSession, channel_id: int, user_id: int) 
 def _entry_or_none(channel_id: int):
     """取频道引擎注册表条目（可能是 None）。"""
     return channel_engine.get_entry(channel_id)
+
+
+async def _channel_wallet_balance(session: DbSession, user: User, channel_id: int) -> Decimal:
+    """取玩家在**该频道**钱包的余额（供日志 / 成就 / 响应体使用）。
+
+    ★★ 为什么不直接用 `user.balance`：
+      那是 `users.balance` —— **大厅**的钱。频道内的任何“余额”语义
+      都应该是 `channel_accounts.balance`（频道资金独立）。
+      写错不会报错，只会得到一个与当前频道无关的合法数字。
+
+    ⚠️ 钱包缺失时**不让它把整个请求打挂**：本函数只用于展示/成就入参，
+      拿不到就退化成一个明确的异常（调用处都在 try 之外，
+      但正常流程（加入频道已建钱包）不会走到）—— 这里选择向上抛，
+      因为“数据不一致”比一个瞎猜的 0 更安全（与 wallet.get_balance 同口径）。
+    """
+    return await get_wallet_balance(session, user, channel_id)
+
+
+async def _ensure_channel_wallet(session: DbSession, user_id: int, channel: Channel) -> None:
+    """确保该玩家在**本频道**有钱包行（幂等，**绝不覆盖已有余额**）。
+
+    ★★ 为什么导演端也需要它（不是多余的保险）：
+      `channel_accounts` 是「频道资金独立」改造新加的表，**改造之前**
+      就已加入频道的成员在库里**没有钱包行**（清库脚本刻意不删 channel_members，
+      因为成员关系不是交易数据）。对这些成员直接 `get_balance / add_balance`
+      会抛 `CHANNEL_ACCOUNT_NOT_FOUND`（409）—— 导演想给一个老玩家加点钱
+      却收到 409，界面上无法解释。
+
+    ★ 用的是 `ensure_channel_account` —— 即 `join_channel` 接口与
+      频道 WS 连接处调的**同一个函数**（幂等：已存在则原样返回）。
+      不要另写一份“不存在则插入”的逻辑，那会出现两套口径。
+    """
+    if await get_channel_account(session, user_id, channel.id) is None:
+        await ensure_channel_account(
+            session,
+            user_id,
+            channel.id,
+            # 用频道自己的初始资金（导演可改），而不是系统默认 10 万
+            initial_fund=channel.initial_fund,
+        )
+        logger.info(
+            "为旧成员补建频道钱包 user=%s channel=%s initial_fund=%s",
+            user_id,
+            channel.id,
+            channel.initial_fund,
+        )
 
 
 # ===========================================================================
@@ -664,7 +716,11 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
             continue
 
         try:
-            result = await check_liquidation(session, player, positions)
+            # ★★ 必须传 channel_id（与导演强平端点同一类缺陷）：
+            #   巡检要判的是**本频道**持仓的保证金率，而余额必须取**频道钱包**。
+            #   不传 → channel_id=None（Mode A）→ 用大厅的钱去判频道的仓：
+            #   要么什么都发现不了（插针“打不死人”），要么用错的资金量误判。
+            result = await check_liquidation(session, player, positions, channel_id=channel_id)
         except Exception as exc:  # noqa: BLE001 - 单个玩家失败不影响其他人
             logger.error("插针巡检爆仓失败 user=%s channel=%s: %s", user_id, channel_id, exc)
             continue
@@ -673,6 +729,9 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
             continue
 
         victims.append(user_id)
+
+        # ★ 平仓后的**频道钱包**余额（响应/推送/成就都用它，不要用 player.balance）
+        wallet_balance = await _channel_wallet_balance(session, player, channel_id)
 
         # 广播强平通知（只发给当事玩家）+ 通知前端刷新余额
         try:
@@ -685,8 +744,14 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
                     result.total_pnl - result.total_fee - result.total_open_fee
                 ),
                 reason="insert_pin",
+                # ★★ 钱包域写进信封（与巡检路径同一约定，见 broadcast.py 的说明）：
+                #   不写的话信封是 GLOBAL，而频道页按信封过滤 →
+                #   **频道里被插针打爆的玩家根本看不到弹窗**（大厅页反而会弹）。
+                channel_id=channel_id,
                 detail={
                     "closed_count": len(result.closed),
+                    # ★ 载荷里也带一份（前端可能只读 payload 不读信封）
+                    "channel_id": channel_id,
                     # ★ 强平后的余额（结算后的值）。
                     #   ⚠️ 本条以前漏了这个字段 —— 而前端弹窗用 `balance_after`
                     #   显示「强平后余额」。只走导演强平时，那一格永远是空，
@@ -714,7 +779,14 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
                     "is_insolvent": bool(result.is_insolvent),
                 },
             )
-            await notify_player_update(user_id, balance=player.balance)
+            # ★ 推的是**频道钱包**余额；`extra` 带 channel_id ——
+            #   `notify_player_update` 本身**没有** channel_id 参数（不要臆造），
+            #   而前端读的是载荷里的 `data.channel_id`（见 stores/game.ts）。
+            await notify_player_update(
+                user_id,
+                balance=wallet_balance,
+                extra={"channel_id": channel_id},
+            )
         except Exception as exc:  # noqa: BLE001
             logger.debug("插针强平广播失败（忽略）: %s", exc)
 
@@ -726,8 +798,10 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
             {
                 "insert_caused_liquidation": True,
                 "symbols": list(symbols),
-                "balance": player.balance,
+                # ★ 同样用频道钱包余额（成就条件讨论的是玩家在本频道的处境）
+                "balance": wallet_balance,
                 "pnl": result.total_pnl,
+                "channel_id": channel_id,
             },
         )
 
@@ -769,7 +843,20 @@ async def force_liquidate(
     #   而统计会过滤掉「closed_count = 0 的空操作」。
     #   若不先平仓就拿不到 closed_count，空强平会被误计。
     if positions:
-        result = await liquidate(session, target, positions)
+        # ★★ 必传 `channel_id` 与 `force=True`（两个都是真实缺陷的修复）：
+        #   · channel_id —— 强平要平的是**本频道**的仓，钱也必须从**频道钱包**出。
+        #     旧实现漏传 → `liquidate()` 默认 channel_id=None（Mode A）→
+        #     用**大厅**的余额去算频道持仓的保证金率，并把平仓的钱加回大厅钱包。
+        #     （不报错，只是钱进了另一个钱包 —— 最难排查的一类。）
+        #   · force=True —— 导演强平是**人工**动作，契约是“强制平掉”，
+        #     不该被“逐笔门槛”门控（A145 改制后漏了这一条：健康的账号会平 0 笔）。
+        result = await liquidate(
+            session,
+            target,
+            positions,
+            channel_id=channel.id,
+            force=True,
+        )
         closed_count = len(result.closed)
         total_pnl = money(result.total_pnl)
         action_code = result.action.code if result.action else None
@@ -802,12 +889,16 @@ async def force_liquidate(
     #    计数器由 achievement.build_context 从 director_logs 自动统计 —— 上面已写日志。
     #    只在实际平了仓时才判：空操作不该让人拿到「导演亲儿子」。
     if closed_count > 0:
+        # ★ 余额用**频道钱包**（不是 target.balance = users.balance）：
+        #   本路径平的是频道持仓，成就条件里的“资产”应当是玩家在本频道的处境；
+        #   拿大厅余额去判会得到一个合法但与本次操作无关的数
+        #   （与 list_players / leave_channel 等处已修正的同类问题同一口径）。
         await safe_check_achievements(
             session,
             target,
             EVENT_DIRECTOR_LIQUIDATE,
             {
-                "balance": target.balance,
+                "balance": await _channel_wallet_balance(session, target, channel.id),
                 "pnl": total_pnl,
                 "channel_id": channel.id,
             },
@@ -818,6 +909,19 @@ async def force_liquidate(
     # ---------------------------------------------------------------
     # 广播与响应
     # ---------------------------------------------------------------
+    # ★★ 强平后的余额 = **频道钱包**的余额（不是 `target.balance` = 大厅的钱）。
+    #
+    #   本端点平的是**本频道**的仓、钱也从频道钱包出，因此：
+    #   响应体 / 导演日志 / 给玩家的 player_update 三处的“余额”
+    #   都必须是 `channel_accounts.balance`。
+    #   旧实现全用 `target.balance` → 玩家看到的“强平后余额”是个没动过的 10 万
+    #   （本轮测试实测：钱包 100012.9915，接口却返回 100000）。
+    #   这是与 list_players / leave_channel 等处**同一类**的“余额不属本域”问题。
+    #
+    #   ⚠️ 位置说明：放在 `commit()` 之后是为了读到**已落库**的最终值
+    #      （`liquidate()` 只 flush，commit 才是真正的结算点）。
+    wallet_balance = await _channel_wallet_balance(session, target, channel.id)
+
     if result is None:
         # 没有持仓：不广播强平（没发生强平），直接返回
         return DirectorLiquidateResponse(
@@ -826,7 +930,7 @@ async def force_liquidate(
             user_id=target.id,
             closed_count=0,
             total_pnl=money(0),
-            balance_after=money(target.balance),
+            balance_after=money(wallet_balance),
             action_code=None,
             action_label=None,
             unlocked=[],
@@ -842,8 +946,13 @@ async def force_liquidate(
                 result.total_pnl - result.total_fee - result.total_open_fee
             ),
             reason=payload.reason,
+            # ★★ 钱包域写进信封（与巡检/插针两条路径同一约定）：
+            #   强平弹窗要只出现在**对应的页面**上。
+            channel_id=channel.id,
             detail={
                 "closed_count": closed_count,
+                # ★ 载荷里也带一份（前端可能只读 payload 不读信封）
+                "channel_id": channel.id,
                 # ★ 强平后的余额（结算后的值）。前端弹窗用它显示「强平后余额」。
                 #   ⚠️ 以前这一格只在巡检路径给，导演强平时前端拿不到 ——
                 #   现场看到的就是“强平后余额”显示不出来。
@@ -865,7 +974,14 @@ async def force_liquidate(
                 "is_insolvent": bool(result.is_insolvent),
             },
         )
-        await notify_player_update(target.id, balance=target.balance)
+        # ★ 推送的是**频道钱包**的余额（前端在频道页用它刷新余额）
+        #   `notify_player_update` 没有 channel_id 参数（不要臆造）——
+        #   域由载荷里的 `channel_id` 表达，前端按它决定写哪个钱包。
+        await notify_player_update(
+            target.id,
+            balance=wallet_balance,
+            extra={"channel_id": channel.id},
+        )
     except Exception as exc:  # noqa: BLE001
         logger.debug("强平广播失败（忽略）: %s", exc)
 
@@ -876,7 +992,7 @@ async def force_liquidate(
         channel.id,
         closed_count,
         total_pnl,
-        target.balance,
+        wallet_balance,
         action_code,
     )
 
@@ -886,7 +1002,7 @@ async def force_liquidate(
         user_id=target.id,
         closed_count=closed_count,
         total_pnl=total_pnl,
-        balance_after=money(target.balance),
+        balance_after=money(wallet_balance),
         action_code=action_code,
         action_label=action_label,
         unlocked=[],
@@ -901,8 +1017,9 @@ async def force_liquidate(
     response_model=DirectorBalanceResponse,
     summary="修改玩家资金（敏感：需二次验证）",
     description=(
-        "给指定玩家加钱 / 扣钱（amount 正为加、负为减）。"
+        "给指定玩家在本**频道钱包**加钱 / 扣钱（amount 正为加、负为减）。"
         "需要在 body 里再传一次登录密码（confirm_password）。"
+        "★ 改的是 `channel_accounts.balance`（本频道钱包），不是大厅余额（A209）。"
     ),
 )
 async def adjust_balance(
@@ -914,6 +1031,11 @@ async def adjust_balance(
     """导演改资金（设计文档 13.1）。
 
     ★ 二次验证：这是最直接的「改钱」操作。
+
+    ★★ 改的是**本频道钱包**（`channel_accounts`），不是大厅余额（A209 拍板）：
+      导演端的每一个动作都是频道域的 —— 事件、插针、强平、踢人都在某个频道里，
+      “改资金”自然也不例外。旧实现改大厅余额，导致导演在频道里加钱时
+      **频道页看不到任何变化**（钱进了大厅），而响应与日志又都报大厅的数。
     """
     channel = await _require_channel_director(session, user, payload.channel_id)
     await _verify_sensitive_password(user, payload.confirm_password, action="balance")
@@ -928,8 +1050,25 @@ async def adjust_balance(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    balance_before = money(target.balance)
-    target.balance = money(balance_before + payload.amount)
+    # ★★ 先 ensure 再读/写：老成员可能没有钱包行（见 _ensure_channel_wallet 的说明）。
+    #    ⚠️ 顺序很重要 —— 写在读余额之后就晚了（读会先报 409）。
+    await _ensure_channel_wallet(session, target.id, channel)
+
+    balance_before = await get_wallet_balance(session, target, channel.id)
+    # ★★ 改的是**频道钱包**，不是大厅（A209 拍板：导演端所有动作都是频道域）
+    #
+    #   旧实现 `target.balance = money(balance_before + payload.amount)`：
+    #     · 直接改 `users.balance`（**大厅**）→ 导演在频道里给玩家加钱，
+    #       频道页**看不到任何变化**（钱进了大厅）；
+    #     · 而响应、两条日志、成就入参、WS 推送又都报大厅的数 —— 
+    #       界面上处处都是“合法但与本次操作无关”的数字。
+    #   与强平 / 插针那批（A204 / A206）是同一类「余额不属本域」。
+    #
+    #   ⚠️ 下面所有需要余额的地方都用 add_balance 的**返回值**，
+    #      不再读 target.balance —— 频道域下那是 Mode A 的钱。
+    balance_after = await add_wallet_balance(
+        session, target, payload.amount, channel_id=channel.id
+    )
 
     # 审计日志（audit_logs）+ 导演日志（director_logs）都写：
     #   前者是「玩家资产变动流水」，后者是「哪个导演干的」。
@@ -943,7 +1082,7 @@ async def adjust_balance(
                 "director_id": user.id,
                 "amount": float(payload.amount),
                 "balance_before": float(balance_before),
-                "balance_after": float(target.balance),
+                "balance_after": float(balance_after),
                 "reason": payload.reason,
             },
         )
@@ -958,34 +1097,47 @@ async def adjust_balance(
             "username": target.username,
             "amount": float(payload.amount),
             "balance_before": float(balance_before),
-            "balance_after": float(target.balance),
+            "balance_after": float(balance_after),
             "reason": payload.reason,
         },
         ip=get_client_ip(request),
     )
 
     # ★ 资金变动可能解锁余额类成就（负翁 / 双倍快乐 / 从零开始的异世界生活）
+    #   ★ 余额用**频道钱包**：成就条件讨论的是玩家在本频道的处境
+    #     （与强平 / 插针两条路径同一口径）。
     await safe_check_achievements(
         session,
         target,
         EVENT_BALANCE,
-        {"balance": target.balance, "delta": payload.amount},
+        {
+            "balance": balance_after,
+            "delta": payload.amount,
+            "channel_id": channel.id,
+        },
     )
 
     await session.flush()
     await session.commit()
 
     try:
-        await notify_player_update(target.id, balance=target.balance)
+        # ★ 推的是**频道钱包**余额 + 域标记
+        #   （`notify_player_update` 没有 channel_id 参数，域走 extra 载荷）
+        await notify_player_update(
+            target.id,
+            balance=balance_after,
+            extra={"channel_id": channel.id},
+        )
     except Exception as exc:  # noqa: BLE001
         logger.debug("资金变动通知失败（忽略）: %s", exc)
 
     logger.info(
-        "导演 %s 调整玩家 %s 资金：%s → %s（%+.4f，%s）",
+        "导演 %s 调整玩家 %s 资金（频道 %s）：%s → %s（%+.4f，%s）",
         user.id,
         target.id,
+        channel.id,
         balance_before,
-        target.balance,
+        balance_after,
         payload.amount,
         payload.reason,
     )
@@ -996,7 +1148,7 @@ async def adjust_balance(
         user_id=target.id,
         amount=money(payload.amount),
         balance_before=balance_before,
-        balance_after=money(target.balance),
+        balance_after=money(balance_after),
         message=f"资金已调整 {float(payload.amount):+.4f}",
     )
 
@@ -1260,6 +1412,17 @@ async def kick_player(
     balance_after: Optional[Decimal] = None
     if payload.close_positions:
         positions = await _channel_positions(session, channel.id, payload.user_id)
+        # ★★ 平仓前先确保有钱包行（否则平仓会直接报 409）：
+        #   `close_position` 会把「盈亏 − 手续费 + 释放保证金」写回
+        #   `add_balance(channel_id=position.channel_id)`，
+        #   而钱包不存在时 wallet 会抛 CHANNEL_ACCOUNT_NOT_FOUND —— 
+        #   于是“踢人并平仓”对一个**老持仓**（频道钱包表建表前就有的仓）
+        #   会直接失败，导演会看到 409 而不知道为何。
+        #   ⚠️ 只在**真的要平仓**（即钱会流动）时才补建 ——
+        #      否则“踢出一个从未在本频道交易过的老成员”会凭空给他一个钱包，
+        #      而那是谁都没要求的副作用。
+        if positions:
+            await _ensure_channel_wallet(session, target.id, channel)
         for position in sort_by_loss_desc(positions):
             if not position.is_open:
                 continue
@@ -1269,7 +1432,10 @@ async def kick_player(
             # 连带把「第一滴血」这类爆仓成就刷出来。
             await close_position(session, target, position, reason="manual")
             closed_count += 1
-        balance_after = money(target.balance)
+        # ★ 平仓后的余额 = **频道钱包**（不是 target.balance = 大厅的钱）
+        #   钱确实回到了频道钱包（close_position 按 position.channel_id 写入），
+        #   旧实现却上报大厅的数 —— 导演看到的“平仓后余额”与真实去向对不上。
+        balance_after = await _channel_wallet_balance(session, target, channel.id)
 
     # ---- 2. 删除成员记录 ----
     await session.delete(member)
@@ -1300,20 +1466,35 @@ async def kick_player(
 
     # 通知该玩家（若还有其它频道的连接）与导演
     try:
+        # ★ 余额用**频道钱包**，并带上域标记：
+        #   · 旧实现报 `target.balance`（大厅）—— 玩家被踢出频道时看到的是
+        #     大厅的钱，而他在本频道的钱（存档保留，D4）根本没显示；
+        #   · “没有钱包行”= 他在本频道没有资金（老成员从未走过钱包路径），
+        #     此时报 0 比拿大厅的数充数更真实。
+        #     ⚠️ 不要回退成 `target.balance` —— 那正是 A209 要修的那个 bug。
+        wallet = await get_channel_account(session, target.id, channel.id)
+        wallet_balance = (
+            money(wallet.balance) if wallet is not None else Decimal("0")
+        )
         await notify_player_update(
             target.id,
-            balance=target.balance,
-            extra={"kicked_from_channel": channel.id, "reason": payload.reason},
+            balance=wallet_balance,
+            extra={
+                "channel_id": channel.id,
+                "kicked_from_channel": channel.id,
+                "reason": payload.reason,
+            },
         )
     except Exception as exc:  # noqa: BLE001
         logger.debug("踢人通知失败（忽略）: %s", exc)
 
     logger.warning(
-        "导演 %s 将玩家 %s 踢出频道 %s（平仓 %d 笔，断开 %d 条连接，原因：%s）",
+        "导演 %s 将玩家 %s 踢出频道 %s（平仓 %d 笔，平仓后频道余额 %s，断开 %d 条连接，原因：%s）",
         user.id,
         target.id,
         channel.id,
         closed_count,
+        balance_after,
         disconnected,
         payload.reason,
     )

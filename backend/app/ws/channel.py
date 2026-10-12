@@ -44,7 +44,7 @@ from app.schemas.ws import WsMessageType, build_message, now_ms
 from app.services import market
 from app.services.broadcast import to_jsonable
 # ★ 频道钱包：频道 WS 首帧的 player_update 必须发**频道**余额（见下方说明）
-from app.services.wallet import get_balance
+from app.services.wallet import ensure_channel_account, get_balance, get_channel_account
 from app.ws.deps import (
     WsDb,
     authenticate_ws,
@@ -175,6 +175,47 @@ async def channel_ws(
         )
 
         positions = await _open_positions_snapshot(session, user.id, channel_id)
+
+        # ★★ 确保频道钱包存在（幂等）—— 这是本轮修「WS 卡死」的根位置。
+        #
+        #   问题描述：
+        #     旧实现直接调 `get_balance(...)`，而它在钱包缺失时会抛
+        #     `CHANNEL_ACCOUNT_NOT_FOUND`（409）。
+        #     本函数外层的 `except Exception` 会把这个异常**吞掉并断开连接** ——
+        #     于是客户端在收到 connected / channel_status / snapshot 之后，
+        #     **永远等不到 player_update**（表现为测试卡在 `receive_json()`），
+        #     而玩家侧看到的是“进了频道但余额是空的、随后连接就掉了”。
+        #
+        #   ★ 谁会没有钱包？（不是假设，是部署后的真实情况）
+        #     `channel_accounts` 是「频道资金独立」改造新加的表。
+        #     改造**之前**就已在频道里的成员，库里**没有**他们的钱包行。
+        #     清库脚本刻意不删 channel_members（成员关系不是交易数据），
+        #     所以这些人一直存在 —— 而他们一连频道就会踩到上面那条。
+        #
+        #   ★ 为什么在这里“补建”而不是让 get_balance 自动建：
+        #      `get_balance` 是**纯读**函数，在里面凭空造钱是危险的（见 wallet.py 的说明）。
+        #      而“连接频道”本身就是一个**确立会话状态**的动作 ——
+        #      与 `api/channel.join_channel` 完全一致（那个接口也是调 ensure_channel_account）。
+        #      因此这里调同一个函数：拿到本频道自己的 `initial_fund`，且**绝不覆盖已存在的余额**（D4）。
+        #      ⚠️ 只在缺失时才写，正常路径（已有钱包）零额外写入。
+        if await get_channel_account(session, user.id, channel_id) is None:
+            await ensure_channel_account(
+                session,
+                user.id,
+                channel_id,
+                # 用频道自己的初始资金（导演可改），而不是系统默认 10 万
+                initial_fund=channel.initial_fund,
+            )
+            # ★ ws 的 session 不自动提交（ws_db() 只提供会话）；
+            #   这里必须显式提交，否则连接一断开这次补建就回滚了。
+            await session.commit()
+            logger.info(
+                "为旧成员补建频道钱包 user=%s channel=%s initial_fund=%s",
+                user.id,
+                channel_id,
+                channel.initial_fund,
+            )
+
         # ★★ 余额用**频道钱包**（频道资金独立）：
         #   这是 CONNECT 时发给前端的**首帧 player_update**，
         #   前端用它初始化顶栏/侧边栏的余额显示。

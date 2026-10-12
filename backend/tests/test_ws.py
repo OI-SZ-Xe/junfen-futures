@@ -1412,7 +1412,19 @@ class TestChannelEndpoint:
         assert excinfo.value.code == WS_CLOSE_NOT_FOUND
 
     def test_member_receives_channel_state_and_positions(self, ws_env):
-        """成员连上 → connected（含频道信息与交易权限）+ channel_status + snapshot + player_update。"""
+        """成员连上 → connected（含频道信息与交易权限）+ channel_status + snapshot + player_update。
+
+        ★★ 本例恰好覆盖一个**真实部署场景**（本轮修 WS 卡死时发现）：
+           这里只插 `ChannelMember`、**故意不建 `channel_accounts` 行** ——
+           这正是「频道资金独立」改造**之前**就已加入频道的那些成员在库里的状态
+           （新表是后加的，老成员没有钱包行）。
+           旧实现的频道 WS 首帧直接 `get_balance()` → 抛
+           CHANNEL_ACCOUNT_NOT_FOUND → 被外层 `except Exception` 吞掉
+           → **player_update 永远不发**，客户端卡在 receive_json()（连接随后被断开）。
+           现在连接时会幂等补建钱包（与 join 同一条路径），因此本例不再挂。
+           ⚠️ 若将来有人把那个补建去掉，本例会重新挂住（而不是失败）——
+              这正是它的价值：它是那条修复的永久防线。
+        """
         info = self._make_channel(ws_env)
         user = ws_env.register("chan_member")
 

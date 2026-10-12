@@ -549,10 +549,31 @@ async function main(): Promise<void> {
     )
     const joinView: string = readFileSync(join(root, 'src/views/Channel/ChannelJoin.vue'), 'utf8')
     const store: string = readFileSync(join(root, 'src/stores/channel.ts'), 'utf8')
+    /**
+     * 共享导航配置（本轮 P1 补丁新增）。
+     *
+     * ★★ 为什么断言的位置变了（必须如实说明）
+     *   本用例原本断言「AppSidebar.vue 里出现 CHANNEL_SWITCH_QUERY」。
+     *   但本轮把导航项（含「加入其它频道」及其 query 参数）**抽到了
+     *   utils/navItems.ts**，理由：手机端 ☰ 菜单（MobileMenuSheet）
+     *   必须与桌面侧边栏用**同一份**导航配置，否则两处会静默漂移。
+     *
+     *   → 断言意图（“换频道参数取自常量，不写死字面量”）**完全未变**，
+     *     只是它现在成立的位置是共享模块。
+     *   ⚠️ 同时保留了“侧边栏里不再有字面量”这一条（这是真正的红线）。
+     */
+    const navItems: string = readFileSync(join(root, 'src/utils/navItems.ts'), 'utf8')
 
     check(sidebar.includes('返回当前频道'), '侧边栏：含「返回当前频道」')
     check(sidebar.includes('加入其它频道'), '侧边栏：含「加入其它频道」入口')
-    check(sidebar.includes('CHANNEL_SWITCH_QUERY'), '侧边栏：换频道参数取自常量（不写死字面量）')
+    check(
+      navItems.includes('CHANNEL_SWITCH_QUERY'),
+      '共享导航配置：换频道参数取自常量（不写死字面量）',
+    )
+    check(
+      !/switch:\s*'1'/.test(sidebar) && !/switch:\s*'1'/.test(navItems),
+      '共享导航配置：没有把 switch=1 写成字面量（常量是唯一来源）',
+    )
     check(
       !sidebar.includes('channelStore.current?.name }}</span>'),
       '侧边栏：旧的「当前频道」独立块已移除（避免两个入口指向同一处）',
