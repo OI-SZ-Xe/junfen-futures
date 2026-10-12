@@ -75,6 +75,14 @@ const STEPS = [
     script: 'test:director-apply',
     label: '申请成为导演入口（登录/注册/帮助页入口 + 点击真的跳转）',
   },
+  {
+    script: 'test:achievement-condition',
+    label: '成就解锁条件（42 条翻译 + 三种状态 DOM + 不剧透隐藏成就）',
+  },
+  {
+    script: 'test:mobile-back-home',
+    label: '手机端「返回交易大厅」置顶项（4 个页面都能回大厅）',
+  },
   { script: 'test:mobile-p0', label: '手机端 P0（引导变体 / 下单面板 / 持仓卡片 / 震动）' },
   { script: 'test:mobile-p1', label: '手机端 P1 补丁（引导抽屉 + ☰ 菜单入口）' },
   { script: 'test:mobile-p1-2', label: '手机端 P1-2（频道页特化 + 贷款 Sheet）' },

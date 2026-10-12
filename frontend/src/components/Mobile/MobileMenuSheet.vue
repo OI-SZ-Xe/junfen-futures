@@ -28,6 +28,35 @@
     把「登出」放进菜单底部既省顶栏空间，又符合“菜单 = 所有次要操作”的心智。
     确认弹窗与文案与桌面端 `AppHeader.handleLogout` **完全一致**（含二次确认：
     教室共用设备，误点登出会丢当前会话）。
+
+  ★★ 【本轮】置顶项「🏠 返回交易大厅」（docs/08 A212）
+    现象（用户反馈）：手机端从 ☰ 菜单进入排行榜 / 成就 / 个人中心 / 帮助后，
+    **无法再回到交易大厅**。
+
+    诊断结论（三段，按用户要求逐条给）：
+      1) 底部导航在 /game/leaderboard、/game/achievements 等页面**不显示** ——
+         因为 `MobileBottomNav` 只在 `views/Home.vue` 与 `ChannelPlay.vue` 的模板里
+         渲染，**不在根布局**。那些页面的 DOM 里根本没有它。
+      2) 因此也谈不上「点行情 Tab 回不去」（那个 Tab 在那页不存在）。
+      3) 不是路由问题，也不是 Tab 高亮/切换逻辑问题，而是**入口缺失**：
+         `MAIN_NAV_ITEMS` 里的「交易大厅」被 `hideInMobileMenu` 隐藏了
+         （理由：手机端由底部导航承担）—— 而底部导航并不在这些页面上。
+         两个设计各自都成立，合在一起就出了一个**盲区**。
+         属 `docs/09` **S2「数据在写、只缺出口」**的变体：这里缺的是**退路**。
+
+    修法（选了“置顶项”而不是“让底部导航全局可用”）：
+      · 在菜单**最顶部**加一条常驻的「🏠 返回交易大厅」（`MOBILE_HOME_ITEM`）；
+      · 它**在账户概览卡之上** —— 退路必须在打开菜单后第一眼就能点到，
+        不需要滚动（菜单在小屏上是要滚的，见下方 height=85vh 的说明）；
+      · 用它自己的 `goHome()` 而不是 `<router-link>`：
+        ★ 因为**已经在交易大厅时点它不会改变 route.path**，
+          `<router-link>` + `watch(route.path)` 的组合会“点了没反应”
+          （菜单不关、页面不变）—— 这正是本轮要避免的那一类 bug。
+          `goHome()` 先关菜单再导航（已在目标页则不重复 push）。
+      · 为什么不用「去掉 hideInMobileMenu」：那会把「交易大厅」插进主导航列表中间
+        （排行榜上方），不再是一个明确的“退路”；而且那个数组是与桌面侧边栏共用的。
+     ⚠️ 频道页上它同样出现：频道内点它会离开频道回到全局大厅（'/'），
+        这正是“交易大厅”这个名字的含义（频道内的回退入口仍是「返回当前频道」）。
 -->
 
 <script setup lang="ts">
@@ -45,6 +74,7 @@ import {
   DIRECTOR_NAV_ITEMS,
   HELP_NAV_ITEMS,
   MAIN_NAV_ITEMS,
+  MOBILE_HOME_ITEM,
   SUPER_DIRECTOR_NAV_ITEMS,
   buildChannelNavItem,
   isNavItemActive,
@@ -94,6 +124,9 @@ const superItems = computed<NavItem[]>(() =>
 /** 是否在频道内（决定要不要显示「加入其它频道」） */
 const inChannel = computed(() => channelStore.inChannel)
 
+/** 置顶项：「返回交易大厅」是否高亮（只有在 `/` 上时） */
+const atHome = computed(() => isNavItemActive(MOBILE_HOME_ITEM, route.path))
+
 /** 角色徽标（导演/超管显眼提示，与顶栏一致） */
 const roleLabel = computed(() => ROLE_LABELS[userStore.role] ?? userStore.role)
 
@@ -124,6 +157,28 @@ watch(
 /** 关闭菜单（遮罩点击 / 把手拖动 / ✕ 都走这里） */
 function onDrawerUpdate(open: boolean): void {
   if (!open) closeMenu()
+}
+
+/**
+ * 返回交易大厅（置顶项）。
+ *
+ * ★★ 为什么用按钮 + 自己的处理函数，而不是 `<router-link :to="{ name: 'home' }">`
+ *   已在 `/` 上时点击它**不会改变 route.path** ——
+ *   而菜单自动关闭靠的是 `watch(() => route.path)`。
+ *   两者相遇的后果：点了以后菜单不关、页面不变，玩家的判断是「点了没反应」。
+ *   因此：**先关菜单，再判断要不要导航**。
+ *
+ * ★★ 路由名与路径都从 `MOBILE_HOME_ITEM` 取，**这里绝不再写一遍 'home' / '/'**。
+ *   原因（本轮的注入验证当场拆穿过一次）：
+ *     · 第一版这里写的是 `router.push({ name: 'home' })` + `route.path !== '/'` ——
+ *       于是 navItems 里那个 `name` 字段**只是装饰**（改了它行为不变）。
+ *       同一个量（目标路由）存在两处口径，正是 docs/09 **S8**，而且不会报错。
+ */
+function goHome(): void {
+  closeMenu()
+  if (route.path !== MOBILE_HOME_ITEM.match) {
+    void router.push({ name: MOBILE_HOME_ITEM.name })
+  }
 }
 
 /**
@@ -169,6 +224,32 @@ async function handleLogout(): Promise<void> {
     @update:model-value="onDrawerUpdate"
   >
     <div class="flex flex-col gap-3 p-3">
+      <!--
+        ============ ★★ 置顶项：返回交易大厅（docs/08 A212） ============
+        ★ 最上面第一个元素 —— 退路必须打开菜单就能看到、不用滚。
+        ★ 用 <button> + goHome()（而不是 router-link）：已在「/」时点击
+          **不会改变 route.path**，那样 watch(route.path) 不会关菜单，
+          玩家会以为“点了没反应”。goHome() 先关菜单再按需导航。
+        ★ data-mobile-back-home：给行为测试与现场排查留的钩子
+          （不许靠文案去选元素 —— 文案一改测试就静默失效）。
+      -->
+      <button
+        type="button"
+        class="flex min-h-touch w-full items-center gap-3 rounded-card border px-3 text-body font-medium transition-colors"
+        :class="
+          atHome
+            ? 'border-accent/60 bg-accent/15 text-accent'
+            : 'border-accent/40 bg-bg-primary/50 text-text-primary active:bg-bg-tertiary'
+        "
+        title="返回交易大厅（行情 / K 线 / 下单）"
+        data-mobile-back-home
+        @click="goHome"
+      >
+        <span class="shrink-0 text-title-md leading-none">{{ MOBILE_HOME_ITEM.icon }}</span>
+        <span class="truncate-1">{{ MOBILE_HOME_ITEM.label }}</span>
+        <span v-if="atHome" class="ml-auto shrink-0 text-[10px] text-accent">当前页面</span>
+      </button>
+
       <!-- ================= 账号概览（余额 + 角色） ================= -->
       <!--
         ★ 为什么把余额放这里：手机端底部导航没有余额位（频道页顶部才有），

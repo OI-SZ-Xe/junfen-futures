@@ -567,6 +567,18 @@ export interface Achievement {
   description?: string | null
   hidden: boolean
   unlocked: boolean
+  /**
+   * 解锁条件（**后端翻译好的中文**，如「第一次爆仓时解锁」）。
+   *
+   * ★ 后端仍然**不下发原始 trigger**（那是判定用数据，会把玩梗成就剧透光）。
+   *   下发的只是一句话 —— 文案真源在后端 `services/achievement_condition.py`，
+   *   前端**只做展示**，不参与任何判定（否则就是第二套规则，会漂移）。
+   *
+   * ⚠️ 为 null 的唯一情形：**未解锁的隐藏成就**（那种成就不出现在列表里，
+   *    该值只在下游有别的入口时才可能被看到）—— 此时界面显示「???」，
+   *    不编造、不猜测。旧后端（没有这个字段）返回 undefined，同样显示「???」。
+   */
+  condition_text?: string | null
 }
 
 /** 已解锁成就 */
@@ -575,6 +587,8 @@ export interface UnlockedAchievement {
   name: string
   description?: string | null
   unlocked_at: string
+  /** 解锁条件（后端翻译好的中文）；已解锁成就必定有值（含隐藏成就） */
+  condition_text?: string | null
 }
 
 /** 成就列表 */

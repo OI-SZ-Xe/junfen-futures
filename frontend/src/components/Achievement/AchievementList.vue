@@ -9,8 +9,9 @@
    · 未解锁：灰色锁图标 + "???" + 隐藏描述 → locked 分支
    · 隐藏成就：完全不显示，解锁后才出现 → 由**后端**保证（见下）
    · 点击成就弹出详情                → 点击弹 ElMessageBox
+   · ★ 「怎么操作得到这个成就」        → 每张卡片多一行「解锁条件：XXX」
 
-  ★★ 三个关键设计决定
+  ★★ 四个关键设计决定
 
   1) **隐藏成就不在列表里，不是前端过滤掉的**
      后端 `/api/achievement/list` 直接**不返回**未解锁的隐藏成就
@@ -21,15 +22,24 @@
      **不点开、不编造内容**：后端没给这些成就的定义，
      编一段占位描述就是假的（而且会剧透）。
 
-  2) **不显示触发条件**（后端刻意不下发 trigger，见 schemas/achievement.py）
-     所以未解锁成就只显示「未解锁」，绝不写「达成条件：XXX」——
-     那条信息前端根本拿不到，写出来只能是编的。
-     这也是本项目「不发明规则」原则的直接体现。
+  2) ★★ **显示解锁条件，但条件是后端翻译好的一句话（docs/08 A211，撤销 A58 旧裁定）**
+     旧做法：「解锁条件不公开」，因为前端拿不到 trigger（后端刻意不下发）。
+     新需求：玩家希望看到「怎么操作得到了这个成就」。
+     ★ 正确的做法**不是**把原始 trigger（`{type:'liquidation',count:1}`）下发给前端 ——
+       那既剧透，又会让前端多出一套「规则解读」而与后端判定漂移。
+       改为：后端把 trigger 翻译成一句中文（`condition_text`）下发，前端**只展示**。
+     ★ 展示规则（与后端 condition_text_for 一一对应）：
+       · 已解锁（含隐藏成就）  → 显示具体条件
+       · 未解锁的普通成就      → **也显示**具体条件（这正是本需求的目的：告诉玩家怎么做）
+       · 未解锁的隐藏成就      → 显示「???」（condition_text 为 null / 缺失，一律不猜）
+     ⚠️ 所以 `conditionOf()` 是「有值就用、没值才打码」——
+        **绝不**在拿不到值时编一句「达成条件：XXX」。
 
   3) **未解锁的描述用「???」而不是隐藏字符**
      需求要求「隐藏描述」。我用固定三问号而不是留空：
      留空会让卡片塌陷成一条线，看不出「这里本来有内容」；
      三问号保留了版式的完整感，又确实没泄露任何信息。
+     （同一条理由也适用于解锁条件：拿不到值时用「???」而非空字符串。）
 
   ★ 图案为什么用 emoji 而不是图标库
      成就共数十条，一条一个图标需要引入图标组件库（体积代价大）。
@@ -106,6 +116,28 @@ function iconOf(code: string): string {
 }
 
 // ===========================================================================
+// 解锁条件（后端翻译好的中文；见文件头说明 2）
+// ===========================================================================
+/**
+ * 取一条成就的「解锁条件」展示文本。
+ *
+ * ★★ 优先级（**只降级、不猜测**）：
+ *   1) 后端给了 condition_text → 直接用（这是唯一真源）
+ *   2) 没给，且是「未解锁的隐藏成就」→ "???"（刻意保密）
+ *   3) 其它情况（旧后端没这个字段 / 字段为空）→ "达成特定条件"
+ *      —— 这句与后端 `CONDITION_FALLBACK_TEXT` **逐字相同**。
+ *      为什么不用空字符串或「—」：旧后端（字段缺失）下若不写任何东西，
+ *      界面会变成「未解锁但没有任何线索」，回退到改造前的状态；
+ *      写一个与后端免责文案一致的句子，既不欺骗也不假装知道。
+ */
+function conditionOf(item: Achievement): string {
+  const text = item.condition_text
+  if (typeof text === 'string' && text.length > 0) return text
+  if (item.hidden && !item.unlocked) return '???'
+  return '达成特定条件'
+}
+
+// ===========================================================================
 // 列表
 // ===========================================================================
 /** 全部可见成就 */
@@ -147,8 +179,8 @@ const filterOptions = computed(() => [
 /**
  * 点击成就 → 弹出详情。
  *
- * ⚠️ 详情里**不包含触发条件**（后端不下发 trigger，见文件头说明 2）。
- *    只显示：名称、描述（未解锁则打码）、解锁状态。
+ * ★ 详情里显示的条件与卡片上**同一个来源**（`conditionOf()`），
+ *   不会出现「卡片说 A、弹窗说 B」这种两套口径（docs/09 S8）。
  */
 async function openDetail(item: Achievement): Promise<void> {
   const title = item.unlocked ? item.name : '未解锁成就'
@@ -160,11 +192,9 @@ async function openDetail(item: Achievement): Promise<void> {
 
   const status = item.unlocked ? '✅ 已解锁' : '🔒 尚未解锁'
 
-  // 不编造条件：明确告诉玩家条件不可见，而不是留一句会被误解为空白的文字。
-  // ⚠️ 这里必须是普通转义的 \n（字符串字面量里的真实换行会直接报语法错误）。
-  const conditionLine = item.unlocked
-    ? ''
-    : '\n\n（解锁条件不公开 —— 这是本游戏的刻意设计，避免剧透。）'
+  // ★ 「怎么操作得到」（docs/08 A211）：文案由后端翻译，前端只展示。
+  //   未解锁的隐藏成就仍然是「???」—— 那是后端 condition_text=null 的语义。
+  const conditionLine = `\n\n🔑 解锁条件：${conditionOf(item)}`
 
   try {
     await ElMessageBox.alert(
@@ -279,6 +309,7 @@ onMounted(() => {
               : 'border-border bg-bg-secondary opacity-70 hover:opacity-100'
           "
           :title="item.unlocked ? item.name : '未解锁'"
+          :data-achievement-code="item.code"
           @click="openDetail(item)"
         >
           <!-- 图标：已解锁彩色，未解锁灰锁 -->
@@ -313,6 +344,23 @@ onMounted(() => {
           >
             {{ item.unlocked ? item.description || '—' : '???' }}
           </p>
+
+          <!--
+            ★ 解锁条件（docs/08 A211）：告诉玩家「怎么操作得到这个成就」。
+              · 已解锁（含隐藏成就） / 未解锁的普通成就 → 具体条件
+              · 未解锁的隐藏成就 → ???（后端 condition_text=null）
+              · 旧后端（字段缺失）→ 「达成特定条件」（与后端均邸文案逐字相同）
+            ⚠️ 取值一律走 conditionOf()，**不在模板里另写一套判断**：
+              卡片与弹窗必须同一个来源，否则就是「同一量两套口径」（docs/09 S8）。
+          -->
+          <p
+            class="mt-1 flex items-start gap-1 text-[10px] leading-snug"
+            :class="item.unlocked ? 'text-text-secondary' : 'text-text-disabled'"
+            data-achievement-condition
+          >
+            <span class="shrink-0" aria-hidden="true">🔑</span>
+            <span class="line-clamp-2">解锁条件：{{ conditionOf(item) }}</span>
+          </p>
         </li>
 
         <!--
@@ -324,6 +372,7 @@ onMounted(() => {
           v-if="lockedHiddenCount > 0 && filter !== 'unlocked'"
           class="cursor-default rounded-card border border-dashed border-border bg-bg-secondary/60 p-2.5"
           title="隐藏成就：解锁后才会显示内容"
+          data-achievement-hidden-placeholder
         >
           <div class="mb-1.5 flex items-center gap-2">
             <span
@@ -335,6 +384,14 @@ onMounted(() => {
           <div class="text-caption text-text-disabled">???</div>
           <p class="mt-0.5 text-[10px] text-text-disabled">
             还有 <span class="num-mono">{{ lockedHiddenCount }}</span> 个隐藏成就
+          </p>
+          <!-- 条件也一起打码：占位格与真格子版式一致（否则会看出「藏了东西」） -->
+          <p
+            class="mt-1 flex items-start gap-1 text-[10px] leading-snug text-text-disabled"
+            data-achievement-condition
+          >
+            <span class="shrink-0" aria-hidden="true">🔑</span>
+            <span>解锁条件：???</span>
           </p>
         </li>
       </ul>

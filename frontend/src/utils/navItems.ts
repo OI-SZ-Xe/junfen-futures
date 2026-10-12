@@ -162,6 +162,34 @@ export const HELP_NAV_ITEMS: NavItem[] = [
 ]
 
 /**
+ * ★★ 手机端 ☰ 菜单的**置顶项**：「返回交易大厅」（docs/08 A212）
+ *
+ * 【为什么必须是单独一项，而不能靠底部导航的「行情」Tab】
+ *   实测（诊断结论）：底部导航 `MobileBottomNav` 只在 `views/Home.vue` 与
+ *   `views/Channel/ChannelPlay.vue` 的模板里渲染，**不在根布局里** ——
+ *   也就是说在 /game/leaderboard、/game/achievements、/profile、/help、
+ *   /director、/admin 这些页面上，底部导航**压根不存在**，自然也没有「行情」Tab。
+ *   因此“让行情 Tab 任何页面都可用”意味着把该组件提升到全局布局，
+ *   而它的 `select` 事件语义是「开关**本页**的抽屉」（抽屉状态属于页面）——
+ *   提升会引入全局/页面两份状态，改动面大且破坏现有设计。
+ *   → 选**置顶项**方案（最小改动、与现有导航完全一致的路由名跳转）。
+ *
+ * 【为什么不在 MAIN_NAV_ITEMS 里把「交易大厅」的 hideInMobileMenu 去掉】
+ *   那样虽然也能回去，但会把它混进主导航列表的中间（在「排行榜」上方），
+ *   不再是一个“退路”入口；且 MAIN_NAV_ITEMS 是与桌面侧边栏共用的，
+ *   在那边多加一个语义不同的项会弄乱侧边栏。
+ *
+ * ⚠️ `match: '/'` 与 `isNavItemActive` 的精确匹配规则一致：
+ *    只有在**正好在交易大厅**时才高亮（否则 `startsWith('/')` 会让所有页面都高亮）。
+ */
+export const MOBILE_HOME_ITEM: NavItem = {
+  name: 'home',
+  label: '返回交易大厅',
+  icon: '🏠',
+  match: '/',
+}
+
+/**
  * 判断某个导航项是否处于「当前页面」。
  *
  * ★ match 为空 = 纯入口项（如「加入其它频道」），不高亮任何页面。

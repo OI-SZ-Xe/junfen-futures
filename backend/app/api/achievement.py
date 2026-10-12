@@ -17,9 +17,17 @@
 #   注意不能反过来写成「隐藏且已解锁」，那样隐藏成就在解锁后才第一次出现，
 #   玩家会以为自己触发了 bug。
 #
-# 【trigger 不下发】
-#   成就的触发条件不下发给前端（理由见 schemas/achievement.py）：避免剧透 + 避免
-#   前端把 trigger 当规则来源。因此响应里没有 trigger 字段。
+# 【trigger 不下发，但下发**翻译好的中文条件**（docs/08 A211，撤销 A58 旧裁定）】
+#   旧做法：连同「解锁条件」文案一起不给（理由是前端拿不到 trigger，写出来只能是编的）。
+#   新做法：原始 trigger 仍然不下发；改由后端翻译成一句中文（`condition_text`）下发。
+#     · 文案真源只有一处：services/achievement_condition.py
+#     · 前端只做展示，不参与判定（不会出现「前端以为的条件」与后端不一致）
+#     · 已解锁成就（含隐藏）与未解锁的普通成就都显示条件；
+#       未解锁的隐藏成就该字段为 null（前端显示「???」）
+#   ⚠️ 「未解锁的隐藏成就不出现在列表里」这条既有行为**没有改动**，
+#      因此列表接口里那个 `hidden and not is_unlocked` 分支在当前过滤规则下
+#      是**防御性**的（写了但暂时走不到）—— 留着它是为了让规则完整、
+#      将来若有人放开过滤也不会意外剧透。
 
 from __future__ import annotations
 
@@ -36,6 +44,8 @@ from app.schemas.achievement import (
     AchievementOut,
     UnlockedAchievementOut,
 )
+# ★ 条件文案的唯一真源（后端翻译，见 docs/08 A211）
+from app.services.achievement_condition import condition_text_for, describe_condition
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +101,12 @@ async def list_achievements(
                 description=achievement.description,
                 hidden=achievement.hidden,
                 unlocked=is_unlocked,
+                # 未解锁的隐藏成就 → None（前端显示「???」）；其余给出中文条件
+                condition_text=condition_text_for(
+                    achievement.trigger,
+                    hidden=achievement.hidden,
+                    unlocked=is_unlocked,
+                ),
             )
         )
 
@@ -130,6 +146,8 @@ async def list_unlocked(
             name=achievement.name,
             description=achievement.description,
             unlocked_at=link.unlocked_at,
+            # 已解锁成就一律给条件（含隐藏成就：解锁后就能看到自己是怎么拿到的）
+            condition_text=describe_condition(achievement.trigger),
         )
         for link, achievement in rows
     ]

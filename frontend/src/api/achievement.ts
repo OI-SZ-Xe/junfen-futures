@@ -15,10 +15,15 @@
  *      ⚠️ 也别把 locked_hidden_count 当成「有 N 个格子的详情可点」——
  *      后端不提供它们的内容，点了只能显示自己的编造文案。
  *
- *   2) **响应里没有 trigger**（触发条件）。这是后端刻意的设计：
- *      下发 trigger 会剧透玩梗成就，也可能让前端误把它当成规则来源。
- *      → 因此「怎么解锁」的说明**前端不许编**（编了就是假的）。界面上只说
- *      「未解锁」与「解锁时间」，不猜条件。
+ *   2) **响应里有 `condition_text`（解锁条件的**中文**说明），但没有 `trigger`**。
+ *      后端的做法（docs/08 **A211**，**撤销**了 A58 的旧裁定）：
+ *        · 原始 `trigger`（`{type:'liquidation',count:1}`）**仍然不下发** ——
+ *          它是判定用数据，下发了会把玩梗成就剧透光，还可能被前端误当成规则来源；
+ *        · 改下发后端翻译好的一句话（`condition_text`），文案真源在后端
+ *          `services/achievement_condition.py`。前端**只展示**。
+ *      → 因此界面上可以且应该显示「解锁条件：第一次爆仓时解锁」这类文案；
+ *        ⚠️ 但**不允许**前端自己根据 code 推测条件（那就是第二套规则，必然漂移）。
+ *        `condition_text` 为 null 时表示「不该看到」（未解锁的隐藏成就）→ 显示「???」。
  *
  *   3) `unlocked` 返回的是**裸数组**（不是 {items:[...]}），因为后端
  *      `response_model=List[UnlockedAchievementOut]`。这一点与 list 不同，
@@ -33,6 +38,7 @@ import type { AchievementList, UnlockedAchievement } from '@/types/model'
  *
  * 返回 `items` / `total` / `unlocked_count` / `locked_hidden_count`。
  * `total` 是**可见**成就数（不含未解锁的隐藏成就）。
+ * 每个 item 带 `condition_text`（中文解锁条件，见文件头说明 2）。
  */
 export function getAchievements(): Promise<AchievementList> {
   return request.get<AchievementList>('/achievement/list', undefined, { _silent: true })

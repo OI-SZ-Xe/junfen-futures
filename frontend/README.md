@@ -3261,7 +3261,7 @@ npm run test:ui             # 全部一起跑
 而本项目有明确纪律：**噪音会掩盖真正的失败**。
 ★ 只新增、不修改，既有 9 个 runner 全部回归通过（且 stderr 仍为 0 行）。
 
-### 测试运行器的编译选项（`run-test-director-apply-entry.mjs` 与其它 runner 的唯一差别）
+### 测试运行器的编译选项（`run-test-director-apply-entry.mjs` 与其它 runner 的差别）
 
 `hoistStatic: false`。原因：帮助页有多个大块纯静态子树，编译器会把它们
 **字符串化**成 `_createStaticVNode`（实测 8 处），运行时走 `insertStaticContent()` ——
@@ -3271,3 +3271,75 @@ npm run test:ui             # 全部一起跑
 改为在**测试**编译时关掉静态提升 —— 只影响编译期优化，Vue 保证渲染等价，
 **生产构建（vite）不受影响**。
 ⚠️ 其它 runner 若将来挂载「含大块静态子树」的页面也会撞到同一个崩溃（**响亮**，不会静默变绿）。
+
+> 现状（第三十八节后）：**这三个 runner 都开了 `hoistStatic: false`** ——
+> `run-test-director-apply-entry.mjs`、`run-test-achievement-condition.mjs`、
+> `run-test-mobile-back-home.mjs`。其余 runner 仍是默认值（它们没挂载那种页面）。
+
+---
+
+## 三十八、成就解锁条件（A211）+ 手机端「返回交易大厅」（A212）
+
+> 本轮两个需求：① 成就页面显示「怎么操作得到这个成就」；
+> ② 手机端从 ☰ 菜单进去之后回不到交易大厅。
+> 对应 `docs/08` **A211**（撤销 **A58** 旧裁定）与 **A212**。
+
+### 一、成就解锁条件：后端翻译，前端只展示
+
+**为什么不是“把 trigger 下发给前端”**：
+· `trigger` 是判定用数据（`{type:'liquidation',count:1}`），下了会把玩梗成就剧透光；
+· 前端如果拿结构自己算，就成了**第二套规则**（必然与后端判定漂移）。
+
+**做法**：后端新增 `services/achievement_condition.py`，把 34 个 `trigger.type`
+翻译成一句中文（`condition_text`）随 `/achievement/list` 与 `/achievement/unlocked` 下发。
+**原始 `trigger` 仍然不下发**。
+
+| 成就状态 | 界面 |
+|:--|:--|
+| 已解锁（含隐藏成就） | 🔑 解锁条件：第一次爆仓时解锁 |
+| 未解锁的**普通**成就 | 同上（**这就是本需求的目的**） |
+| 未解锁的**隐藏**成就 | 🔑 解锁条件：???（后端 `condition_text = null`） |
+
+三条纪律：
+1. 翻译表必须与 `ACHIEVEMENT_TRIGGER_TYPES` **一一对应**，且**导入期自检**（漏一个就 `RuntimeError`）；
+   白名单外的脏数据则在运行时兜底为「达成特定条件」，**不崩**。
+2. 卡片与弹窗共用同一个 `conditionOf()`（防「同一量两套口径」S8）。
+3. 前端**拿不到值时不编造**：`???`（隐藏未解锁）或后端那句均邸文案。
+
+### 二、手机端「返回交易大厅」：诊断结论先说清
+
+| 问题 | 结论 |
+|:--|:--|
+| 底部导航在 `/game/leaderboard`、`/game/achievements` 等页面显示吗？ | **不显示** —— `MobileBottomNav` 只在 `Home.vue` 与 `ChannelPlay.vue` 里渲染，**不在根布局** |
+| 那点「行情」Tab 能回 `/` 吗？ | 前提不成立（那里没有该 Tab） |
+| 是路由问题还是 Tab 高亮问题？ | **都不是**。是**出口缺失**（`MAIN_NAV_ITEMS` 里的交易大厅被 `hideInMobileMenu` 隐藏，而底部导航并不在这些页面上） |
+
+**修法**：`MobileMenuSheet` 顶部置顶项「🏠 返回交易大厅」（`MOBILE_HOME_ITEM`）。
+
+两个必须记住的细节：
+- 用 `<button>` + `goHome()`（**先关菜单再导航**）。
+  ★ 已在 `/` 上时点击**不会改变 `route.path`**，而关菜单靠 `watch(route.path)` ——
+  用 `router-link` 会变成“点了没反应”（本轮特意避开的坑）。
+- 置顶项在**账户概览卡之上**（退路要打开菜单就能点到，不用滚）。
+
+### 三、自动化（两条新用例，已接进 `verify:all`）
+
+| 命令 | 验什么 | 项数 |
+|:--|:--|:--|
+| `npm run test:achievement-condition` | 真实 store + 真实组件：三种状态 DOM、弹窗同一来源、旧后端降级、占位格、源码接线 | **28** |
+| `npm run test:mobile-back-home` | 诊断（A 段源码事实）+ 置顶位置 + 点击真跳转 + **四个页面逐个验证** | **35** |
+| `python scripts/verify_achievement_condition.py`（后端） | **42 条成就 + 34 个 type 逐条翻译** + 兜底 + 隐藏规则 + AST 接线 | **38** |
+
+> `npm run verify:all` 现为 **17 项 / 590 项断言**，全绿；3 个新 runner 的 stderr 均为 0 行。
+
+### 四、本轮踩到的两个坑（都是“验证环节自己失真”）
+
+| # | 坑 | 修法 |
+|:-:|:--|:--|
+| 1 | **`{ ... }` 块在 Python 里不是代码块而是集合字面量** —— 我把 TS 测试里那种 `section()` + `{ }` 的写法搬到后端验证脚本里，直接 `SyntaxError` | 后端脚本去掉大括号，用平铺语句 |
+| 2 | **Windows GBK 控制台把 `UnicodeEncodeError` 抛在“打印标题”那一步** —— 一条断言都没跑，看起来像“测试崩了” | 脚本开头 `sys.stdout.reconfigure(encoding='utf-8')`（与前端 `run-all-tests.mjs` 强制 `PYTHONIOENCODING` 同一理由） |
+| 3 | ★★ **注入验证拆出一个真缺陷**：`goHome()` 里原本写的是 `router.push({ name: 'home' })`（硬编码），于是 `MOBILE_HOME_ITEM.name` **只是装饰** —— 把配置改错，点击行为竟然一切正常（测试只红了 B7/E1） | 改为 `router.push({ name: MOBILE_HOME_ITEM.name })` + 新增断言 E2b（组件里**不许**出现 `name: 'home'`），并把注入③的期望扩到 `B7/E1/C1` |
+
+还有两个写法上的教训（已改成 AST/剥注释）：
+- `check("condition_text=" in src)` —— tokenize 把名字与 `=` 之间加了空格，**这条断言永远红**（但会让人以为是产品代码的问题）；改用 AST 找「调用里有没有这个关键字」。
+- 所有「源码里有 X」的断言都**先剥注释**：本轮的文件头注释里就写着 `condition_text`/`解锁条件`，不剥的话“模板被删掉”也测不出来。
