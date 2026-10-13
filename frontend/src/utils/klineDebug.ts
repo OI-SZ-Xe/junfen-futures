@@ -73,6 +73,27 @@ export interface KlineDebugState {
   hasChart: boolean
   /** 系列是否存在 */
   hasSeries: boolean
+  /**
+   * ★ 十字光标是否已订阅（`subscribeCrosshairMove` 真的调过了）。
+   *
+   * ★★ 为什么要单列它：把“图例没反应”拆成两个**完全不同**的原因 ——
+   *     · `subscribed=false` → 接线断了（代码问题，我们要修的）
+   *     · `subscribed=true` 但事件总数仍为 0 → 库没把事件送到回调
+   *       （多半是坐标/尺寸对不上，或指针没真的落在图上）
+   *   没有这个字段时，两种情形在报告里长得一模一样。
+   */
+  subscribed?: boolean
+  /** 容器尺寸（px）。chart 建不起来时这两项通常是 0 */
+  containerW?: number
+  containerH?: number
+  /**
+   * ★ 容器中心点上“最上面”的那个元素是否在容器内部。
+   *
+   * `undefined` = 浏览器不支持 `elementFromPoint`（或取不到容器）；
+   * `false` = **有东西挡在图表上面**（如引导遮罩 / 弹窗）——
+   * 这种情况下图表看得见，但十字光标**永远不会触发**（指针被遮挡层接走了）。
+   */
+  hitTopInside?: boolean
   /** 已应用到图上的历史根数 */
   barsLength: number
   /** 是否已挂载（onMounted 之后） */
@@ -113,6 +134,20 @@ interface DebugStore {
 /** 存储键。用 localStorage 而不是 URL 参数为主：刷新后仍然有效，便于连续观察 */
 const STORAGE_KEY = 'kline:debug'
 
+/**
+ * 用户是否在本次会话里**显式**开关过（`__KLINE_DEBUG__.on()/off()`）。
+ *
+ * ★★ 为什么需要它（本轮修正的第二个诊断缺陷）：
+ *   旧实现只在**第一次** `attachKlineDebug()` 时读一次开关标志：
+ *     if (!w.__KLINE_DEBUG__) { state.enabled = readFlag(); ... }
+ *   后果有两个，方向相反但都是错：
+ *     · 用户已把 localStorage 置 1，但组件是**第二个实例**（或刷新外的重挂），
+ *       标志不会重读 → 调试已开却什么都不记；
+ *     · 反过来，用户已经 `.off()` 了，但下一次挂载又不会重置 → 以为关了实际还在记。
+ *   现在：只要用户没在本次会话里显式开/关过，每次组件登记都重读一次标志。
+ */
+let explicitOverride = false
+
 const state: DebugStore = {
   enabled: false,
   events: [],
@@ -120,18 +155,39 @@ const state: DebugStore = {
   reasons: [],
   on() {
     state.enabled = true
+    explicitOverride = true
     // eslint-disable-next-line no-console
     console.info('[KLineDebug] 已开启。现在把鼠标放到 K 线图上，然后执行 __KLINE_DEBUG__.report()')
   },
   off() {
     state.enabled = false
+    explicitOverride = true
   },
   clear() {
     state.events = []
     state.reasons = []
+    // ★ 连“组件现场状态”一起清（本轮修正）：
+    //   `state` 是**模块级单例**，组件卸载/重挂后旧数据会一直留着。
+    //   只清 events 不清 state，会出现“报告说 chart=有，而当前页面根本没有图表”
+    //   —— 与原来“永远说没有记录”是同一种错误的两个方向。
+    state.state = null
   },
+  /**
+   * 登记组件现场状态。
+   *
+   * ★★ 为什么**不**再判 `enabled`（本轮修正的关键缺陷，彩排被它带偏了）：
+   *   修复前的写法是 `if (!state.enabled) return` —— 而开关是**用户手动**开的：
+   *     · 组件在 `onMounted` 里就登记过了（那时开关通常还是关的）→ 什么都没存；
+   *     · 用户随后在 Console 执行 `__KLINE_DEBUG__.on()`；
+   *     · 若此后**一条十字光标事件都没发生**（恰恰就是出问题的情形），
+   *       就再也不会有人去登记 → `state.state` 永远为 null →
+   *       `report()` 打印「组件状态: 没有记录（说明 KLineChart 没挂载…）」
+   *   —— **报告本身把结论带到了错误方向**（彩排报告里就是这么写的，
+   *      而实际上 `__KLINE_DEBUG__.instanceId` 分明是 1，说明组件挂载过）。
+   *   现在无条件登记：调用方本来就已经把对象构造好了，存一个引用几乎零成本，
+   *   换来的是“无论开关何时打开，report() 都能说出实情”。
+   */
   mark(partial) {
-    if (!state.enabled) return
     state.state = { ...(state.state ?? ({} as KlineDebugState)), ...partial }
   },
   record(event) {
@@ -171,13 +227,28 @@ const state: DebugStore = {
       lines.push(`页面     : ${s.href}`)
       lines.push(`组件实例 : #${s.instance}  dataKey=${s.dataKey}`)
       lines.push(`图表/系列: chart=${s.hasChart ? '有' : '无'}  series=${s.hasSeries ? '有' : '无'}  mounted=${s.mounted}`)
+      lines.push(
+        `十字光标 : ${s.subscribed === undefined ? '（未记录）' : s.subscribed ? '已订阅 ✓' : '⚠️ 未订阅'}` +
+          `  容器尺寸=${s.containerW ?? '?'}×${s.containerH ?? '?'}`,
+      )
+      lines.push(
+        `中心点命中: ${
+          s.hitTopInside === undefined
+            ? '（未记录）'
+            : s.hitTopInside
+              ? '图表自己在接事件 ✓'
+              : '⚠️ 被其它元素遮挡'
+        }`,
+      )
       lines.push(`历史根数 : ${s.barsLength}`)
       lines.push(
         `图例状态 : 时间=${s.legendTimeText ?? '（空）'}  涨跌=${s.legendChangeText ?? '（空）'}  ` +
           `OHLC=${s.legendBar ? `O=${s.legendBar.open} H=${s.legendBar.high} L=${s.legendBar.low} C=${s.legendBar.close}` : '（无）'}`,
       )
     } else {
-      lines.push('组件状态 : ⚠️ 没有记录（说明 KLineChart 没挂载，或跑的是没有本通道的旧包）')
+      lines.push(
+        '组件状态 : 未登记（页面确实没有 K 线图，或 KLineChart 尚未挂载）',
+      )
     }
 
     const domLegend =
@@ -216,7 +287,33 @@ const state: DebugStore = {
 /** 根据记录给出**可执行的**结论（而不是让用户自己对照一堆字段） */
 function verdict(): string {
   if (!state.enabled) return '未开启调试，先执行 __KLINE_DEBUG__.on() 再悬停。'
-  if (!state.state) return 'KLineChart 未挂载（或旧包）：请确认页面是交易页且构建已更新。'
+  if (!state.state) {
+    return (
+      '页面上没有 K 线组件（或它还没挂载）。\n' +
+      '  注意：本通道已挂在 window.__KLINE_DEBUG__ 上 → **说明跑的就是带本模块的构建**，\n' +
+      '  不需要再怀疑“是不是旧包”（旧包根本不会挂这个对象）。'
+    )
+  }
+  if (state.state.hasChart === false) {
+    return (
+      '组件已挂载，但**图表实例没建起来**（chart=无）→ 容器取不到尺寸或 createChart 失败。\n' +
+      '  请把本报告里的 containerW/containerH 发回（0×0 是典型症状）。'
+    )
+  }
+  if (state.state.subscribed === false) {
+    return (
+      '图表建了，但**十字光标没订阅上**（subscribed=false）→\n' +
+      '  这是真正的接线缺陷（图例永远不会有反应）。请把本报告发回。'
+    )
+  }
+  if (state.state.hitTopInside === false) {
+    return (
+      '⚠️ 图表中心点上有**遮挡物**（hitTopInside=false）——\n' +
+      '  指针事件被它接走了，所以十字光标从未触发、图例也不会出现。\n' +
+      '  常见元凶：新手引导遮罩（fixed inset-0 z-[4000]）、未关闭的弹窗/抽屉。\n' +
+      '  处理：关掉遮挡物后再悬停。（这不是 K 线图本身的问题）'
+    )
+  }
   if (!state.state.hasSeries) return '图表系列尚未创建 → 先确认图上有 K 线（无数据时不会有 tooltip）。'
   if (state.events.length === 0) {
     return (
@@ -265,6 +362,13 @@ export function attachKlineDebug(instanceId: number): void {
       state.enabled = false
     }
     w.__KLINE_DEBUG__ = Object.assign(state, { instanceId })
+  } else if (!explicitOverride) {
+    // ★ 不是第一次挂载、且用户没显式开关过 → 重新读一次标志（见 explicitOverride 说明）
+    try {
+      state.enabled = readFlag()
+    } catch {
+      /* 忽略 */
+    }
   }
   state.mark({
     instance: instanceId,

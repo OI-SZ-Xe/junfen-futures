@@ -93,8 +93,8 @@ from app.services.achievement import (
     EVENT_INSERT,
     safe_check_achievements,
 )
+from app.services.announcement import publish_announcement
 from app.services.broadcast import (
-    broadcast_announcement,
     broadcast_channel_status,
     broadcast_event,
     broadcast_liquidation,
@@ -1160,7 +1160,11 @@ async def adjust_balance(
     "/announce",
     response_model=DirectorActionResponse,
     summary="广播公告",
-    description="向频道内所有连接推送一条公告（type=announcement）。",
+    description=(
+        "向频道内所有连接推送一条公告（type=announcement），"
+        "**并写入新闻表** —— 玩家端刷新/重进频道后仍能从 "
+        "`GET /api/channel/{id}/news` 拉到（P1-5）。"
+    ),
 )
 async def announce(
     payload: DirectorAnnounceRequest,
@@ -1168,17 +1172,28 @@ async def announce(
     session: DbSession,
     request: Request,
 ) -> DirectorActionResponse:
-    """导演广播公告（无副作用，ws/director 侧也允许直接发）。"""
+    """导演广播公告。
+
+    ★★ 【P1-5 修复】本端点以前**只广播不落库**（docstring 甚至写着「无副作用」）。
+      后果：接口返回 `delivered=1`，但 `/api/channel/{id}/news` 里没有这条，
+      玩家端一旦重拉新闻列表（刷新/重进频道）公告就**消失**。
+      现在广播与落库收敛到 `services.publish_announcement()`：
+        · REST（本端点）与 WS（ws/director.py）两条路径行为一致；
+        · 写库用 `kind='signal'`（公告必须被看到，见 models/news.py）；
+        · `source='director'` 与前端 `pushNews({source:'director'})` 对齐。
+    """
     channel = await _require_channel_director(session, user, payload.channel_id)
 
-    delivered = await broadcast_announcement(channel.id, payload.content)
+    delivered, ts = await publish_announcement(
+        session, channel_id=channel.id, content=payload.content
+    )
 
     await _write_director_log(
         session,
         director_id=user.id,
         channel_id=channel.id,
         action="announce",
-        detail={"content": payload.content, "delivered": delivered},
+        detail={"content": payload.content, "delivered": delivered, "news_ts": ts},
         ip=get_client_ip(request),
     )
     await session.commit()

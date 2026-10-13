@@ -85,6 +85,25 @@ class ShimNode {
     return this.childNodes[0] ?? null
   }
 
+  /**
+   * parentElement（DOM 标准）：父节点**是元素**时返回它，否则 null。
+   *
+   * ★★ 为什么必须补（两个真需求，不是为测试而测试）：
+   *   1) lightweight-charts 卸载时会调
+   *        el.parentElement.removeChild(el)
+   *      桩里没这个属性 → 拿到 `undefined` →
+   *      `null !== undefined` 为真 → 调 removeChild 抛 TypeError
+   *      → **组件一卸载就崩**，测试根本走不到后面的断言。
+   *   2) `KLineChart.markDebugState()` 的 DOM 探测也是：
+   *        containerRef.value?.parentElement?.querySelector('[data-kline-legend]')
+   *      没这个属性时探测恒为 undefined（诊断报告里就看不出“图例到底在不在 DOM”）。
+   *   ★ 必须返回 **null** 而不是 undefined：DOM 规范如此，而库用 `!== null` 判断。
+   */
+  get parentElement() {
+    const parent = this.parentNode
+    return parent && parent.nodeType === 1 ? parent : null
+  }
+
   get lastChild() {
     return this.childNodes[this.childNodes.length - 1] ?? null
   }
@@ -132,10 +151,24 @@ class ShimNode {
     return this._data
   }
 
-  /** 元素上的所有文本（递归拼接，用于断言「界面上到底显示了什么」） */
+  /** 元素上的所有文本（递归拼接，用于断言「界面上到底显示了什么」）
+   *
+   * ★★ 为什么必须**排除注释节点**（本轮修正的保真度缺陷）：
+   *   真实 DOM 的 textContent 只拼接**文本节点**（nodeType 3），
+   *   注释（nodeType 8）不计入。旧实现把注释也拼进去了，后果是：
+   *     · 组件里的 `<!-- 注释 -->` 会阫入 textContent →
+   *       `textContent.includes('开')` 可能被**注释里的“开”字**满足，
+   *       于是断言在“图例根本没渲染”时也会变绿（**假绿**）；
+   *     · 而且断言失败时打印出来的文本里混着注释，极难读
+   *       （本轮就出现过：“开 / 高 / 低 / 收：均按该根自己的方向着色”
+   *         —— 那是注释，不是图例内容）。
+   */
   get textContent() {
-    if (this.nodeType !== 1) return this._text
-    return this.childNodes.map((c) => (c.nodeType === 1 ? c.textContent : c._text)).join('')
+    if (this.nodeType === 3) return this._text
+    if (this.nodeType !== 1) return ''
+    return this.childNodes
+      .map((c) => (c.nodeType === 1 || c.nodeType === 3 ? c.textContent : ''))
+      .join('')
   }
 
   set textContent(value) {
@@ -186,6 +219,80 @@ class ShimNode {
   }
 
   /**
+   * clientWidth / clientHeight（**K 线图必须**）。
+   *
+   * ★★ 为什么补这两个（P1-1 回归测试需要）：
+   *   `KLineChart.createChart()` 用 `container.clientWidth / clientHeight`
+   *   作为图表初始化尺寸，`handleResize()` 也靠它们判断“容器有没有尺寸”。
+   *   本桩以前**没有**这两个属性 → 组件拿到 `undefined` →
+   *   `width <= 0` 对 `undefined` 求值为 false（静默穿过判断），
+   *   于是 `chart.resize(undefined, undefined)` —— 图是坏的但**不报错**。
+   *   语义与 offsetWidth/Height 保持一致（都取 _rect）。
+   */
+  get clientWidth() {
+    if (this._rect) return this._rect.width
+    // ★ 与 getBoundingClientRect() 保持一致：开了布局模拟时，没显式 setRect 的节点
+    //   也应当有一个“看起来正常”的尺寸。
+    //   否则 `createChart({width: container.clientWidth})` 会拿到 0 →
+    //   图表 0×0 → **十字光标永远不触发**（而这不是产品 bug，是桩的假象）。
+    if (autoLayout.enabled || globalThis.__JF_AUTO_LAYOUT__ === true) {
+      if (this._isEffectivelyHidden()) return 0
+      return autoLayout.defaultRect.width
+    }
+    return 0
+  }
+
+  get clientHeight() {
+    if (this._rect) return this._rect.height
+    if (autoLayout.enabled || globalThis.__JF_AUTO_LAYOUT__ === true) {
+      if (this._isEffectivelyHidden()) return 0
+      return autoLayout.defaultRect.height
+    }
+    return 0
+  }
+
+  /**
+   * canvas 的 2D 上下文。
+   *
+   * ★★ 为什么必须提供（P1-1 回归测试的前提）：
+   *   lightweight-charts 是 canvas 渲染库，`canvas.getContext('2d')` 返回 falsy
+   *   它就直接不画（有的版本还会抛错）。本桩以前**完全没有**这个方法，
+   *   于是“真实组件挂载”型测试根本跑不起来。
+   *   上下文用 Proxy 返回：任何未实现的绘图 API 都返回无副作用的函数，
+   *   因此库内部无论调什么都不会崩（与 scripts/test-kline-hover.ts 同一套做法 ——
+   *   那里已验证这套 Proxy 足以让真实库完成 createChart + setData + 派发十字光标）。
+   */
+  getContext(type) {
+    if (String(this.tagName) !== 'CANVAS') return null
+    if (type !== '2d') return null
+    if (!this._ctx) {
+      const gradient = { addColorStop() {} }
+      const canvas = this
+      this._ctx = new Proxy(
+        { canvas },
+        {
+          get(target, prop) {
+            if (prop in target) return target[prop]
+            const name = String(prop)
+            if (name === 'measureText') return () => ({ width: 0 })
+            if (name === 'createLinearGradient' || name === 'createPattern') return () => gradient
+            if (name === 'getImageData' || name === 'createImageData') {
+              return () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 })
+            }
+            // 其余绘图 API 一律返回无害的空函数
+            return () => undefined
+          },
+          set(target, prop, value) {
+            target[prop] = value
+            return true
+          },
+        },
+      )
+    }
+    return this._ctx
+  }
+
+  /**
    * 焦点相关。
    *
    * ★ 为什么必须提供：
@@ -233,6 +340,18 @@ class ShimNode {
       return this._rect ?? autoLayout.defaultRect
     }
     return this._rect ?? ZERO_RECT
+  }
+
+  /**
+   * getClientRects（DOM 标准里返回“每个行盒一个矩形”的集合）。
+   *
+   * ★ 库（fancy-canvas 的 DevicePixelContentBoxBinding._invalidateBitmapSize）
+   *   会调它来算 canvas 的实际像素尺寸。本桩以前只实现了
+   *   getBoundingClientRect → 库直接抛 “getClientRects is not a function”。
+   *   这里返回单元素数组（与 0/1 个行盒的真实情形一致）。
+   */
+  getClientRects() {
+    return [this.getBoundingClientRect()]
   }
 
   /**
@@ -362,6 +481,31 @@ class ShimNode {
 
   hasAttribute(name) {
     return Object.prototype.hasOwnProperty.call(this.attributes, name)
+  }
+
+  /**
+   * toggleAttribute（DOM 标准）。
+   *
+   * ★ lightweight-charts 内置的 TradingView logo 元素会调它
+   *   （`el.toggleAttribute('data-dark', ...)`）—— 没有这个方法时
+   *   **createChart 整个抛错**，组件挂载直接失败。
+   *   返回值与标准一致：切换后属性是否存在。
+   */
+  toggleAttribute(name, force) {
+    const has = this.hasAttribute(name)
+    const shouldHave = typeof force === 'boolean' ? force : !has
+    if (shouldHave) this.setAttribute(name, '')
+    else this.removeAttribute(name)
+    return shouldHave
+  }
+
+  /** 标准里 element.id 映射到 id 属性（部分库会读） */
+  get id() {
+    return this.attributes.id ?? ''
+  }
+
+  set id(value) {
+    this.setAttribute('id', value)
   }
 
   // ---------- 事件 ----------
@@ -524,10 +668,68 @@ class ShimDocument extends ShimNode {
     this.appendChild(this.documentElement)
     this.activeElement = null
     this.visibilityState = 'visible'
+    /**
+     * ★★ `document.defaultView`（= window）。
+     *
+     * 为什么必须有（踩过的真事）：
+     *   lightweight-charts 底层的 fancy-canvas 是通过
+     *     canvas.ownerDocument.defaultView
+     *   去找 window 的（见 node_modules/fancy-canvas/canvas-element-bitmap-size.js
+     *   的 canvasElementWindow()），再用它读 devicePixelRatio。
+     *   本桩以前没有这个属性 → 库拿到 `undefined` →
+     *   `this._window.devicePixelRatio` 抛 TypeError → **组件挂载直接崩**，
+     *   于是“挂真实组件的测试”根本写不下去（只能靠自建 canvas 桩绕开，
+     *   而那就绕过了 KLineChart 本身）。
+     *   真正赋值在 installDom()（那里才造得出 window）。
+     */
+    this.defaultView = null
   }
 
   createElement(tagName) {
     return new ShimNode(1, String(tagName))
+  }
+
+  /**
+   * `document.elementFromPoint(x, y)` —— 光标位置上“最上面”的那个元素。
+   *
+   * ★★ 为什么需要它（P1-1 的关键诊断手段）:
+   *   「悬停没反应」最常见的原因不是代码没接好，而是**有东西挡在上面**——
+   *   本项目就有一个现成的例子：新手引导的遮罩 `fixed inset-0 z-[4000]`，
+   *   它在整个视口之上，会接走所有指针事件（彩排的执行器自己就记录了
+   *   “引导遮罩会吃掉点击”）。此时**图表看得见、图例永远出不来**，
+   *   而 `handlexCrosshairMove` 一条事件也收不到（十字光标从未触发）。
+   *
+   *   浏览器里这是原生 API，能直接回答“点到的是谁”；
+   *   本桩用文档顺序近似“最上面”：遍历全部元素，返回**最后一个**
+   *   命中该点的元素（后追加的在后 → 近似 z 顺序）。够测试用了。
+   */
+  elementFromPoint(x, y) {
+    const hits = []
+    /**
+     * ⚠️ 忽略 `pointer-events: none` 的元素（近似）。
+     *
+     * 真实浏览器的 elementFromPoint **不会**返回这类元素（它们收不到指针事件）。
+     * 本项目里恰好很关键：悬停图例与「悬停查看该根 OHLC」提示都是
+     * `pointer-events-none`（故意的，否则鼠标滑上去会卡住十字光标）。
+     * 不排除它们的话，探测会把“图例浮在图上”误报成“有遮挡物”。
+     * 本桩不解析 CSS，只按 class 名近似判断（只识别 Tailwind 的 pointer-events-none）。
+     */
+    const isPointerEventsNone = (node) => {
+      const cls = String(node.attributes?.class ?? node.className ?? '')
+      return cls.includes('pointer-events-none')
+    }
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1) continue
+        const rect = child.getBoundingClientRect()
+        if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+          if (!isPointerEventsNone(child)) hits.push(child)
+        }
+        visit(child)
+      }
+    }
+    visit(this)
+    return hits.length > 0 ? hits[hits.length - 1] : null
   }
 
   createElementNS(_ns, tagName) {
@@ -563,7 +765,51 @@ class ShimDocument extends ShimNode {
  * ⚠️ 必须在 import Vue 之前调用（见文件头）。
  */
 /**
- * 测试便利方法：给节点指定包围盒，供 getBoundingClientRect() 返回。
+ * 最小 ResizeObserver（测试桩）。
+ *
+ * ★ 记录所有回调，测试可经 `triggerResizeObservers()` 主动触发 ——
+ *   用来验证「容器尺寸从 0 变成有效值后，图表会不会重新 resize」（P1-1 的关键场景：
+ *   挂载时拿到的是 0 尺寸 → 若此后没有任何人再调 resize，
+ *   画布就是 0×0，十字光标事件永远不会触发）。
+ */
+const resizeObservers =
+  globalThis.__JF_RESIZE_OBSERVERS__ ?? (globalThis.__JF_RESIZE_OBSERVERS__ = new Set())
+
+export class ShimResizeObserver {
+  constructor(callback) {
+    this.callback = callback
+    this._targets = []
+    resizeObservers.add(this)
+  }
+
+  observe(target) {
+    if (!this._targets.includes(target)) this._targets.push(target)
+  }
+
+  unobserve(target) {
+    this._targets = this._targets.filter((t) => t !== target)
+  }
+
+  disconnect() {
+    this._targets = []
+    resizeObservers.delete(this)
+  }
+}
+
+/** 测试便利方法：手动触发全部 ResizeObserver 回调（模拟“布局完成了”） */
+export function triggerResizeObservers() {
+  for (const observer of [...resizeObservers]) {
+    observer.callback([], observer)
+  }
+}
+
+/** 测试便利方法：清空已注册的 observer（用例之间隔离） */
+export function resetResizeObservers() {
+  resizeObservers.clear()
+}
+
+/**
+ * 测试便利方法：给节点指定包围盒，供 getBoundingClientRect() 与 client* 返回。
  *
  * 只需给 { width, height, top, left }，right / bottom 自动算出来 ——
  * 与真实 DOMRect 的字段保持一致，避免测试里手算错。
@@ -682,7 +928,20 @@ export function installDom() {
     addEventListener: () => {},
     removeEventListener: () => {},
     dispatchEvent: () => true,
-    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    matchMedia: (query) => ({
+      matches: false,
+      media: String(query),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      // ★ 已废弃的旧 API：lightweight-charts 底层 fancy-canvas 用的就是它
+      //  （`_resolutionMediaQueryList.addListener`）。只给 addEventListener
+      //  会让库在挂载时抛 “addListener is not a function” ——
+      //  而那是真实浏览器里存在的 API，所以这是**桩的缺口**，不是产品 bug。
+      addListener: () => {},
+      removeListener: () => {},
+      onchange: null,
+      dispatchEvent: () => true,
+    }),
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     innerWidth: 1280,
     innerHeight: 800,
@@ -691,6 +950,8 @@ export function installDom() {
   window.window = window
   window.self = window
   window.top = window
+  // ★ 把 window 挂回 document.defaultView（fancy-canvas / lightweight-charts 靠它）
+  document.defaultView = window
 
   // Element / Node / Document 构造器：Vue 的 vModelText 会用 `instanceof Document`
   // 判断元素是否在文档中（见下面 installDom 里注入的全局类）。
@@ -715,6 +976,10 @@ export function installDom() {
     HTMLElement: ShimNode,
     SVGElement: ShimNode,
     Node: ShimNode,
+    // ★ ResizeObserver：KLineChart 用它监听容器尺寸变化（onMounted / onBeforeUnmount
+    //   各调一次 observe / disconnect）。缺失时组件挂载会直接抛 ReferenceError。
+    //   这里给一个记录回调的最小实现（测试可主动触发，见 triggerResizeObservers）。
+    ResizeObserver: ShimResizeObserver,
   }
 
   for (const [key, value] of Object.entries(globalStore)) {

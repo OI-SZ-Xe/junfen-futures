@@ -272,6 +272,16 @@ export function setSessionExpiredHandler(handler: SessionExpiredHandler): void {
 }
 
 function handleSessionExpired(reason: string): void {
+  // ★★ 【P0-1 修复】游客没有会话可失效 —— 直接返回。
+  //
+  //   为什么这一层也要拦（而不只在拦截器里拦）：
+  //     本函数是**唯一**会触发 `onSessionExpired`（进而 `gameStore.disconnect()`）的出口，
+  //     把它守在最里层，任何调用路径都不可能“顺手把游客的行情断掉”。
+  //   ⚠️ 注意这里**不调 clearAuth()**：游客本来就没有令牌可清，
+  //     而 clearAuth 还会清 `jf:user` 等键（虽为空，但无谓的写操作）。
+  if (!hasStoredSession()) {
+    return
+  }
   clearAuth()
   if (onSessionExpired) {
     onSessionExpired(reason)
@@ -344,6 +354,41 @@ const NO_REFRESH_PATHS = ['/auth/login', '/auth/register', '/auth/refresh']
 function shouldSkipRefresh(url: string | undefined): boolean {
   if (!url) return false
   return NO_REFRESH_PATHS.some((path) => url.includes(path))
+}
+
+/**
+ * ★★ 当前是否**持有会话**（= storage 里至少有一个令牌）。
+ *
+ * 【为什么需要它 —— 修的是一个静默 P0】
+ *   「会话失效」这个概念的**前提是本来有会话**。而游客（从来没登录过）
+ *   没有任何令牌，此时任何需要登录的接口都会正常返回 401（后端对“没带令牌”
+ *   也返回 `TOKEN_INVALID`，见 `api/deps.get_current_user`）。
+ *
+ *   修复前的后果链（实测于彩排）：
+ *     游客打开首页 → `GET /api/trade/rules` 401
+ *       → 拦截器误判为“令牌过期”，走刷新
+ *       → 无 refresh token → `REFRESH_FAILED`
+ *       → `handleSessionExpired()` → `App.vue` 注入的处理器调 `gameStore.disconnect()`
+ *       → 而 `disconnect()` **不触发自动重连** → 界面永久「未连接」、价格静止
+ *   即：**游客的公共行情（匿名 WS 是允许的）被一个私有接口的 401 连坐断掉了**。
+ *   而且全程不报错 —— 只是价格不动（属于典型的静默失效）。
+ */
+function hasStoredSession(): boolean {
+  return Boolean(getAccessToken() || getRefreshToken())
+}
+
+/**
+ * 是否**具备刷新条件**。
+ *
+ * ★ 必须单列一个判断：刷新的前提是**持有 refresh token**。
+ *   没有 refresh token 时去调 `doRefresh()` 是**注定失败**的
+ *   （它下一行就抛 `REFRESH_FAILED`），白白多一次报错与一次会话失效判定。
+ *   两者语义不同：
+ *     · `hasStoredSession()` —— 「有没有会话可失效」
+ *     · `canRefresh()`      —— 「能不能靠刷新救回来」
+ */
+function canRefresh(): boolean {
+  return Boolean(getRefreshToken())
 }
 
 /**
@@ -428,7 +473,17 @@ http.interceptors.response.use(
     const body = response.data as Partial<ApiErrorBody> | undefined
 
     // ---------- 2) 401：尝试刷新并重放一次 ----------
-    if (status === 401 && config && !config._retried && !shouldSkipRefresh(config.url)) {
+    // ★★ 【P0-1 修复】`canRefresh()` 是新增的守卫：
+    //   没有 refresh token（游客 / 会话已被清）时**根本不进刷新流程**，
+    //   让 401 原样走到下面第 3 步按普通错误处理。
+    //   旧行为：无 refresh token 也去刷新 → REFRESH_FAILED → 会话失效 → 断行情。
+    if (
+      status === 401 &&
+      config &&
+      !config._retried &&
+      !shouldSkipRefresh(config.url) &&
+      canRefresh()
+    ) {
       config._retried = true
       try {
         const newToken = await ensureRefresh()
@@ -446,7 +501,10 @@ http.interceptors.response.use(
     }
 
     // ---------- 3) 令牌确实无效（无 refresh 或已重放过）→ 清会话 ----------
-    if (status === 401) {
+    // ★★ 【P0-1 修复】加 `hasStoredSession()` 守卫：
+    //   游客的 401 不该被当成“令牌已失效”（后端对“没带令牌”也返回 TOKEN_INVALID，
+    //   见 api/deps.get_current_user），否则会再触发一次断行情。
+    if (status === 401 && hasStoredSession()) {
       const code = body?.code ?? ERROR_CODES.AUTH_FAILED
       if (code === ERROR_CODES.TOKEN_EXPIRED || code === ERROR_CODES.TOKEN_INVALID) {
         handleSessionExpired('令牌已失效')

@@ -3506,3 +3506,87 @@ impliedAverage: type === 'subject' ? Math.round(initial * 10 * 10) / 10 : ...
 | 1 | `sync_quantities` 的“已落库快照”把 `str` 与 `Decimal` 混用一个字典 | `Decimal("81.0000") != "81.0000"` 恒成立 → **每帧都重写**，“没变就不写”静默失效 |
 | 2 | “注释里不许出现某旧说法”= **假红** | 修好后的注释必然引用旧话（见上第五节） |
 | 3 | 注入验证想破“同向”，却**反转分数方向** | 锚定式下价格由分数派生 → 反转分数价格也反 → **仍然同向**。同向是**结构性保证**，只能破坏派生关系本身 |
+
+---
+
+## 四十一、彩排修复：P0-1 / P0-2 / P1-1 / P1-2 / P1-5（2026-10-12）
+
+> 线上彩排 136 条判定（通过 86 / 失败 44）。用户拍板：只修这 5 条，P2 全部推后。
+
+### 一、各条根因与修法（一表看完）
+
+| # | 现象 | 根因 | 修法 |
+|:-:|:--|:--|:--|
+| **P0-1** | 游客看盘：**价格不跳**、状态「未连接」 | 私有接口 401 被当成“令牌过期”→ 刷新→无 refresh token→`handleSessionExpired()`→`gameStore.disconnect()`（**不自动重连**）。⚠️ 后端对“没带令牌”也返 `TOKEN_INVALID`，所以第 2/3 步**都会**触发 | `utils/request.ts` 加 `canRefresh()` / `hasStoredSession()` 两道条件 + `handleSessionExpired()` 内再守一道 |
+| **P0-2** | `/login`、`/game/*` 直进/刷新全部 **404** | 仓库里根本没有 `vercel.json`（无 SPA 回退） | 新增 `frontend/vercel.json`：`rewrites → /index.html` |
+| **P1-1** | K 线悬浮图例不出现 | **代码链路实测是通的**（见下）；真问题在**诊断通道**把排查带偏 | `klineDebug`：`mark()` 无条件登记 + 新增 `subscribed`/`containerW×H`/`hitTopInside` |
+| **P1-2** | 侧边栏「当前欠款 0.00」 | `LoanPanel` 只读 store 从不拉取；唯一拉取的 `LoanForm` 在手机抽屉里（**桌面端 `v-if="isMobile"` 整块不挂载**） | store 新增幂等 `ensureLoaded()`（登录守卫 + owner 记录），面板 `onMounted` 调它 + 三态显示 |
+| **P1-5** | 公告发出后**刷新就消失** | `announce` 只广播**不落库**（插针/事件都写 `News`） | 新增 `services/announcement.publish_announcement()`，REST 与 WS **共用** |
+
+### 二、P0-1：为什么**只有游客**中招（这才是它难发现的原因）
+
+已登录用户被置空 profile 时 `isLoggedIn` 会**变化**
+→ `App.vue` 的 watcher 会 `disconnect + reset + syncAuth()` **自动重连成匿名**；
+而游客的 `isLoggedIn` **本来就是 false、不会变** → watcher 不跑
+→ `disconnect()` 就是最后一句 → 永久「未连接」。
+
+```ts
+// 修复后：没有会话就没有“会话失效”这回事
+function hasStoredSession(): boolean {
+  return Boolean(getAccessToken() || getRefreshToken())
+}
+function canRefresh(): boolean {
+  return Boolean(getRefreshToken())   // 没 refresh token 时刷新注定失败
+}
+```
+
+### 三、P1-1 的诚实结论（别把它当“已彻底修好”）
+
+1. 新增**组件级**回归测试（真实 `KLineChart.vue` + 真实 `lightweight-charts` + 真实 `mousemove`）：
+   图例**确实出现**，OHLC 与数据逐项一致，右侧留白不清除（A142/A143 未回归）→ **26/26 通过**。
+2. 同一条测试把**诊断通道的两个真缺陷**复现了出来（报告文本与彩排**逐字一致**）：
+   - `mark()` 被 `if (!enabled) return` 门控 → 组件在 `onMounted` 登记时开关通常还关着
+     → `state` 永远为空 → `report()` 打印「未挂载」，**把人带向错误方向**；
+   - `clear()` 不清 `state` → 报告会展示**上一次挂载**的旧数据。
+3. **本环境没有浏览器自动化，我没能复现彩排里那个失败**。
+   ⚠️ 因此交付只声称“链路实测能用 + 诊断已修到能一次定位”，**不声称已彻底修好那个现象**。
+   唯一找到的致命条件（我第一版测试就踩了）：**图表尺寸与 canvas 矩形不一致 → 事件恒 0**。
+   > 外层容器 900×420 而 canvas 375×200 → `事件总数 0`，症状与彩排一模一样。
+
+**卡住时怎么查（一悬停就知道）**：Console 执行
+
+```js
+__KLINE_DEBUG__.on(); __KLINE_DEBUG__.report()
+```
+
+| 报告里看到 | 含义 |
+|:--|:--|
+| `组件状态: 未登记` | 页面真的没有 K 线组件（通道已挂 = 不可能是旧包） |
+| `chart=无` / `容器尺寸=0×0` | 图表没建起来（容器没尺寸） |
+| `十字光标: 未订阅` | **接线断了**（真代码问题） |
+| `中心点命中: 被其它元素遮挡` | 有遮罩盖在图上（**引导遮罩** `z-[4000]` 是常见元凶）—— 不是图表的问题 |
+| `已订阅 ✓` + `事件总数 0` + 命中正常 | 指针没真的落在图上（自动化脚本要查坐标/事件合成） |
+
+### 四、两个测试方法论教训（都来自本轮注入验证，已写进 `docs/09` 坑 11/12）
+
+1. **桩的 `textContent` 把注释也算进去 → 一整条断言是假绿**：
+   `test:offline-penalty` 一直靠 `body.includes('5%')` 通过，
+   而面板真渲染的是 `5.00%` —— “5%”**只存在于一条解释性注释里**。
+   修好桩后它如期变红，断言改成真实渲染值。
+2. **“不可证伪的断言”比假绿更隐蔽**：
+   `callsFor('/auth/refresh').length === 0` 看着直接，但 `refreshClient` 是模块内部实例、
+   测试装不上 adapter → 这个计数**永远是 0** → 断言无论对错都绿。
+   改成可观测且等价的表述：错误码是原始 `TOKEN_INVALID` 还是被改写的 `REFRESH_FAILED`。
+
+### 五、测试
+
+| 命令 | 断言数 | 验什么 |
+|:--|:-:|:--|
+| `npm run test:rehearsal-fixes` | 22 | P0-1（真实 `request.ts` 拦截器 + 假 adapter）/ P1-2（真实 `LoanPanel`）/ P0-2 |
+| `npm run test:kline-legend` | 26 | P1-1 组件级：图例进 DOM + 留白边界 + 诊断通道四段 |
+| 后端 `scripts/verify_announce_persist.py` | 26 | P1-5：服务层落库 + 接口 + **玩家能拉到** + 两路一致 + WS 提交 |
+
+**为让组件级测试成为可能，`scripts/dom-shim.mjs` 补齐了几个真实浏览器 API**（都是测试基建，不影响产品）：
+`ResizeObserver`、canvas `getContext`、`document.defaultView`、`matchMedia().addListener`、
+`getClientRects`、`toggleAttribute`、`parentElement`、`document.elementFromPoint`、
+以及 `clientWidth/clientHeight`（组件正是读它建图的）。

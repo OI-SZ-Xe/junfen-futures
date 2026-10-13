@@ -81,6 +81,21 @@ export const useLoanStore = defineStore('loan', () => {
 
   let timer: number | null = null
 
+  /**
+   * `loaded` 这份数据属于**哪个用户**。
+   *
+   * ★ 为什么必须记它（P1-2 修复时发现的隐患）：
+   *   本 store 的 `reset()` 目前**全仓没有任何调用点**（登出不会清它），
+   *   所以“切换账号后 `loaded` 仍为 true”是可能发生的。
+   *   若 `ensureLoaded()` 只看 `loaded`，新账号就会**沿用上一个人的欠款** ——
+   *   这比“显示 0”更严重（把别人的负债显示给你）。
+   *   记下 owner 后，账号一变就强制重拉。
+   */
+  let loadedForUserId: number | null = null
+
+  /** 进行中的加载（防止多个组件同时挂载时重复请求） */
+  let loadPromise: Promise<void> | null = null
+
   // =========================================================================
   // getters
   // =========================================================================
@@ -158,6 +173,44 @@ export const useLoanStore = defineStore('loan', () => {
   // =========================================================================
   // actions：查询
   // =========================================================================
+
+  /**
+   * 确保贷款状态已加载（**幂等**，供侧边栏等「常驻组件」在挂载时调用）。
+   *
+   * ★★ 为什么需要它（这就是 P1-2 的根因）★★
+   *   修复前：全仓只有 `LoanForm.vue`（在**弹窗/手机抽屉**里）和写操作后调 `fetchStatus()`。
+   *   而侧边栏的 `LoanPanel.vue` **只读 store**，自己从不拉取；
+   *   手机端抽屉又在 `Home.vue` 的 `v-if="isMobile"` 里 —— **桌面端（≥1024px）根本不挂载**。
+   *   结果：桌面端从头到尾没人调过 `/api/loan/status`，
+   *   而 `LoanPanel` 的显示逻辑是 `hasLoan ? 总额 : '0.00'`，
+   *   `status` 为 null 时 `hasLoan=false` → 永远显示「当前欠款 0.00 / 应付利息 — / 可借 200,000」。
+   *   与此同时 `/profile` 自己单独调了 `getLoanStatus()`，所以那一页是**对的** ——
+   *   同一个量两套口径（`docs/09` S8）。
+   *
+   * 这也是 store 文件头早就写着、却没人实现的约定：
+   *   「取值以后端为准……并在这些时机重新同步：· store 初始化 / **页面挂载**」。
+   *
+   * @param force 忽略缓存强制重拉（如页面重新可见时）
+   */
+  async function ensureLoaded(force = false): Promise<void> {
+    // 游客既没有贷款也没有该接口的权限：不发请求（发出去就是一个 401 噪音源）
+    if (!userStore.isLoggedIn) return
+
+    const uid = userStore.profile?.id ?? null
+    // 已有「当前账号」的数据 → 直接复用（幂等；并发调用只发一次）
+    if (!force && loaded.value && uid !== null && loadedForUserId === uid) return
+    if (loadPromise) return loadPromise
+
+    loadPromise = fetchStatus()
+      .then(() => {
+        // ★ 只在**成功**后记 owner：失败时保持 null，下次还会重试
+        if (loaded.value) loadedForUserId = userStore.profile?.id ?? null
+      })
+      .finally(() => {
+        loadPromise = null
+      })
+    return loadPromise
+  }
   /**
    * 拉取贷款状态。
    *
@@ -307,6 +360,8 @@ export const useLoanStore = defineStore('loan', () => {
     secondsLeft.value = null
     lastError.value = null
     loaded.value = false
+    loadedForUserId = null
+    loadPromise = null
   }
 
   return {
@@ -335,6 +390,7 @@ export const useLoanStore = defineStore('loan', () => {
     balance,
     // actions
     fetchStatus,
+    ensureLoaded,
     borrow,
     repay,
     reset,

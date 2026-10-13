@@ -84,6 +84,14 @@ const STEPS = [
     label: '手机端「返回交易大厅」置顶项（4 个页面都能回大厅）',
   },
   {
+    script: 'test:rehearsal-fixes',
+    label: '彩排修复（P0-1 游客 401 不断行情 / P1-2 贷款面板 / P0-2 vercel.json）',
+  },
+  {
+    script: 'test:kline-legend',
+    label: 'K 线图例（组件级：真实组件 + 真实 mousemove + 图例进 DOM）',
+  },
+  {
     script: 'test:score-system',
     label: '分数系统（均分是状态 + 考试后前端跟着变 + 平时不动）',
   },

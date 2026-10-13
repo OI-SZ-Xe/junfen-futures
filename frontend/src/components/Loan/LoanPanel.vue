@@ -24,7 +24,7 @@
 -->
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 import LoanModal from './LoanModal.vue'
 
@@ -35,6 +35,18 @@ const loanStore = useLoanStore()
 
 /** 弹窗开关 */
 const modalOpen = ref(false)
+
+/**
+ * ★★ 挂载时主动拉一次贷款状态（P1-2 修复）。
+ *
+ * 修复前本组件**只读 store、自己从不拉取**，而唯一会拉取的 `LoanForm`
+ * 住在弹窗/手机抽屉里（桌面端根本不挂载）——
+ * 于是侧边栏永远显示「当前欠款 0.00 / 应付利息 — / 可借 200,000」。
+ * `ensureLoaded()` 是幂等的（同账号只发一次），所以本组件与弹窗同时存在也不会重复请求。
+ */
+onMounted(() => {
+  void loanStore.ensureLoaded()
+})
 
 /** 主按钮文案：有欠款 → 还款；否则 → 借款 */
 const actionLabel = computed(() => (loanStore.hasLoan ? '还款 / 管理' : '借款'))
@@ -51,6 +63,26 @@ const countdownUrgent = computed(() => {
 function openModal(): void {
   modalOpen.value = true
 }
+
+/**
+ * 三个数字的显示口径（**都是同一个三态**：未加载 → —；无贷款 → 0.00 / —；有贷款 → 真实值）。
+ *
+ * ★★ 为什么要显式区分「未加载」与「无贷款」：
+ *   旧写法是 `hasLoan ? 金额 : '0.00'`。当 `status` 还没拉回来时 `hasLoan=false`，
+ *   界面会**先闪一个「当前欠款 0.00」**，然后才变成真实值。
+ *   而 P1-2 报的就是“侧边栏永远显示 0” —— 那种“看起来像没事”的 0
+ *   正是本系统最怕的一类显示（玩家会以为自己没欠钱）。
+ *   「—」在语义上是「还不知道」，不会骗人（与本项目其它面板的约定一致）。
+ */
+const debtText = computed(() => {
+  if (!loanStore.loaded) return '—'
+  return loanStore.hasLoan ? formatMoney(loanStore.totalDebt) : '0.00'
+})
+
+const interestText = computed(() => {
+  if (!loanStore.loaded) return '—'
+  return loanStore.hasLoan ? formatMoney(loanStore.accruedInterest) : '—'
+})
 </script>
 
 <template>
@@ -83,7 +115,7 @@ function openModal(): void {
           class="num-mono truncate-1 text-[18px]"
           :class="loanStore.availableToBorrow > 0 ? 'text-text-primary' : 'text-text-disabled'"
         >
-          {{ formatMoney(loanStore.availableToBorrow) }}
+          {{ loanStore.loaded ? formatMoney(loanStore.availableToBorrow) : '—' }}
         </span>
       </div>
 
@@ -94,7 +126,7 @@ function openModal(): void {
           class="num-mono truncate-1 text-[20px] font-medium"
           :class="loanStore.totalDebt > 0 ? 'text-danger' : 'text-text-disabled'"
         >
-          {{ loanStore.hasLoan ? formatMoney(loanStore.totalDebt) : '0.00' }}
+          {{ debtText }}
         </span>
       </div>
 
@@ -104,7 +136,7 @@ function openModal(): void {
           class="num-mono truncate-1 text-[15px]"
           :class="loanStore.accruedInterest > 0 ? 'text-warning' : 'text-text-disabled'"
         >
-          {{ loanStore.hasLoan ? formatMoney(loanStore.accruedInterest) : '—' }}
+          {{ interestText }}
         </span>
       </div>
     </div>

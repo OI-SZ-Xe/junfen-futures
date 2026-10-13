@@ -12,7 +12,10 @@
 #   WebSocket 这一侧负责三件事：
 #     1) 实时回传**玩家状态变化**（谁连上了、谁断线了、谁在线）—— 控制台左侧玩家列表
 #     2) 回传在线人数与频道状态变化 —— 控制台顶部的实时指标
-#     3) 接收并执行**轻量**指令：ping、announce（公告，纯推送，无副作用）
+#     3) 接收并执行**轻量**指令：ping、announce（公告）、players（拉列表）
+#        ⚠️ announce 自 P1-5 起**会写 news 表**（不再是无副作用的）——
+#           它与 REST `POST /api/director/announce` 走**同一个函数**
+#           （services.publish_announcement），保证两条路径行为一致。
 #   这样既满足「实时监控」的核心诉求，又不把有副作用的控制逻辑搬进 WS。
 #
 # 【为什么公告可以走 WS】
@@ -30,10 +33,12 @@ import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.schemas.ws import WsMessageType, build_message, now_ms
-from app.services.broadcast import broadcast_announcement, to_jsonable
+from app.services.announcement import publish_announcement
+from app.services.broadcast import to_jsonable
 from app.ws.deps import (
     WsDb,
     authenticate_ws,
@@ -140,7 +145,10 @@ async def director_ws(
         )
 
         # ---- 5. 导演专属接收循环 ----
-        await _director_receive_loop(websocket, user.id, channel_id)
+        # ★ 必须把 session 传进去：announce 要写 news 表（P1-5），
+        #   而 `ws_db()` 的会话**从不自动提交**（见 ws/deps.py 与
+        #   manager.thaw_on_connect 的说明）—— 不提交就会“日志说发了、库里没有”。
+        await _director_receive_loop(websocket, user.id, channel_id, session)
 
     except WebSocketDisconnect:
         logger.debug("导演 %s 断开频道 %s 控制台", user.id, channel_id)
@@ -150,15 +158,22 @@ async def director_ws(
         await manager.disconnect_connection(conn, reason="导演断开")
 
 
-async def _director_receive_loop(websocket: WebSocket, user_id: int, channel_id: int) -> None:
+async def _director_receive_loop(
+    websocket: WebSocket,
+    user_id: int,
+    channel_id: int,
+    session: AsyncSession,
+) -> None:
     """导演端的轻量指令循环。
 
     支持：
       · {"type":"ping"}                             → pong
-      · {"type":"announce","data":{"content":"..."}} → 广播公告（无副作用，允许走 WS）
+      · {"type":"announce","data":{"content":"..."}} → 广播公告 + **落库**（P1-5）
       · {"type":"players"}                           → 主动拉取在线玩家列表
       · 其它类型                                      → error，并明确指向 REST 接口
         （把「有副作用的控制」挡在 WS 之外，见文件头说明）
+
+    :param session: WS 会话（announce 落库用；本函数内部**显式 commit**）
     """
     while True:
         try:
@@ -213,7 +228,14 @@ async def _director_receive_loop(websocket: WebSocket, user_id: int, channel_id:
                     ),
                 )
                 continue
-            sent = await broadcast_announcement(channel_id, content)
+            # 广播 + 落库（与 REST 端点共用同一个函数，见 services/announcement.py）
+            sent, _ts = await publish_announcement(
+                session, channel_id=channel_id, content=content
+            )
+            # ★ 必须显式 commit：`ws_db()` 只在异常时回滚、**从不提交**
+            #   （先例：manager.thaw_on_connect 的 docstring 记录了同一个坑）。
+            #   不提交 → 广播照旧成功，但重启后公告从新闻列表里消失。
+            await session.commit()
             await manager.send_to(
                 channel_id,
                 user_id,

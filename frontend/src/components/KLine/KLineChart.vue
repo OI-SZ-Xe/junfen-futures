@@ -173,6 +173,17 @@ const mounted = shallowRef(false)
 // ===========================================================================
 /** 同页可能有多个 K 线组件：给它一个实例号，报告里能分清是谁 */
 let selfInstanceId = 0
+
+/**
+ * 十字光标**是否已经订阅上**（`chart.subscribeCrosshairMove` 真的调过了）。
+ *
+ * ★ 为什么值得单独记一个变量：它把「图例没反应」拆成两个完全不同的问题 ——
+ *   · false → 接线断了（代码缺陷，得改）
+ *   · true 但事件数仍为 0 → 库没把事件送到回调（坐标/尺寸/指针位置问题）
+ *   没有这个字段时，两种情形在诊断报告里长得一模一样（彩排就卡在这里）。
+ * ⚠️ 订阅在 `createChartInstance()` 里做；图表被销毁时要清回 false。
+ */
+let crosshairSubscribed = false
 function nextInstanceId(): number {
   if (selfInstanceId === 0) {
     const w = window as unknown as { __KLINE_DEBUG_SEQ__?: number }
@@ -193,12 +204,54 @@ function nextInstanceId(): number {
  *   而不是只给一堆原始小数让人自己推。
  * ⚠️ 未开启开关时 mark() 立即返回，零成本；调用点很随意是故意的。
  */
+/**
+ * 探测「容器中心点上最上面的是不是图表自己」。
+ *
+ * :return: true = 图表在接事件；false = 被别的东西（引导遮罩/弹窗）挡住了；
+ *          undefined = 环境不支持 elementFromPoint（不编造结论）
+ *
+ * ★ 为什么值得单独探一下：
+ *   「悬浮没反应」有两个长得很像的原因 —— 接线断了 / 指针被遮挡层接走了。
+ *   前者要改代码，后者关上遮罩就好。没有这个探测时，两者在报告里无法区分，
+ *   只能让人反复怀疑代码（这正是彩排卡住的地方）。
+ */
+function probeHitInside(): boolean | undefined {
+  const el = containerRef.value
+  if (!el || typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
+    return undefined
+  }
+  // ★ 包含判定的根必须取**图表区容器本身**（它的父元素），而不是只取 canvas 容器：
+  //   悬停图例与“悬停查看该根 OHLC”提示是 canvas 容器的**兄弟节点**
+  //   （同一个 `relative` 父元素下的 overlay），
+  //   只拿 canvas 容器做包含判定会把“图例浮在图上”误判成“被遮挡”（本测试当场拆出来的）。
+  const root = el.parentElement ?? el
+  const rect = root.getBoundingClientRect?.()
+  if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
+  try {
+    const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+    // 取不到元素（点在文档外）时不算“被遮挡”，避免误报
+    if (!top) return undefined
+    return root.contains(top)
+  } catch {
+    return undefined
+  }
+}
+
 function markDebugState(): void {
   klineDebug.mark({
     build: KLINE_HOVER_BUILD,
     instance: selfInstanceId,
     hasChart: chart !== null,
     hasSeries: series !== null,
+    // ★ 接线事实（见 crosshairSubscribed 的说明）
+    subscribed: crosshairSubscribed,
+    containerW: containerRef.value?.clientWidth ?? 0,
+    containerH: containerRef.value?.clientHeight ?? 0,
+    // ★ 命中探测：容器中心点上“最上面”的是不是图表自己。
+    //   false 说明有遮挡物（引导遮罩 / 未关的弹窗）—— 那种情况下
+    //   图表看得见但十字光标永远不会触发（指针被遮挡层接走）。
+    //   浏览器没有该 API 时保持 undefined（不编造结论）。
+    hitTopInside: probeHitInside(),
     barsLength: bars.value.length,
     mounted: mounted.value,
     dataKey: `${props.symbol}|${period.value}`,
@@ -382,6 +435,8 @@ function createChartInstance(): void {
 
   // 十字光标 → 更新顶部图例
   chart.subscribeCrosshairMove(handleCrosshairMove)
+  // ★ 记下「已订阅」这一事实，供诊断报告区分“接线断了”与“事件没来”
+  crosshairSubscribed = true
 
   // 主题切换时同步图表颜色
   stopThemeWatch = watch(
@@ -674,6 +729,8 @@ onBeforeUnmount(() => {
   chart = null
   series = null
   currentSeriesType = null
+  // 订阅随图表一起没了，诊断状态也要跟着回到事实（否则报告会说“已订阅”而实际没有）
+  crosshairSubscribed = false
 })
 
 // ---- 数据变化 → 全量重绘（只在换品种/周期/重载时）----

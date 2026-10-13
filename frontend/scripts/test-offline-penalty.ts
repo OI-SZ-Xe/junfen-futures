@@ -238,7 +238,20 @@ async function main(): Promise<void> {
     for (const name of ['素养班', '平行班', '差班', '体育']) {
       check(body.includes(name), `D 规则表仍包含「${name}」`)
     }
-    check(body.includes('5%'), 'D 比例仍按 formatPercent 渲染（素养班 5%）')
+    // ★★ 这条断言曾经是**假绿**，本轮才发现（修 dom-shim 的 textContent 时暴露）：
+    //   它原来写的是 `body.includes('5%')`，而面板经 `formatPercent(0.05)` 渲染出的
+    //   其实是 **"5.00%"**（两位小数）—— '5%' 根本不在界面上。
+    //   之所以一直能过，是因为旧桩的 `textContent` 把**注释节点**也拼了进去，
+    //   而 DividendPanel 里的注释恰好写着「分红比例是小数比率（0.05 = 5%）」。
+    //   → 也就是说：断言被一句**解释性注释**满足了（测试与实现都在，但测的东西不对）。
+    //   现在改成断言真实渲染值。⚠️ 仍保留“带 % 号”的含义，但不写死整数形式。
+    for (const expected of ['5.00%', '2.50%', '1.00%']) {
+      check(body.includes(expected), `D 比例按 formatPercent 渲染为「${expected}」`)
+    }
+    check(
+      !body.includes('5%') || body.includes('5.00%'),
+      'D 不再依赖注释里的“5%”（真实渲染带两位小数）',
+    )
     check(body.includes('10 分钟') || body.includes('5 分钟'), 'D 间隔仍渲染为分钟')
     d.unmount()
   }

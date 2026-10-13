@@ -156,6 +156,8 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | 13 | **`liquidation` 类接口需二次密码** | `director.py` 的强平/改资金要求请求体带 `confirm_password`；**没有独立的「验证密码」接口**（那会变成离线爆破的预言机，见 `docs/08` A65） |
 | 14 | ★ **成就条件是「翻译好的成品文案」，不是原始 `trigger`** | `/api/achievement/list` 与 `/unlocked` 每个条目带 `condition_text`（中文一句话，如「第一次爆仓时解锁」），由后端 `services/achievement_condition.py` 从 `trigger` 翻译而来。<br>· **原始 `trigger` 永不下发** —— 它是判定数据，下发了会剧透且容易让前端自己算（那就成了第二套规则）；<br>· 前端**只展示、不推导**：任何「根据 code 猜条件」的写法都算缺陷；<br>· `condition_text` 为 `null` 只有一种含义：**未解锁的隐藏成就**（前端显示 `???`）。<br>· 脏数据 / 未知 `type` 时后端兜底返回「达成特定条件」（**不 500**）。依据：`docs/08` A211（**撤销** A58） |
 | 15 | ★ **品种的“分数”是当前值，不是常量** | `GET /api/symbols` 每条带：<br>· `current_average`（**科目**当前均分，班级为 `null`）<br>· `current_total`（**班级**当前平均总分，科目为 `null`）<br>两者**互斥且都用 Optional**（均分 80 / 总分 600 量纲不同，合并成一个字段前端无法格式化）。<br>· **必须由后端下发**：前端自己算 `initial × 10` 得到的是**开局分**，考试后不会变（本轮修的就是这个 bug）；<br>· 实时更新看 **WebSocket `tick` / `snapshot` 的 `averages`**（键集与 `prices` 对齐，同一时刻与接口值一致）；<br>· 未跑过调度器（未考试）时 = 初始值（镜像为空 → 回退），因此**与改造前逐字一致**。<br>· 依据：`docs/08` A215/A217（**撤销** A33） —— ⚠️ 该裁定曾被写进 `test_api_symbols` 的 `forbidden` 集，已同步移除 |
+| 16 | ★ **`POST /api/director/announce` 是有副作用的（会写新闻表）** | 2026-10-12 修 P1-5 后：公告**既广播又落库**（`news` 表，`source='director'`、`kind='signal'`）。<br>· **响应形状不变**（仍是 `{ok, action, channel_id, detail:{content, delivered}, message}`），因此对前端**向后兼容**；<br>· 但副作用变了：以前“只广播” → 现在玩家刷新/重进频道后能从 `GET /api/channel/{id}/news` 拉到；<br>· ⚠️ **WS 路径 `{"type":"announce"}` 也不再是“无副作用”**（它走同一个函数），
+且该路径**必须显式 `session.commit()`**（`ws_db()` 只在异常时回滚、从不提交）；<br>· 依据：`docs/08` A223 |
 
 ---
 
