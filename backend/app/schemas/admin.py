@@ -31,7 +31,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import Field, field_validator
 
@@ -58,7 +59,19 @@ __all__ = [
     "AdminEventTriggerResponse",
     "AdminEventPersistResult",
     "AdminEventBroadcastResult",
+    # ---- P25：用户销毁与资金调整 ----
+    "AdminDeleteUserRequest",
+    "AdminDeleteUserResponse",
+    "AdminDeletedUserOut",
+    "AdminAdjustBalanceRequest",
+    "AdminAdjustBalanceResponse",
+    "AdminBulkDeleteRequest",
+    "AdminBulkDeleteResponse",
 ]
+
+#: 余额调整模式（用 Literal 而不是 str：非法值在 422 阶段就被拦，
+#: 且 OpenAPI 里会渲染成下拉枚举，前端不用猜有哪些值）
+BalanceAdjustMode = Literal["set", "add", "subtract"]
 
 
 # ===========================================================================
@@ -250,6 +263,215 @@ class AdminFreezeResponse(OrmModel):
     """封禁 / 解封的返回体。"""
 
     user: AdminUserOut = Field(description="处理后的用户")
+    message: str = Field(description="人类可读的结果说明")
+
+
+# ===========================================================================
+# 用户销毁与资金调整（P25）
+# ===========================================================================
+class AdminDeleteUserRequest(OrmModel):
+    """DELETE /api/admin/users/{user_id} 的**请求体**。
+
+    ★ 为什么 DELETE 还带 body：
+      本操作不可逆（硬删，连带清掉他的持仓/订单/结算单）。
+      路径里只有 id，很容易“手一抖点错行”；要求把**用户名**再敲一遍，
+      能把「删错人」这件事从“完全可能”降到“得连续错两次”。
+      部分代理/CDN 会丢弃 DELETE 的 body，但本项目前端直连自己的后端，
+      且有测试钉住这个契约（docs/03 第三节）。
+
+    ★ 为什么不是 confirm_password：
+      密码只能证明“是本人”，不能证明“想清楚了删的是谁”。
+      用户名要求**逐字一致**（含大小写），这是需求指定的二次确认形式。
+    """
+
+    confirm_username: str = Field(
+        min_length=1,
+        max_length=USERNAME_MAX_LENGTH,
+        description="二次确认：逐字输入该用户的用户名（大小写敏感）",
+    )
+
+    @field_validator("confirm_username")
+    @classmethod
+    def _strip_confirm(cls, value: str) -> str:
+        # 只去首尾空白：中间的空格与大小写都保留，因为要逐字比对。
+        # 只空白时视为未填写（否则 `"   "` 会绕过 min_length=1）。
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("请输入要删除的用户名以确认")
+        return stripped
+
+
+class AdminDeletedUserOut(OrmModel):
+    """被删除用户的**快照**（删完之后再也查不到了，因此必须回给调用方）。"""
+
+    id: int = Field(description="用户 ID")
+    username: Optional[str] = Field(default=None, description="登录名；匿名玩家为 null")
+    role: UserRole = Field(description="被删时的角色")
+    balance: Money = Field(description="被删时的余额（快照）")
+
+
+class AdminDeleteUserResponse(OrmModel):
+    """DELETE /api/admin/users/{user_id} 的返回。"""
+
+    ok: bool = Field(description="是否删除成功")
+    deleted: AdminDeletedUserOut = Field(description="被删用户的快照")
+    purged: Dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "逐表影响行数。key 带 `->NULL` 的是 **SET NULL** 的表（没有删行，只是把外键置空），"
+            "例如 `channels(director_id->NULL): 1`。"
+        ),
+    )
+    open_positions: int = Field(
+        description="删除时的未平仓持仓数（>0 说明是带 force=true 强删的）"
+    )
+    orphaned_channels: int = Field(
+        description="因这次删除而变成“无导演”的频道数（频道保留，director_id 置空）"
+    )
+    message: str = Field(description="人类可读的结果说明")
+
+
+class AdminAdjustBalanceRequest(OrmModel):
+    """POST /api/admin/users/{user_id}/balance 请求体。
+
+    ★ `mode` 为什么不直接把导演那套 `amount 正负`搬过来：
+      导演改资金用的是“正为加、负为减”的神式（services/director）。
+      而超管这里是**三种模式语义必须分开**：
+       `set`（设为）与 `add`（加）在审计与纠错时的含义完全不同 ——
+       备份恢复时需要的是“设为 X”，而发奖励时需要的是“加 X”。
+      把两者混在一个符号里，日后对账无法区分“他本想设为 10000，还是原本有 5000 加了 5000”。
+
+    ★ `amount` 为什么统一要求 **≥ 0**（而不是允许负数）：
+      若允许负数，`add(-100)` 与 `subtract(100)` 会产生两条记录不同、效果相同的审计，
+      而导出流水时却只能看到不同文字。`subtract` 仍可使余额变负
+      （扣得比余额多，钱包层刻意允许，那是“资不抵债”的合法状态）。
+    """
+
+    mode: BalanceAdjustMode = Field(description="set 设为 / add 加 / subtract 减")
+    amount: Decimal = Field(
+        ge=0,
+        description="金额（非负）。`set` 允许 0（等于清零）；`add`/`subtract` 必须 > 0",
+    )
+    # 原因**必填**：改钱不留痕，事后只能看到余额变了却不知道为什么。
+    # 与导演端改资金（reason 默认 director_adjust）刻意不同 —— 那里至少还有
+    # 导演日志里“谁干的”，后台这里需要人自己写清楚。
+    reason: str = Field(min_length=1, max_length=200, description="改动原因（必填，写入审计）")
+    confirm_password: str = Field(
+        min_length=1,
+        max_length=128,
+        description="二次验证：再输入一次超管自己的登录密码",
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def _strip_reason(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("改动原因不能为空")
+        return stripped
+
+    @field_validator("amount")
+    @classmethod
+    def _check_amount(cls, value: Decimal, info: Any) -> Decimal:
+        """`add` / `subtract` 的金额必须 > 0（`set` 允许 0）。
+
+        ★ 跨字段校验放这里（而不是在路由里）的原因：
+          422 会带上字段定位，前端能把错误标在“金额”输入框上；
+          写在路由里只能 400 + 一句笼统的话。
+        """
+        mode = (info.data or {}).get("mode")
+        if mode in ("add", "subtract") and value == 0:
+            raise ValueError(f"mode={mode} 时金额不能为 0（没有任何效果）")
+        return value
+
+
+class AdminAdjustBalanceResponse(OrmModel):
+    """POST /api/admin/users/{user_id}/balance 的返回。
+
+    ★ 同时回 `balance_before` / `balance_after`：
+      只看 `after` 无法判断“到底动了多少钱”，
+      而并发场景下（玩家自己同时在交易）事后也对不上 —— 这两个数字是审计的**现场快照**。
+    """
+
+    ok: bool = Field(description="是否调整成功")
+    user: AdminUserOut = Field(description="调整后的用户（含最新余额）")
+    mode: BalanceAdjustMode = Field(description="实际使用的模式")
+    amount: Money = Field(description="本次传入的金额（非负）")
+    balance_before: Money = Field(description="调整前的大厅余额")
+    balance_after: Money = Field(description="调整后的大厅余额")
+    channel_balances: Dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            "该玩家在**各频道钱包**里的余额（本接口不改它们，但操作者需要知道它们存在）。"
+            "key 是频道 ID 的字符串形式。空字典 = 他在任何频道里都没钱"
+        ),
+    )
+    notified: bool = Field(
+        description="是否给在线玩家推了 player_update（离线时为 false，属正常）"
+    )
+    message: str = Field(description="人类可读的结果说明")
+
+
+class AdminBulkDeleteRequest(OrmModel):
+    """POST /api/admin/users/bulk-delete 请求体（批量清理测试账号）。
+
+    ★★ `confirm_password` 为什么是 **Optional**（与需求描述略有出入，如实说明）：
+      · `preview=true` 是**只读**操作（只查个数与前 10 个名），不删任何东西；
+        若它也强制密码，操作者每改一次前缀都要重输一次密码 ——
+        这会直接导致他把密码留在输入框里不再清空（反而降低安全性）。
+      · `preview=false`（真删）**缺失密码直接 400**。
+      即：默认（preview 缺省为 false）的行为与需求一致，只有“预览”这一只读分支放宽。
+    """
+
+    username_prefix: str = Field(
+        min_length=1,
+        max_length=USERNAME_MAX_LENGTH,
+        description=(
+            "用户名前缀（大小写**不敏感**，与登录查重口径一致）。"
+            "⚠️ 空串会匹配全体用户，所以服务端**二次**拒绝空前缀（不只依赖这里的 min_length）"
+        ),
+    )
+    preview: bool = Field(
+        default=False,
+        description="true = 只回到个数与前 10 个名（不删）；false（默认）= 真删",
+    )
+    confirm_password: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description="二次验证密码；`preview=false` 时**必填**（缺失返回 400）",
+    )
+
+    @field_validator("username_prefix")
+    @classmethod
+    def _strip_prefix(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("前缀不能为空（空前缀会匹配到全部用户）")
+        return stripped
+
+
+class AdminBulkDeleteResponse(OrmModel):
+    """POST /api/admin/users/bulk-delete 的返回（预览与真删共用一个形状）。"""
+
+    preview: bool = Field(description="本次是预览还是真删")
+    username_prefix: str = Field(description="实际使用的前缀（已去首尾空白）")
+    matched: int = Field(description="匹配到的用户数")
+    usernames: List[str] = Field(
+        default_factory=list,
+        description="匹配到的用户名（**只列前 10 个**，避免响应体随规模膨胀）",
+    )
+    blocked: List[str] = Field(
+        default_factory=list,
+        description=(
+            "匹配到的**受保护账号**（超级导演）。非空时："
+            "预览会原样返回让你看，真删则**直接 403 拒绝整批**"
+        ),
+    )
+    deleted: int = Field(description="实际删除数（预览时恒为 0）")
+    purged: Dict[str, int] = Field(
+        default_factory=dict, description="逐表影响行数（真删时才有；预览为空）"
+    )
+    orphaned_channels: int = Field(description="因本次删除而变成“无导演”的频道数")
     message: str = Field(description="人类可读的结果说明")
 
 

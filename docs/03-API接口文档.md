@@ -83,16 +83,18 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 ## 二、当前规模（可自校验）
 | 项 | 数量 |
 |:--|:--|
-| REST 路径 | **60** |
-| REST 操作（路径 × 方法） | **60**（当前无同路径多方法） |
-| OpenAPI schema | **113** |
+| REST 路径 | **63** |
+| REST 操作（路径 × 方法） | **63**（当前无同路径多方法） |
+| OpenAPI schema | **121** |
 | 全局前缀 | `settings.API_PREFIX`（默认 **`/api`**）|
 | 分页上限 | `MAX_PAGE_LIMIT = 200` |
 | 默认每页 | `DEFAULT_PAGE_LIMIT = 50` |
 
 > ⚠️ 上面三个数字会随代码变化。**以 `/openapi.json` 为准**，不要照抄本节。
-> **本轮实测口径（2026-10-12）：`paths = 60 / ops = 60 / schemas = 113`。**
-> 与 2026-10-11 那次相比：**路径数没变**，变了的是两个**响应模型的字段**
+> **本轮实测口径（2026-10-13，P25 用户销毁）：`paths = 63 / ops = 63 / schemas = 121`。**
+> +3 路径 / +3 操作 / +8 schema，对应本节表尾新增的三个端点。
+>
+> 与 2026-10-12 那次相比：**路径数没变**，变了的是两个**响应模型的字段**
 > （`/api/achievement/list` 与 `/api/achievement/unlocked` 各多一个 `condition_text`）——
 > ⚠️ 这是个值得记住的事实：**加字段不增加 `paths` 也不增加 `schemas` 数量**，
 > 所以「用规模数字没变」来证明「接口没改」是错的（`docs/09` S1 的同一类陷阱：
@@ -124,7 +126,7 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | `dividend.py` | `/dividend` | 需登录 | 分红规则/我的分红/倒计时 |
 | `channel.py` | `/channel` | 需登录 | 频道创建/加入/详情/玩家/新闻/**我的频道账户** |
 | `director.py` | `/director` | **导演** | 频道状态/改价/插针/事件/强平/改资金/公告/踢人/日志 |
-| `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览/**手动触发全局事件** |
+| `admin.py` | `/admin` | **超管** | 导演审批/用户封禁/审计日志/频道总览/手动触发全局事件/**删用户·改余额·批量清理** |
 
 **WebSocket 端点不在本文档范围**（OpenAPI 不描述 WebSocket）→ 见 `docs/04-WebSocket协议.md`。
 
@@ -158,6 +160,8 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 | 15 | ★ **品种的“分数”是当前值，不是常量** | `GET /api/symbols` 每条带：<br>· `current_average`（**科目**当前均分，班级为 `null`）<br>· `current_total`（**班级**当前平均总分，科目为 `null`）<br>两者**互斥且都用 Optional**（均分 80 / 总分 600 量纲不同，合并成一个字段前端无法格式化）。<br>· **必须由后端下发**：前端自己算 `initial × 10` 得到的是**开局分**，考试后不会变（本轮修的就是这个 bug）；<br>· 实时更新看 **WebSocket `tick` / `snapshot` 的 `averages`**（键集与 `prices` 对齐，同一时刻与接口值一致）；<br>· 未跑过调度器（未考试）时 = 初始值（镜像为空 → 回退），因此**与改造前逐字一致**。<br>· 依据：`docs/08` A215/A217（**撤销** A33） —— ⚠️ 该裁定曾被写进 `test_api_symbols` 的 `forbidden` 集，已同步移除 |
 | 16 | ★ **`POST /api/director/announce` 是有副作用的（会写新闻表）** | 2026-10-12 修 P1-5 后：公告**既广播又落库**（`news` 表，`source='director'`、`kind='signal'`）。<br>· **响应形状不变**（仍是 `{ok, action, channel_id, detail:{content, delivered}, message}`），因此对前端**向后兼容**；<br>· 但副作用变了：以前“只广播” → 现在玩家刷新/重进频道后能从 `GET /api/channel/{id}/news` 拉到；<br>· ⚠️ **WS 路径 `{"type":"announce"}` 也不再是“无副作用”**（它走同一个函数），
 且该路径**必须显式 `session.commit()`**（`ws_db()` 只在异常时回滚、从不提交）；<br>· 依据：`docs/08` A223 |
+| 17 | ★ **用户销毁类接口是「硬删 + 显式级联」，且删除的后果可枚举** | `DELETE /api/admin/users/{id}`（单删）与 `POST /api/admin/users/bulk-delete`（批量）：<br>· **会删**：`positions` / `orders` / `trades` / `settlements` / `loans` / `channel_accounts` / `channel_members` / `user_achievements`（DDL 里写 `ON DELETE CASCADE` 的全部）；<br>· **会保留**：`channels`（只把 `director_id` 置空）、`director_logs` / `director_applications`（`SET NULL`，历史不可篡改）、**`audit_logs`（无外键，删用户也不会动它）**；<br>· ⚠️ **不靠数据库的 CASCADE 自动发生**：开发/测试环境是 SQLite，而 SQLite 默认 `PRAGMA foreign_keys = OFF`（本仓库没有任何地方打开它），所以服务层会**按 metadata 里的外键规则显式执行**同样的删除/置空。在 PostgreSQL 上这些语句幂等无害；<br>· ⚠️ **`confirm_username` 走请求体**（DELETE 也带 body，本项目后端直连，可接受；上 CDN 前要评估反代是否透传 DELETE body）；`force=true` 走**查询参数**；<br>· 响应里的 `purged` 用 key 区分两种效果：`"positions": 3`（真删 3 行）vs `"channels(director_id->NULL)": 1`（**没删行**，只置空）；<br>· 依据：`docs/08` A231/A232 |
+| 18 | ★ **`POST /api/admin/users/{id}/balance` 的三种 mode 不可合并** | `set`（设为）/ `add`（加）/ `subtract`（减），`amount` **非负**（`set` 允许 0 = 清零；`add`/`subtract` 的 0 会 422）。<br>· `subtract` **可以扣成负数**（= 资不抵债，合法状态；钱包层刻意允许）；<br>· ⚠️ **只改大厅钱包 `users.balance`**，不碰 `channel_accounts`；响应里的 `channel_balances` 把那些钱列出来（不说的话会被误以为“没改成功”）；<br>· 错误码：密码错 → **403 `INVALID_PASSWORD`**（不是 FORBIDDEN —— 前端要聚焦密码框，而不是当成无权限）；<br>· 依据：`docs/08` A233 |
 
 ---
 

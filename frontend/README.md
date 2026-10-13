@@ -3838,4 +3838,85 @@ WCAG 1.4.3 **明确豁免** `inactive user interface components` ——
 → **不是再加一个 setInterval**（那会变成两套倒计时），而是改用 store 那一个，
 顺带把「同一个量两套口径」（侧边栏 vs 个人中心）也消掉。
 
+---
+
+## 四十四、超管后台：删用户 / 改余额 / 批量清理（2026-10-13，P25）
+
+> 背景：彩排造出大量 `e2e_*` 测试账号把排行榜刷屏。
+
+### 一、★★ 最大的一个发现：**删除不能依赖数据库的 CASCADE**
+
+需求写的是「硬删（依赖外键 CASCADE 自动清理关联数据）」。按字面实现后，
+**所有测试全绿** —— 但开发机上会留一片**孤儿行**，而且不报错。
+
+根因：**SQLite 的外键约束默认关闭**（`PRAGMA foreign_keys` 默认 OFF），
+而开发/测试全是 SQLite（生产是 PostgreSQL），本仓库没有任何地方打开过它。
+
+|| PostgreSQL（生产） | SQLite（开发/测试） |
+|:--|:--|:--|
+| `ON DELETE CASCADE` | 生效 | **不生效**（不报错） |
+
+→ 做法：`services/user_admin.discover_user_references()` 从 `Base.metadata` **发现**
+所有引用 `users.id` 的外键及其 `ON DELETE` 规则，再按规则显式执行。
+
+★ **为什么不硬编码表清单**：清单会腐坏 —— 新增一张引用 users 的表，谁也不会记得回来加一行，
+而失败是**静默的**。从 metadata 推导天然覆盖新表（并可在测试里断言“表集合一致”）。
+
+★ **SET NULL 与 CASCADE 必须分开**：
+
+| 规则 | 表 | 效果 |
+|:--|:--|:--|
+| **CASCADE** | `positions` / `orders` / `trades` / `settlements` / `loans` / `channel_accounts` / `channel_members` / `user_achievements` | 随用户一起清掉 |
+| **SET NULL** | `channels(director_id)` / `director_logs` / `director_applications` | **保留行**，只置空外键 |
+| **无外键** | `audit_logs` | **删用户也不动它**（审计链在用户消失后仍完整） |
+
+⚠️ 遇到未支持的规则（`RESTRICT` / `NO ACTION`）**直接报错** —— 不猜、不硬删。
+
+### 二、四道保护与二次确认
+
+| 场景 | 响应 |
+|:--|:--|
+| 删自己 | **400** `SELF_OPERATION_FORBIDDEN` |
+| 删其他超管 | **403** `SUPER_DIRECTOR_PROTECTED` |
+| 有未平仓持仓 | **409** `USER_HAS_ACTIVE_POSITIONS`（需 `?force=true`） |
+| `confirm_username` 不逐字一致 | **400** `USER_CONFIRMATION_MISMATCH` |
+| 密码错（改余额/批量） | **403** `INVALID_PASSWORD`（不是 FORBIDDEN！） |
+
+★ **批量清理命中超管 → 整批拒绝**（fail-closed），不是“跳过超管继续删”。
+静默跳过会让人以为“这批全清干净了”，而实际还留着账号。**预览**也会把超管列出来（`blocked`）。
+
+### 三、★★ LIKE 的元字符必须转义（本功能的主力前缀恰好是 `e2e_`）
+
+```sql
+-- 不转义：_ 匹配“任意一个字符”
+WHERE username LIKE 'e2e_%'   -- 会命中 e2eXbar、e2e1foo…
+```
+
+“清测试账号”会因此顺手删掉一批**不在预期内**的账号；`%` 更糟（等于删全库非超管用户）。
+→ 转义 `\` / `%` / `_`，并用 `ESCAPE '\\'` 声明。用例里专门放了一个干扰账号 `e2eXbulk` 钉住它。
+
+### 四、三个弹窗（均为自定义弹窗，共用 `AdminDialogShell`）
+
+| 组件 | 关键设计 |
+|:--|:--|
+| `AdminDialogShell.vue` | 遮罩 / ESC / 滚动锁定 / 标题 / 底部按钮。★ 抽出来的原因：三个弹窗各写一遍，最可能的结局是**其中一份忘了恢复 `body.overflow`**（项目真实踩过）。z-index 取 **1200**（在应用界面之上、强平告警 3000 之下） |
+| `DeleteUserDialog.vue` | 逐字输入用户名（**大小写敏感**）；409 后**不关弹窗**，出现「连同持仓一起删」的勾选框 |
+| `AdjustBalanceDialog.vue` | 三模式 + 原因 + 密码；**金额框用 `type="text"` + `parseNumberInput`**（结构性避开 Vue 的 number 转换陷阱） |
+| `BulkDeleteDialog.vue` | **强制先预览**；改前缀后旧预览**立即作废**（`previewFresh` 绑定到具体前缀） |
+
+★ **预览作废那条很容易写错**：只看“预览过没有”的话，
+使用者可以“预览 `e2e_` → 改成 `e2e_bulk_` → 直接点删除”，
+于是他在**没看过新规模**的情况下删了一批人。
+
+### 五、本轮在**测试基建**上抓到的两个真洞（值得单独记）
+
+| 洞 | 后果 |
+|:--|:--|
+| 桩把 `SVGElement` 也指向节点类 | Vue 用 `container instanceof SVGElement` 判断 SVG 容器 → **每个容器都被当成 SVG** → 所有 prop 被写成 HTML 属性 → `disabled` 完全观察不到（“看着没禁用、实际禁用了”，两边都错） |
+| 桩的布尔属性语义不对 | 只认空串/布尔 `true`，而 Vue 写进去的是字符串 → `.disabled` 读反 |
+
+两处已修，并在测试里加了 **F 段**（布尔属性语义 / HTML 元素不能是 SVGElement 实例 / `click()` 存在）。
+另补了缺失的 `click()` —— 它的缺失会逼测试去手写 `dispatchEvent`，而**那会绕过 `disabled` 语义**。
+
+
 

@@ -57,13 +57,17 @@ import {
   rejectApplication,
   setUserBanned,
   userStatusOf,
+  type AdminAdjustBalanceResult,
+  type AdminBulkDeleteResult,
   type AdminChannel,
   type AdminUser,
   type AuditLog,
+  type BalanceAdjustMode,
   type DirectorApplication,
   type DirectorApplicationStatus,
   type UserStatus,
 } from '@/api/admin'
+import { ERROR_CODES, isApiError, type ApiError } from '@/utils/request'
 import type { UserRole } from '@/types/model'
 
 /** 默认每页条数（与后端 DEFAULT_PAGE_LIMIT 一致） */
@@ -290,6 +294,106 @@ export const useAdminStore = defineStore('admin', () => {
   }
 
   // =========================================================================
+  // actions：用户销毁与资金调整（P25）
+  // =========================================================================
+  /**
+   * 删除用户（硬删，不可逆）。
+   *
+   * :return `{ ok, forceRequired, message }`
+   *   · ok=true → 删成功，列表已刷新
+   *   · ok=false 且 forceRequired=true → 后端说“他还有持仓”，
+   *     界面应弹“连仓一起删吗？”，用户确认后再调一次并传 `force=true`。
+   *
+   * ★ 为什么把 forceRequired 当返回值而不是抛异常：
+   *   它不是错误，是**流程的下一步**（一个需要用户再点一次确认的分支）。
+   *   用异常表达控制流会逼调用方写一堆 try/catch，
+   *   而且极易把“需要确认”当成“删除失败”去弹红色报错。
+   */
+  async function removeUser(
+    userId: number,
+    confirmUsername: string,
+    force = false,
+  ): Promise<{ ok: boolean; forceRequired: boolean; message: string | null }> {
+    if (submitting.value) return { ok: false, forceRequired: false, message: null }
+    submitting.value = true
+    lastError.value = null
+    try {
+      const result = await adminApi.deleteUser(userId, { confirmUsername, force })
+      await fetchUsers(false)
+      return { ok: true, forceRequired: false, message: result.message }
+    } catch (error) {
+      lastError.value = describeAdminError(error)
+      const code = isApiError(error) ? (error as ApiError).code : ''
+      return {
+        ok: false,
+        forceRequired: code === ERROR_CODES.USER_HAS_ACTIVE_POSITIONS,
+        message: lastError.value,
+      }
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  /**
+   * 调整用户大厅余额。成功返回结果（含 before/after 与频道钱包余额），失败返回 null。
+   *
+   * ⚠️ 只改**大厅**钱包；频道钱包的钱会在返回值里列出来（不改它们）。
+   */
+  async function adjustBalance(
+    userId: number,
+    payload: {
+      mode: BalanceAdjustMode
+      amount: number | string
+      reason: string
+      confirmPassword: string
+    },
+  ): Promise<AdminAdjustBalanceResult | null> {
+    if (submitting.value) return null
+    submitting.value = true
+    lastError.value = null
+    try {
+      const result = await adminApi.adjustUserBalance(userId, payload)
+      await fetchUsers(false)
+      return result
+    } catch (error) {
+      lastError.value = describeAdminError(error)
+      return null
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  /**
+   * 批量清理（预览 / 真删）。
+   *
+   * :return 结果（失败时为 null）。
+   * ★ 预览也走这里 —— 两边返回同一个形状，界面就不用写两套分支。
+   */
+  async function bulkRemove(
+    prefix: string,
+    options: { preview: boolean; confirmPassword?: string },
+  ): Promise<AdminBulkDeleteResult | null> {
+    if (submitting.value) return null
+    submitting.value = true
+    lastError.value = null
+    try {
+      const result = await adminApi.bulkDeleteUsers({
+        prefix,
+        preview: options.preview,
+        confirmPassword: options.confirmPassword,
+      })
+      // 真删完要刷新列表；预览不改数据，不必刷（刷了反而把用户的筛选重置掉）
+      if (!result.preview) await fetchUsers(true)
+      return result
+    } catch (error) {
+      lastError.value = describeAdminError(error)
+      return null
+    } finally {
+      submitting.value = false
+    }
+  }
+
+  // =========================================================================
   // actions：审计日志
   // =========================================================================
   /** 拉取审计日志 */
@@ -491,6 +595,9 @@ export const useAdminStore = defineStore('admin', () => {
     reject,
     fetchUsers,
     setBanned,
+    removeUser,
+    adjustBalance,
+    bulkRemove,
     fetchLogs,
     clearLogFilters,
     fetchChannels,

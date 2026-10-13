@@ -105,11 +105,29 @@ class ErrorCode:
     CHANNEL_ACCOUNT_NOT_FOUND: Final[str] = "CHANNEL_ACCOUNT_NOT_FOUND"
 
     # ---------- 超级导演后台 ----------
+    # ---------- 超管后台 ----------
     DIRECTOR_APPLICATION_NOT_FOUND: Final[str] = "DIRECTOR_APPLICATION_NOT_FOUND"
     DIRECTOR_APPLICATION_NOT_PENDING: Final[str] = "DIRECTOR_APPLICATION_NOT_PENDING"
     # 运营封禁（与断线冻结区分：前端需要分别提示）
     USER_BANNED: Final[str] = "USER_BANNED"
     SELF_OPERATION_FORBIDDEN: Final[str] = "SELF_OPERATION_FORBIDDEN"
+
+    # ---------- 超管后台：用户销毁类操作（P25）----------
+    # 超级导演账号受保护（不可删除）。
+    # ★ 为什么不复用 SELF_OPERATION_FORBIDDEN：
+    #   那个是「不能对自己」，这个是不管对谁都不能动**超管账号** ——
+    #   两者在“封自己”与“删除另一个超管”上刚好重合，但语义与对策不同：
+    #   前者提示“你不能删你自己”，后者提示“超管账号不可删（找超管自己决定）”。
+    SUPER_DIRECTOR_PROTECTED: Final[str] = "SUPER_DIRECTOR_PROTECTED"
+    # 目标用户还有未平仓持仓（删除是**硬删**，必须先让人知道仓会一起没）。
+    # ★ 单独一个码而不是用 CONFLICT：
+    #   前端要据此渲染「带上 ?force=true 再确认」的分支，
+    #   CONFLICT 太宽了（它还被审批类冲突用着）。
+    USER_HAS_ACTIVE_POSITIONS: Final[str] = "USER_HAS_ACTIVE_POSITIONS"
+    # 二次确认的用户名与目标不一致（删除接口）。
+    # ★ 与 INVALID_PASSWORD 分开：那个是**密码**错，这个是**用户名**打错，
+    #   前端要聚焦的输入框不同。
+    USER_CONFIRMATION_MISMATCH: Final[str] = "USER_CONFIRMATION_MISMATCH"
 
     # ---------- 账号安全 ----------
     # 「修改密码时旧密码错误」单独一个码（不复用 AUTH_FAILED）的原因：
@@ -615,6 +633,45 @@ class SelfOperationForbiddenError(AppException):
 
     code: str = ErrorCode.SELF_OPERATION_FORBIDDEN
     message: str = "不能对自己执行该操作"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class SuperDirectorProtectedError(AppException):
+    """超级导演账号受保护，不可被删除（P25）。
+
+    两个触发点共用同一个码：
+      ① 删除单个用户时，目标是 super_director；
+      ② 批量清理时，前缀**匹配到了** super_director（直接拒绝整批）。
+
+    ★ 为什么批量那条要“拒绝整批”而不是“跳过超管继续删”：
+      静默跳过会让操作者以为“这批全清干净了”，而实际上留下了账号；
+      更坏的情况是他事后发现榜上还有个熟悉的 ID，却不知道那是不是自己漏的。
+      直接拒绝会强制他改一个**更精确的前缀**（这本来就是他的本意）。
+    """
+
+    code: str = ErrorCode.SUPER_DIRECTOR_PROTECTED
+    message: str = "超级导演账号受保护，不可删除"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class UserHasActivePositionsError(ConflictError):
+    """目标用户还有未平仓持仓，删除前需要显式确认（P25）。
+
+    用 409 而不是 400：不是参数写错，而是**资源当前状态**不允许直接执行
+    （与 DirectorApplicationNotPendingError 同一类）。前端据此弹
+    「他还有 N 个持仓，确认要连仓一起删吗？」并带上 force=true 重试。
+    """
+
+    code: str = ErrorCode.USER_HAS_ACTIVE_POSITIONS
+    message: str = "该用户还有未平仓持仓，需要显式确认后才会删除"
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+class UserConfirmationMismatchError(AppException):
+    """二次确认的用户名与实际不符（P25）。"""
+
+    code: str = ErrorCode.USER_CONFIRMATION_MISMATCH
+    message: str = "二次确认的用户名不匹配"
     status_code: int = status.HTTP_400_BAD_REQUEST
 
 

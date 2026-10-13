@@ -48,7 +48,7 @@
 
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 import {
   USER_STATUS_LABELS,
@@ -62,6 +62,11 @@ import { useAdminStore, useUserStore, type UserStatusFilter } from '@/stores'
 import { formatCompact, ROLE_LABELS } from '@/utils/format'
 import { parseServerTime } from '@/utils/assetCurve'
 import type { UserRole } from '@/types/model'
+
+// ★ P25：三个用户销毁/资金调整弹窗（它们内部共用 AdminDialogShell）
+import AdjustBalanceDialog from '@/components/Admin/AdjustBalanceDialog.vue'
+import BulkDeleteDialog from '@/components/Admin/BulkDeleteDialog.vue'
+import DeleteUserDialog from '@/components/Admin/DeleteUserDialog.vue'
 
 const adminStore = useAdminStore()
 const userStore = useUserStore()
@@ -203,6 +208,45 @@ async function handleToggleBan(user: AdminUser): Promise<void> {
 onMounted(async () => {
   await adminStore.fetchUsers(true)
 })
+
+// ===========================================================================
+// P25：删除用户 / 改余额 / 批量清理
+// =========================================================================
+/** 删除弹窗可见 */
+const deleteOpen = ref(false)
+const deleteTarget = ref<AdminUser | null>(null)
+/** 改余额弹窗 */
+const balanceOpen = ref(false)
+const balanceTarget = ref<AdminUser | null>(null)
+/** 批量清理弹窗 */
+const bulkOpen = ref(false)
+
+/** 打开「删除」（目标就是这一行） */
+function openDelete(user: AdminUser): void {
+  deleteTarget.value = user
+  deleteOpen.value = true
+}
+
+/** 打开「改余额」 */
+function openBalance(user: AdminUser): void {
+  balanceTarget.value = user
+  balanceOpen.value = true
+}
+
+/** 删除成功（提示文案由后端给，含“连带清了几个仓/几个频道变成无导演”） */
+function onDeleted(message: string): void {
+  ElMessage.success(message)
+}
+
+/** 改余额成功（提示里带 before → after，后台改钱必须能看到这个变化） */
+function onBalanceDone(message: string): void {
+  ElMessage.success(message)
+}
+
+/** 批量清理完成 */
+function onBulkDone(message: string): void {
+  ElMessage.success(message)
+}
 </script>
 
 <template>
@@ -246,14 +290,26 @@ onMounted(async () => {
         </span>
       </div>
 
-      <button
-        type="button"
-        class="rounded-btn border border-border px-2 py-1 text-[11px] text-text-secondary transition-colors hover:bg-bg-tertiary"
-        :disabled="adminStore.loading"
-        @click="adminStore.fetchUsers(false)"
-      >
-        {{ adminStore.loading ? '加载中…' : '刷新' }}
-      </button>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          data-testid="bulk-delete-open"
+          class="rounded-btn border border-danger/50 px-2 py-1 text-[11px] text-danger transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-40"
+          :disabled="adminStore.loading"
+          title="按用户名前缀批量清理（先预览，再输密码确认）"
+          @click="bulkOpen = true"
+        >
+          🧹 清理测试账号
+        </button>
+        <button
+          type="button"
+          class="rounded-btn border border-border px-2 py-1 text-[11px] text-text-secondary transition-colors hover:bg-bg-tertiary"
+          :disabled="adminStore.loading"
+          @click="adminStore.fetchUsers(false)"
+        >
+          {{ adminStore.loading ? '加载中…' : '刷新' }}
+        </button>
+      </div>
     </div>
 
     <!-- ================= ★ 状态筛选局限警示 ================= -->
@@ -284,7 +340,7 @@ onMounted(async () => {
     <section class="flex min-h-0 flex-1 flex-col rounded-card border border-border bg-bg-secondary">
       <!-- 表头 -->
       <div
-        class="grid shrink-0 grid-cols-[1.4fr_6rem_6.5rem_6rem_6rem_6rem_6.5rem] items-center gap-2 border-b border-border px-3 py-1.5 text-[10px] text-text-disabled"
+        class="grid shrink-0 grid-cols-[1.4fr_6rem_6.5rem_6rem_6rem_6rem_11.5rem] items-center gap-2 border-b border-border px-3 py-1.5 text-[10px] text-text-disabled"
       >
         <div>用户名</div>
         <div>角色</div>
@@ -309,7 +365,7 @@ onMounted(async () => {
         <li
           v-for="user in rows"
           :key="user.id"
-          class="grid grid-cols-[1.4fr_6rem_6.5rem_6rem_6rem_6rem_6.5rem] items-center gap-2 border-b border-border/40 px-3 py-1.5 text-[11px] transition-colors"
+          class="grid grid-cols-[1.4fr_6rem_6.5rem_6rem_6rem_6rem_11.5rem] items-center gap-2 border-b border-border/40 px-3 py-1.5 text-[11px] transition-colors"
           :class="user.banned ? 'bg-danger/[0.06]' : 'hover:bg-bg-tertiary/40'"
         >
           <!-- 用户名 + ID -->
@@ -361,8 +417,8 @@ onMounted(async () => {
           <!-- 注册时间 -->
           <div class="num-mono text-[10px] text-text-secondary">{{ formatTime(user.created_at) }}</div>
 
-          <!-- 操作：封禁 / 解封 -->
-          <div class="flex items-center justify-center">
+          <!-- 操作：封禁/解封 + 改余额 + 删除 -->
+          <div class="flex items-center justify-center gap-1">
             <button
               type="button"
               class="rounded-btn border px-2 py-0.5 text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-35"
@@ -382,6 +438,38 @@ onMounted(async () => {
               @click="handleToggleBan(user)"
             >
               {{ user.banned ? '解封' : '封禁' }}
+            </button>
+
+            <button
+              type="button"
+              data-testid="adjust-balance"
+              class="rounded-btn border border-accent/50 px-2 py-0.5 text-[10px] text-accent transition-colors hover:bg-accent/10 disabled:cursor-not-allowed disabled:opacity-35"
+              :disabled="adminStore.submitting"
+              title="修改该用户的大厅余额（set / add / subtract，需二次密码）"
+              @click="openBalance(user)"
+            >
+              改余额
+            </button>
+
+            <!--
+              ★ 删除按钮对「自己」和「超管」都是禁用的（与服务端一致）：
+                服务端会 400/403 拦住，但**禁用了才不会让人白点一次**。
+            -->
+            <button
+              type="button"
+              data-testid="delete-user"
+              class="rounded-btn border border-danger/50 px-2 py-0.5 text-[10px] text-danger transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-35"
+              :disabled="adminStore.submitting || user.id === myId || user.role === 'super_director'"
+              :title="
+                user.id === myId
+                  ? '不能删除自己 —— 超级导演全系统唯一，删了将无法再管理后台'
+                  : user.role === 'super_director'
+                    ? '超级导演账号受保护，不可删除'
+                    : '硬删除该账号（需逐字输入用户名确认；有持仓时需二次确认）'
+              "
+              @click="openDelete(user)"
+            >
+              删除
             </button>
           </div>
         </li>
@@ -424,6 +512,13 @@ onMounted(async () => {
       界面上的「封禁 / 解封」操作的是 <b class="text-text-secondary">banned</b>（运营封禁，需手动解封）。
       「断线冻结」是 <b class="text-text-secondary">frozen</b>，由系统在玩家离线超 30 秒时自动设置、
       重连时自动解除 —— 两者互不干扰，因此这里把 frozen 单独显示且不可手动修改。
+      「改余额」只动<b class="text-text-secondary">大厅余额</b>（不动频道钱包）；
+      「删除」是<b class="text-text-secondary">硬删除</b>，会连带清掉他的持仓/订单/结算单/贷款。
     </p>
+
+    <!-- ================= P25：三个弹窗 ================= -->
+    <DeleteUserDialog v-model="deleteOpen" :user="deleteTarget" @done="onDeleted" />
+    <AdjustBalanceDialog v-model="balanceOpen" :user="balanceTarget" @done="onBalanceDone" />
+    <BulkDeleteDialog v-model="bulkOpen" @done="onBulkDone" />
   </div>
 </template>

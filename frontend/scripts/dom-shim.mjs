@@ -139,7 +139,18 @@ class ShimNode {
   }
 
   get disabled() {
-    return this.attributes.disabled === '' || this.attributes.disabled === true
+    // ★★ 必须按**布尔属性**的语义判定（只看“在不在”，不看值是什么）。
+    //
+    // 旧实现：`attributes.disabled === '' || attributes.disabled === true`。
+    // 后果（P25 这轮真实踩到）：Vue 把 `:disabled="true"` 写成了
+    // **属性字符串 "true"**（不是空串也不是布尔 true）时，
+    // getter 返回 **false** —— 于是“明明禁用了的按钮”，
+    // 在测试里看起来是**可点的**。
+    // 这是个很危险的偏向：它会让“把按钮写成永远可点”的回归**看起来是绿的**。
+    //
+    // 真实浏览器里 disabled 是布尔属性：出现即生效，值无关（甚至 `disabled="false"` 也是禁用）。
+    // :返回: 属性是否存在
+    return Object.prototype.hasOwnProperty.call(this.attributes, 'disabled')
   }
 
   set disabled(value) {
@@ -514,6 +525,23 @@ class ShimNode {
     this._listeners[type].push(handler)
   }
 
+  /**
+   * `el.click()`（DOM 标准）。
+   *
+   * ★ 为什么需要：组件里 `ref.value.click()` 与测试里“点一下按钮”都会调它。
+   *   旧桩没有这个方法时，测试只能写 `dispatchEvent(new Event('click'))` ——
+   *   而那不是同一件事：真实 `click()` 会走浏览器原生激活行为（含 `:disabled` 判定），
+   *   手写 dispatchEvent 则**能绕过 disabled**，于是“按钮被禁用了”这类回归
+   *   在测试里依然会“点得动”。
+   *
+   * ⚠️ 本桩仍然**没有**完整的原生激活行为：它不会因为 `disabled` 而拒绝触发。
+   *   因此用例若要验证“禁用后点不动”，必须**显式断言 disabled**，
+   *   不能仅凭“点了没反应”（见 docs/09 附录 B 关于“断言太弱”的坑）。
+   */
+  click() {
+    this.dispatchEvent({ type: 'click' })
+  }
+
   removeEventListener(type, handler) {
     const list = this._listeners[type]
     if (!list) return
@@ -654,8 +682,27 @@ function createShimText(text) {
   return node
 }
 
-/** ShadowRoot 占位类（本项目不用 Shadow DOM；仅让 `instanceof ShadowRoot` 能求值） */
-class ShimShadowRoot extends ShimNode {}
+class ShimSVGElement {
+  /**
+   * SVG 元素的**占位类**（本项目不创建任何 SVG 节点）。
+   *
+   * ★★ 为什么必须是独立类而不是 `ShimNode`（P25 这轮踩到的真坑）
+   *   Vue 用 `container instanceof SVGElement` 判断“这个容器是不是 SVG 根”
+   *   （`isSVGContainer`）。若把 SVGElement 也指向 ShimNode，
+   *   则**每个节点都是 SVG 元素** → 每个容器都被当成 SVG
+   *   → 渲染器的 namespace = 'svg' → `shouldSetAsProp` 直接返回 false
+   *   → 所有 prop 都被写成 **HTML 属性**（包括 `:disabled="false"`）。
+   *
+   *   真实浏览器里 disabled 是布尔属性（存在即禁用），
+   *   所以那种写法在浏览器里会让按钮**永远禁用**；而在测试里读 `.disabled`
+   *   又会得到相反的结果 —— 两边都错，方向相反，极难排查。
+   *
+   *   现在：`el instanceof SVGElement` → false（真实语义：它就是 HTML 元素），
+   *   prop 回到 `patchDOMProp` 路径，与真浏览器一致。
+   */
+}
+
+/** ShadowRoot 占位类（本项目不用 Shadow DOM；仅让 `instanceof ShadowRoot` 能求值） */class ShimShadowRoot extends ShimNode {}
 
 class ShimDocument extends ShimNode {
   constructor() {
@@ -1045,7 +1092,22 @@ export function installDom() {
     ShadowRoot: ShimShadowRoot,
     Element: ShimNode,
     HTMLElement: ShimNode,
-    SVGElement: ShimNode,
+    // ★★ `SVGElement` **必须是一个独立的空类**，不能也是 ShimNode。
+    //
+    // 旧实现把 `SVGElement` 也指向 ShimNode，后果非常隐蔽（P25 这轮抓到）：
+    //   Vue 判断“容器是否是 SVG”用的是 `container instanceof SVGElement`
+    //   （runtime-core 的 isSVGContainer）。所有节点都是 ShimNode 的实例
+    //   → 于是**每个容器都被当成 SVG 根** → namespace='svg'
+    //   → shouldSetAsProp 走 SVG 分支直接 return false
+    //   → **所有 prop 都被写成 HTML 属性而不是 DOM 属性**。
+    //   实际表现：`:disabled="false"` 在 DOM 上变成 `disabled="false"`。
+    //   而 disabled 是**布尔属性**（存在即生效），所以那个按钮“看着没禁用，实际禁用了”——
+    //   测试里则相反（属性存在 → 读出来是 true）。
+    //   两边都会错，而且方向相反。
+    //
+    //   换成独立空类后：`instanceof SVGElement` 为 false（本项目不造 SVG 节点，
+    //   这就是真实语义）→ namespace 正常 → prop 走 patchDOMProp（与真实浏览器一致）。
+    SVGElement: ShimSVGElement,
     Node: ShimNode,
     // ★ ResizeObserver：KLineChart 用它监听容器尺寸变化（onMounted / onBeforeUnmount
     //   各调一次 observe / disconnect）。缺失时组件挂载会直接抛 ReferenceError。

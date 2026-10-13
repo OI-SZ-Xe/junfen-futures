@@ -1,8 +1,8 @@
 /**
  * 文件路径: frontend/src/api/admin.ts
- * 用途: 超级导演后台接口封装 —— 导演申请审批 / 用户管理 / 审计日志 / 频道总览。
+ * 用途: 超级导演后台接口封装 —— 导演申请审批 / 用户管理 / 审计日志 / 频道总览 / 用户销毁。
  *
- * 对应后端：backend/app/api/admin.py（8 个接口）
+ * 对应后端：backend/app/api/admin.py（11 个接口）
  *   POST /api/admin/director/apply            → DirectorApplication    **公开接口**
  *   GET  /api/admin/director/applications     → DirectorApplicationList（?status=）
  *   POST /api/admin/director/approve          → DirectorReviewResult
@@ -11,6 +11,10 @@
  *   POST /api/admin/users/{id}/freeze         → AdminFreezeResult
  *   GET  /api/admin/logs                      → AuditLogList（?action=&user_id=&start=&end=）
  *   GET  /api/admin/channels                  → AdminChannelList
+ *   POST /api/admin/events/trigger            → AdminEventTriggerResult
+ *   DELETE /api/admin/users/{id}              → AdminDeleteUserResult      **P25**
+ *   POST /api/admin/users/{id}/balance        → AdminAdjustBalanceResult   **P25**
+ *   POST /api/admin/users/bulk-delete         → AdminBulkDeleteResult      **P25**
  *
  * ★★ 六个必须知道的契约点
  *
@@ -49,7 +53,6 @@
 
 import { request, isApiError, ERROR_CODES, type ApiError } from '@/utils/request'
 import type { ChannelMode, ChannelStatus, UserRole } from '@/types/model'
-
 // ===========================================================================
 // 响应类型（与后端 schemas/admin.py 一一对应）
 // ===========================================================================
@@ -317,6 +320,158 @@ export function listAllChannels(): Promise<AdminChannelList> {
 }
 
 // ===========================================================================
+// 用户销毁与资金调整（P25）
+// ===========================================================================
+/**
+ * 被删用户的快照（删完就查不到了，后端把它回给我们）。
+ */
+export interface AdminDeletedUser {
+  id: number
+  username?: string | null
+  role: UserRole
+  balance: number
+}
+
+/**
+ * 删除用户的返回。
+ *
+ * ★ `purged` 的 key 有两种形态，**不是笔误**：
+ *   · `"positions": 3`        → 真的删掉了 3 行
+ *   · `"channels(director_id->NULL)": 1` → **没有删行**，只是把外键置空了
+ *     混在一起会让人以为“把频道也删了 1 个”。
+ */
+export interface AdminDeleteUserResult {
+  ok: boolean
+  deleted: AdminDeletedUser
+  purged: Record<string, number>
+  open_positions: number
+  orphaned_channels: number
+  message: string
+}
+
+/** 余额调整模式（与后端 Literal 对齐） */
+export type BalanceAdjustMode = 'set' | 'add' | 'subtract'
+
+/** 余额调整的返回 */
+export interface AdminAdjustBalanceResult {
+  ok: boolean
+  user: AdminUser
+  mode: BalanceAdjustMode
+  amount: number
+  balance_before: number
+  balance_after: number
+  /**
+   * 该玩家在**各频道钱包**里的余额（本接口不改它们）。
+   * key 是频道 ID 的字符串形式。
+   *
+   * ★ 为什么必须展示给操作者：只改大厅余额时，
+   *   若玩家在频道里还有钱，界面会显示“我明明改成 0 了，他在频道里还有 5 万”——
+   *   数字都对，但看上去像 bug。
+   */
+  channel_balances: Record<string, number>
+  /** 是否推了 player_update（玩家不在线时为 false，属正常） */
+  notified: boolean
+  message: string
+}
+
+/** 批量清理的返回（预览与真删共用同一个形状） */
+export interface AdminBulkDeleteResult {
+  preview: boolean
+  username_prefix: string
+  matched: number
+  /** 只列前 10 个 —— 界面不要指望拿到全量名单 */
+  usernames: string[]
+  /** 匹配到的**受保护账号**（超管）；非空时真删会被整批拒绝 */
+  blocked: string[]
+  deleted: number
+  purged: Record<string, number>
+  orphaned_channels: number
+  message: string
+}
+
+/**
+ * 删除单个用户（**危险，不可逆**）。
+ *
+ * ⚠️⚠️ 三个必须在界面上说清的点：
+ *   1. `confirmUsername` 必须与目标用户名**逐字一致**（大小写敏感）；
+ *   2. 目标有未平仓持仓时，后端返回 409 `USER_HAS_ACTIVE_POSITIONS`，
+ *      需要用户二次确认后带 `force=true` 重试；
+ *   3. 这是**硬删** —— 持仓/订单/成交/结算单/贷款/频道钱包会一起消失，
+ *      而频道、导演日志、审批历史、审计日志会保留。
+ *
+ * ★ 为什么 confirm_username 走**请求体**（DELETE 带 body 不常见）：
+ *   需求指定如此，且用户名逐字比对是这次操作的**最后一道防错**
+ *   （路径里只有 id，很容易删错行）。
+ *   ⚠️ 代价：少数反代/CDN 会丢掉 DELETE 的 body。本项目前端直连后端，
+ *      可接受；若将来上 CDN，要么改成 POST，要么把确认放到 header。
+ */
+export function deleteUser(
+  userId: number,
+  options: { confirmUsername: string; force?: boolean },
+): Promise<AdminDeleteUserResult> {
+  const params: Record<string, unknown> = {}
+  if (options.force) params.force = true
+  // ★ `_silent: true`：错误由**弹窗内联展示**（见 DeleteUserDialog 的 hint）。
+  //   不加的话会同时弹一个全局 toast，而其中 409（有持仓）不是错误、是“需要再确认一步”，
+  //   弹红色 toast 会让人以为删失败了。
+  return request.delete<AdminDeleteUserResult>(`/admin/users/${userId}`, params, {
+    data: { confirm_username: options.confirmUsername },
+    _silent: true,
+  })
+}
+
+/**
+ * 调整用户的**大厅（全局）钱包**余额。
+ *
+ * ⚠️ 不碰频道钱包（见 AdminAdjustBalanceResult.channel_balances 的说明）。
+ * ⚠️ `reason` 必填、`confirmPassword` 是二次验证（密码错 → 403 INVALID_PASSWORD）。
+ */
+export function adjustUserBalance(
+  userId: number,
+  payload: {
+    mode: BalanceAdjustMode
+    /** 非负；`set` 允许 0，`add`/`subtract` 必须 > 0 */
+    amount: number | string
+    reason: string
+    confirmPassword: string
+  },
+): Promise<AdminAdjustBalanceResult> {
+  return request.post<AdminAdjustBalanceResult>(`/admin/users/${userId}/balance`, {
+    mode: payload.mode,
+    // ★ 传字符串（后端是 Decimal）：避免 JS 浮点在传输层引入 0.1+0.2 这类误差。
+    //   后端 pydantic 会精确解析 "10000" → Decimal("10000")。
+    amount: String(payload.amount),
+    reason: payload.reason,
+    confirm_password: payload.confirmPassword,
+  }, { _silent: true })  // 错误在弹窗里内联展示（含密码错 → 聚焦密码框）
+}
+
+/**
+ * 批量清理用户（按用户名前缀）。
+ *
+ * ★ 先 `preview` 再删是**既定用法**（不是可选项）：
+ *   预览会告诉你将命中多少人、其中有没有受保护账号，
+ *   真删还需要密码。两步分开能防住绝大多数误操作。
+ *
+ * ⚠️ `preview=true` 时**不需要密码**（只读操作，见后端 schemas/admin.py 的说明）。
+ */
+export function bulkDeleteUsers(payload: {
+  prefix: string
+  preview: boolean
+  /** `preview=false` 时必填 */
+  confirmPassword?: string
+}): Promise<AdminBulkDeleteResult> {
+  const body: Record<string, unknown> = {
+    username_prefix: payload.prefix,
+    preview: payload.preview,
+  }
+  if (payload.confirmPassword) body.confirm_password = payload.confirmPassword
+  // ★ 同 deleteUser：403（命中超管）不是“系统错误”，弹窗里已经有一块专门的警告，
+  //   再弹全局 toast 只会重复。
+  return request.post<AdminBulkDeleteResult>('/admin/users/bulk-delete', body, { _silent: true })
+}
+
+// ===========================================================================
 // 文案辅助
 // ===========================================================================
 /** 审批状态 → 中文 */
@@ -380,6 +535,33 @@ export function describeAdminError(error: unknown): string {
         '不能封禁自己的账号 —— 超级导演全系统唯一，封了自己将无法解封'
       )
 
+    case ERROR_CODES.SUPER_DIRECTOR_PROTECTED:
+      // ★ 批量场景下这条意味着“整批被拒、一个都没删”，必须说清
+      return (
+        apiError.message ||
+        '超级导演账号受保护，不可删除（批量清理若命中超管会整批拒绝，不会删掉其余账号）'
+      )
+
+    case ERROR_CODES.USER_HAS_ACTIVE_POSITIONS: {
+      // ★ 这条不是“失败”，而是“需要再确认一次” —— 文案要给出下一步动作
+      const count =
+        typeof detail.open_positions === 'number' ? detail.open_positions : null
+      return count !== null
+        ? `该用户还有 ${count} 个未平仓持仓。删除会连同持仓一起清掉，需要再确认一次（force）。`
+        : '该用户还有未平仓持仓，删除会连同持仓一起清掉，需要再确认一次（force）。'
+    }
+
+    case ERROR_CODES.USER_CONFIRMATION_MISMATCH: {
+      const expected = typeof detail.expected === 'string' ? detail.expected : null
+      return expected
+        ? `确认的用户名与目标不一致 —— 请输入完全一致的「${expected}」（区分大小写）`
+        : '确认的用户名与目标不一致，请逐字输入要删除的用户名（区分大小写）'
+    }
+
+    case ERROR_CODES.INVALID_PASSWORD:
+      // ⚠️ 二次验证失败。**不能**让人以为令牌过期（前端不会走刷新流程）
+      return apiError.message || '密码验证失败，操作已取消'
+
     case ERROR_CODES.FORBIDDEN:
       return apiError.message || '该操作需要超级导演权限'
 
@@ -420,6 +602,9 @@ export const adminApi = {
   setUserBanned,
   listAuditLogs,
   listAllChannels,
+  deleteUser,
+  adjustUserBalance,
+  bulkDeleteUsers,
   userStatusOf,
   describeAdminError,
 }

@@ -88,6 +88,10 @@ const STEPS = [
     label: '对比度守卫（WCAG AA：文字 ≥4.5 / 非文字 ≥3，两套主题 + 反证）',
   },
   {
+    script: 'test:admin-user-ops',
+    label: '超管用户管理（删用户 / 改余额 / 批量清理）',
+  },
+  {
     script: 'test:ui-prefs',
     label: 'UI 偏好（余额格式 / 弹窗风格 / 倒计时每秒递减 / 震动可诊断）',
   },

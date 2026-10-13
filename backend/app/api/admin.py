@@ -52,19 +52,31 @@ from app.core.exceptions import (
     DirectorApplicationNotFoundError,
     DirectorApplicationNotPendingError,
     ErrorCode,
+    InvalidPasswordError,
     ResourceNotFoundError,
     SelfOperationForbiddenError,
+    SuperDirectorProtectedError,
+    UserConfirmationMismatchError,
+    UserHasActivePositionsError,
     UsernameAlreadyExistsError,
 )
-from app.core.security import hash_password
+from app.core.security import hash_password, verify_password
 from app.models.audit import AuditLog
 from app.models.base import ChannelStatus, DirectorApplicationStatus, UserRole
-from app.models.channel import Channel, ChannelMember
+from app.models.channel import Channel, ChannelAccount, ChannelMember
 from app.models.director_application import DirectorApplication
 from app.models.user import User
+from app.schemas.ws import WS_CLOSE_FORBIDDEN
 from app.schemas.admin import (
+    AdminAdjustBalanceRequest,
+    AdminAdjustBalanceResponse,
+    AdminBulkDeleteRequest,
+    AdminBulkDeleteResponse,
     AdminChannelListResponse,
     AdminChannelOut,
+    AdminDeleteUserRequest,
+    AdminDeleteUserResponse,
+    AdminDeletedUserOut,
     AdminEventBroadcastResult,
     AdminEventPersistResult,
     AdminEventTriggerRequest,
@@ -83,10 +95,18 @@ from app.schemas.admin import (
     DirectorReviewResponse,
 )
 from app.services.auth import get_user_by_username, normalize_username
+from app.services.broadcast import notify_player_update
 from app.services.engine import EVENT_LABELS
 # get_name 只从子模块导入（包出口 __all__ 里没有它，不动那个出口以免影响既有导出契约）
 from app.services.engine.symbols import get_name
 from app.services.position import money, now_utc
+from app.services.user_admin import (
+    adjust_global_balance,
+    count_directed_channels,
+    count_open_positions,
+    normalize_prefix,
+    purge_user,
+)
 from app.tasks.event_task import trigger_event_now, verify_event_persisted
 from app.ws.manager import manager
 
@@ -192,6 +212,82 @@ def _to_admin_user_out(user: User) -> AdminUserOut:
         reset_count=user.reset_count,
         created_at=user.created_at,
     )
+
+
+# ===========================================================================
+async def _verify_admin_password(admin: User, password: str, *, action: str) -> None:
+    """超管敏感操作的**二次密码验证**（P25）。
+
+    :raises InvalidPasswordError: 密码错误（**403**，不是 401）
+
+    ★ 为什么与 api/director.py 的 `_verify_sensitive_password` 长得像却**不复用**：
+      那是 director 模块的下划线私有函数（跨模块导入私有名会形成隐式耦合，
+      本项目明确避免这么做，见 schemas/admin.py 文件头同一条理由）。
+      两边行为必须一致（都是 403），因此这里用**同一个** InvalidPasswordError。
+
+    ★ 为什么错误码用 INVALID_PASSWORD 而不是 FORBIDDEN：
+      前端需要区分「密码打错了」（聚焦密码框、保留输入、不要刷新列表）
+      与「你没有权限」（另一种处置）。与项目的既有约定一致：
+      docs/03 第三节写明「改密码的旧密码错误也是 403 + INVALID_PASSWORD」。
+    """
+    if not verify_password(password, admin.password_hash or ""):
+        logger.warning("超管二次验证失败：admin=%s action=%s", admin.id, action)
+        raise InvalidPasswordError(
+            "密码验证失败，操作已取消",
+            detail={"action": action},
+        )
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """把前缀转成 **LIKE 安全**的模式串（前缀里每个元字符都要转义）。
+
+    ★★ 这一步不能省（很容易被当成多余的保险）：
+      SQL 的 LIKE 里有两个元字符：`%`（任意多个字符）与 `_`（恰好一个字符）。
+      而本功能的主力前缀恰恰是 `e2e_` —— **末尾就是一个下划线**！
+
+      不转义时 `LIKE 'e2e_%'` 会匹配到 `e2e1foo`、`e2eXbar`（任何 `e2e` + 1 个字符），
+      也就是“清测试账号”会顺手删掉一批**不在预期内**的账号。
+      而 `%` 更糟：前缀写成 `%` 时就等于“删全库非超管用户”。
+
+      转义后由 SQL 的 `ESCAPE '\\'` 声明转义符（两份方言都支持）。
+    """
+    safe = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{safe}%"
+
+
+async def _match_users_by_prefix(
+    session: DbSession, prefix: str
+) -> List[User]:
+    """按用户名前缀查用户（**大小写不敏感**，与登录查重同一口径）。
+
+    ★ 为什么用 `func.lower(username) LIKE lower(prefix)%` 而不是 ILIKE：
+      ILIKE 是 PostgreSQL 专属；本项目开发/测试跑 SQLite（只认 LIKE）。
+      小写化两边都能跑，且与 services/auth.get_user_by_username 的口径一致
+      （那里也是 `func.lower(...) ==`），不会出现“登录时认为同名、清理时又漏掉”的分歧。
+
+    ★ 无名（匿名玩家 username 为 NULL）永远不会被匹配：
+      NULL LIKE ... 结果为 NULL（不是 True），天然排除 —— 正是我们想要的：
+      批量清理只能作用于**有名字的**账号，不可能误删匿名存档。
+    """
+    stmt = (
+        select(User)
+        .where(func.lower(User.username).like(_escape_like_prefix(prefix.lower()), escape="\\"))
+        .order_by(User.id.asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def _channel_balances_of(session: DbSession, user_id: int) -> Dict[str, float]:
+    """该用户在**各频道钱包**里的余额（不修改，仅供操作者知情）。
+
+    ★ 为什么响应里要给这个（而不是乾脆不给）：
+      本接口只改大厅余额（`users.balance`）。若该玩家在频道里还有钱，
+      操作者会看到“我明明把他改成 0 了，他在频道里还有 5 万”——
+      数字都对，但看上去像 bug。提前告知可以避免这种误判。
+    """
+    stmt = select(ChannelAccount).where(ChannelAccount.user_id == int(user_id))
+    rows = list((await session.execute(stmt)).scalars().all())
+    return {str(row.channel_id): float(money(row.balance)) for row in rows}
 
 
 async def _get_application_or_404(session: DbSession, application_id: int) -> DirectorApplication:
@@ -625,6 +721,463 @@ async def freeze_user(
     return AdminFreezeResponse(
         user=_to_admin_user_out(target),
         message=("已封禁 " if payload.frozen else "已解封 ") + f"{target.username or target.id}",
+    )
+
+
+# ===========================================================================
+# 6b) 删除用户（超级导演）—— P25
+# ===========================================================================
+async def _purge_and_audit(
+    session: DbSession,
+    target: User,
+    *,
+    admin: User,
+    ip: Optional[str],
+    via: str,
+    reason: Optional[str] = None,
+) -> Dict[str, int]:
+    """删一个用户 + 写审计，返回逐表影响行数。
+
+    ★★ 为什么审计与删除必须在**同一个事务**（本函数不 commit，由调用方提交）：
+      若先删后写审计、且审计写失败，就留下「删了但不知道谁删的」——
+      而硬删是不可逆的，没有审计就等于永久失去追溯线索。
+
+    ★ 审计的 `user_id` 指向**被删的人**（与 admin_freeze 一致）：
+      这样“查某人的历史”时能看到“他最后被删了”，而不是去查操作人的日志大海捞针。
+      ⚠️ audit_logs **刻意没有外键**（models/audit.py 文件头），
+         因此这条记录**不会被级联删掉** —— 审计链在用户消失后仍然完整。
+      操作人身份放在 detail 里（operator_id / operator_username）。
+    """
+    snapshot = {
+        "target_id": target.id,
+        "target_username": target.username,
+        "target_role": getattr(target.role, "value", str(target.role)),
+        "target_balance": float(money(target.balance)),
+        "via": via,
+        "operator_id": admin.id,
+        "operator_username": admin.username,
+    }
+    if reason:
+        snapshot["reason"] = reason
+
+    affected = await purge_user(session, target.id)
+
+    # ★ 审计写在删除**之后**：detail 里带上真实的逐表影响行数
+    #   （拆除前的预估与真实值可能不一致，比如并发下又新开了一仓）。
+    await _write_audit(
+        session,
+        user_id=int(target.id),
+        action="admin_delete_user",
+        detail={**snapshot, "purged": dict(affected)},
+        ip=ip,
+    )
+    return affected
+
+
+@router.delete(
+    "/users/{user_id}",
+    response_model=AdminDeleteUserResponse,
+    summary="删除单个用户（硬删，需二次确认用户名）",
+    description=(
+        "**仅超管**。硬删（不是软删/标记）：用户行与他的持仓/订单/成交/结算单/贷款/频道钱包\n"
+        "会被一起清掉；而**频道、导演日志、审批历史、审计日志会保留**\n"
+        "（前者只把 `director_id` 置空，后三者是历史记录，刻意不级联）。\n\n"
+        "保护：不能删自己 / 不能删其他超管 / 有未平仓持仓时需 `?force=true`。\n"
+        "二次确认：请求体里 `confirm_username` 必须与实际用户名**逐字一致**。"
+    ),
+)
+async def delete_user(
+    user_id: int,
+    payload: AdminDeleteUserRequest,
+    admin: SuperDirectorUser,
+    session: DbSession,
+    ip: ClientIp,
+    force: Annotated[
+        bool,
+        Query(description="目标还有未平仓持仓时，必须显式传 true 才允许删除"),
+    ] = False,
+) -> AdminDeleteUserResponse:
+    """删除用户（P25）。
+
+    :raises ResourceNotFoundError:           用户不存在
+    :raises SelfOperationForbiddenError:     试图删自己
+    :raises SuperDirectorProtectedError:     目标是超级导演
+    :raises UserConfirmationMismatchError:   confirm_username 不匹配
+    :raises UserHasActivePositionsError:     有持仓且未传 force=true（409）
+    """
+    target = await session.get(User, user_id)
+    if target is None:
+        raise ResourceNotFoundError(f"用户 {user_id} 不存在", detail={"user_id": user_id})
+
+    # ---- 1. 保护：不能删自己 ----
+    # 与封禁同理：超管全系统唯一，删了自己就再也没人能管理后台（只能改库）。
+    if target.id == admin.id:
+        raise SelfOperationForbiddenError(
+            "不能删除自己的账号 —— 超级导演全系统唯一，删了将无法再管理后台"
+        )
+
+    # ---- 2. 保护：不能删其他超管 ----
+    # 当前系统里超管唯一，所以走到这里意味着“数据里出现了第二个超管”
+    # （手改库 / 未来的多超管）。那种情况下硬删是灾难性的，必须拦住。
+    if target.role == UserRole.SUPER_DIRECTOR:
+        raise SuperDirectorProtectedError(
+            f"{target.username or target.id} 是超级导演，不可删除",
+            detail={"user_id": target.id, "username": target.username},
+        )
+
+    # ---- 3. 二次确认：用户名逐字一致 ----
+    # ⚠️ 比较用 `!=`（大小写敏感）：目标就是“让人看清楚自己删的是谁”。
+    #    若做成不区分大小写，`E2E_1` 与 `e2e_1` 都能过，就失去防错意义了。
+    if payload.confirm_username != (target.username or ""):
+        raise UserConfirmationMismatchError(
+            f"确认的用户名与目标不一致（目标是 {target.username!r}）",
+            detail={
+                "expected": target.username,
+                "received": payload.confirm_username,
+                "user_id": target.id,
+            },
+        )
+
+    # ---- 4. 持仓预警（无 force 时 409）----
+    open_positions = await count_open_positions(session, target.id)
+    if open_positions > 0 and not force:
+        raise UserHasActivePositionsError(
+            f"{target.username or target.id} 还有 {open_positions} 个未平仓持仓",
+            detail={
+                "user_id": target.id,
+                "username": target.username,
+                "open_positions": open_positions,
+                "force_required": True,
+                "hint": "确实要连持仓一起删，请带上 ?force=true 重试",
+            },
+        )
+
+    # ---- 5. 删除之前先把“快照”留下来（删完就查不到了）----
+    snapshot = AdminDeletedUserOut(
+        id=target.id,
+        username=target.username,
+        role=target.role,
+        balance=money(target.balance),
+    )
+    orphaned_channels = await count_directed_channels(session, target.id)
+
+    affected = await _purge_and_audit(
+        session, target, admin=admin, ip=ip, via="single"
+    )
+    await session.commit()
+
+    # ---- 6. 踢掉他的 WebSocket 连接（提交后做，失败不影响已完成的删除）----
+    # ★ 为什么必须做：硬删之后他的 JWT 仍然签名有效（无状态令牌），
+    #   若不断开，他的浏览器会继续收到行情推送、界面看起来一切正常，
+    #   直到下一次请求报 401（那时他会以为是网络问题）。
+    #   用 FORBIDDEN(4003) 而不是 KICKED(4005)：后者语义是「被踢出频道」，
+    #   而这里是“账号已不存在”，前端应提示重新登录。
+    kicked = 0
+    try:
+        kicked = await manager.kick_user_everywhere(
+            target.id, code=WS_CLOSE_FORBIDDEN, reason="账号已被删除"
+        )
+    except Exception as exc:  # noqa: BLE001 - 踢线失败不能影响已完成的删除
+        logger.warning("删除用户后踢线失败（忽略）：user=%s err=%s", target.id, exc)
+
+    logger.warning(
+        "用户已删除: target=%s username=%s 操作人=%s 持仓=%s 影响表=%s 踢线=%s",
+        target.id,
+        target.username,
+        admin.id,
+        open_positions,
+        affected,
+        kicked,
+    )
+
+    notes: List[str] = []
+    if open_positions > 0:
+        notes.append(f"（含 {open_positions} 个未平仓持仓，已强制删除）")
+    if orphaned_channels > 0:
+        notes.append(f"（{orphaned_channels} 个频道因此变成无导演状态）")
+
+    return AdminDeleteUserResponse(
+        ok=True,
+        deleted=snapshot,
+        purged=affected,
+        open_positions=open_positions,
+        orphaned_channels=orphaned_channels,
+        message=f"已删除 {target.username or target.id}" + "".join(notes),
+    )
+
+
+# ===========================================================================
+# 6c) 修改用户余额（超级导演）—— P25
+# ===========================================================================
+@router.post(
+    "/users/{user_id}/balance",
+    response_model=AdminAdjustBalanceResponse,
+    summary="修改用户余额（仅全局钱包，需二次密码）",
+    description=(
+        "**仅超管**。按 `mode`（set 设为 / add 加 / subtract 减）调整用户的\n"
+        "**大厅（全局）钱包** `users.balance`。\n\n"
+        "⚠️ **不碰频道钱包**：`channel_accounts.balance` 属于某一场对局，\n"
+        "改一个“玩家账号”的资产不应该连带改他在每局里的钱。\n"
+        "响应里的 `channel_balances` 会把那些钱列出来，避免误以为“没改成功”。\n\n"
+        "`reason` 必填（写进审计），并要求 `confirm_password` 二次验证。"
+    ),
+)
+async def adjust_user_balance(
+    user_id: int,
+    payload: AdminAdjustBalanceRequest,
+    admin: SuperDirectorUser,
+    session: DbSession,
+    ip: ClientIp,
+) -> AdminAdjustBalanceResponse:
+    """调整用户大厅余额（P25）。
+
+    :raises ResourceNotFoundError: 用户不存在
+    :raises InvalidPasswordError:  二次密码错误（403）
+    """
+    # ★ 先验密码，再查目标：避免“非本人/密码错”的请求也能探测出哪些 user_id 存在
+    #   （账号枚举）。代价是密码正确但用户不存在时会多一次查询，无所谓。
+    await _verify_admin_password(admin, payload.confirm_password, action="admin_adjust_balance")
+
+    target = await session.get(User, user_id)
+    if target is None:
+        raise ResourceNotFoundError(f"用户 {user_id} 不存在", detail={"user_id": user_id})
+
+    balance_before, balance_after = await adjust_global_balance(
+        session, target, payload.mode, payload.amount
+    )
+
+    await _write_audit(
+        session,
+        user_id=int(target.id),
+        action="admin_adjust_balance",
+        detail={
+            "operator_id": admin.id,
+            "operator_username": admin.username,
+            "target_username": target.username,
+            "mode": payload.mode,
+            "amount": float(payload.amount),
+            "balance_before": float(balance_before),
+            "balance_after": float(balance_after),
+            "reason": payload.reason,
+        },
+        ip=ip,
+    )
+    await session.flush()
+
+    # 顺手把“他在频道里还有多少钱”一并告诉他（本接口不改那些）
+    channel_balances = await _channel_balances_of(session, target.id)
+
+    await session.commit()
+
+    # ---- 推送 player_update（在线才推得到）----
+    # ★ 为什么要推：不推的话，那个玩家界面上的余额会一直停在旧值，
+    #   直到下一次 tick / 操作才刷新 —— 看起来就像“后台改了但没生效”。
+    #   与导演改资金（api/director.py）走同一套通知，保持一处口径。
+    notified = False
+    try:
+        sent = await notify_player_update(target.id, balance=balance_after)
+        notified = sent > 0
+    except Exception as exc:  # noqa: BLE001 - 推送失败不能影响已提交的改动
+        logger.debug("余额变更通知失败（忽略）: %s", exc)
+
+    logger.warning(
+        "超管改余额: target=%s username=%s mode=%s amount=%s %s → %s 操作人=%s 原因=%s",
+        target.id,
+        target.username,
+        payload.mode,
+        payload.amount,
+        balance_before,
+        balance_after,
+        admin.id,
+        payload.reason,
+    )
+
+    return AdminAdjustBalanceResponse(
+        ok=True,
+        user=_to_admin_user_out(target),
+        mode=payload.mode,
+        amount=money(payload.amount),
+        balance_before=balance_before,
+        balance_after=balance_after,
+        channel_balances=channel_balances,
+        notified=notified,
+        message=(
+            f"{target.username or target.id} 余额 {balance_before} → {balance_after}"
+            + ("（已推送）" if notified else "（玩家不在线，未推送）")
+        ),
+    )
+
+
+# ===========================================================================
+# 6d) 批量清理用户（超级导演）—— P25
+# ===========================================================================
+@router.post(
+    "/users/bulk-delete",
+    response_model=AdminBulkDeleteResponse,
+    summary="批量清理用户（按用户名前缀，先预览再删）",
+    description=(
+        "**仅超管**。按用户名前缀（大小写不敏感）找出用户，先预览再删。\n\n"
+        "· `preview=true` → 只返回个数 + 前 10 个用户名（**不删任何东西**，无需密码）；\n"
+        "· `preview=false`（默认）→ 真删，需 `confirm_password`。\n\n"
+        "保护（两道）：\n"
+        "1. **空前缀直接拒**（空串会匹配全体用户）；\n"
+        "2. 若前缀**匹配到了超级导演** → **整批拒绝**（403，不删一个）。\n"
+        "   ⚠️ 不会“跳过超管继续删”：静默跳过会让人以为这批已清干净。\n\n"
+        "⚠️ 前缀里的 `%` / `_` 会被**转义**（`e2e_` 只匹配字面 `e2e_`，\n"
+        "不会匹配 `e2e1foo`）—— 否则“清理测试账号”会误删一批账号。"
+    ),
+)
+async def bulk_delete_users(
+    payload: AdminBulkDeleteRequest,
+    admin: SuperDirectorUser,
+    session: DbSession,
+    ip: ClientIp,
+) -> AdminBulkDeleteResponse:
+    """批量清理用户（P25）。
+
+    :raises AppException(VALIDATION_ERROR 400):        前缀为空 / 缺确认密码
+    :raises InvalidPasswordError:                        二次密码错误（403）
+    :raises SuperDirectorProtectedError:                 前缀命中超管（403）
+    """
+    prefix = normalize_prefix(payload.username_prefix)
+
+    # ---- 1. 空前缀：schema 已拦一次，这里**再拦一次** ----
+    # ★ 需求明确要求“禁止 prefix 为空”。两道都做不是冗余：
+    #   本函数是服务端最后的门，而空串的后果是“删全库非超管用户”。
+    #   即使将来有人从内部直接调用（比如脚本）绕过了 pydantic，也不该能走到底。
+    if not prefix:
+        raise AppException(
+            "前缀不能为空（空前缀会匹配到全部用户）",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    matched = await _match_users_by_prefix(session, prefix)
+    blocked = [u.username for u in matched if u.role == UserRole.SUPER_DIRECTOR]
+    usernames = [u.username or f"#{u.id}" for u in matched[:10]]
+
+    # ---- 2. 预览分支：只读，直接返回 ----
+    if payload.preview:
+        return AdminBulkDeleteResponse(
+            preview=True,
+            username_prefix=prefix,
+            matched=len(matched),
+            usernames=usernames,
+            blocked=blocked,
+            deleted=0,
+            purged={},
+            orphaned_channels=0,
+            message=(
+                f"前缀 {prefix!r} 匹配到 {len(matched)} 个用户（尚未删除）"
+                + (f"；⚠️ 其中包含受保护账号：{', '.join(blocked)}" if blocked else "")
+            ),
+        )
+
+    # ---- 3. 真删分支：先验密码 ----
+    # ⚠️ 放在“命中超管”检查**之前**：否则一个没密码的人也能通过 403 的区别
+    #    探测出“这个前缀是否命中超管”（信息泄露很小，但顺序正确不花代价）。
+    if not payload.confirm_password:
+        raise AppException(
+            "执行删除需要提供 confirm_password",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"field": "confirm_password"},
+        )
+    await _verify_admin_password(admin, payload.confirm_password, action="admin_bulk_delete")
+
+    # ---- 4. 命中超管 → 整批拒绝（fail-closed）----
+    if blocked:
+        raise SuperDirectorProtectedError(
+            f"前缀 {prefix!r} 匹配到了超级导演 {', '.join(blocked)}，已拒绝本次操作",
+            detail={
+                "username_prefix": prefix,
+                "blocked": blocked,
+                "matched": len(matched),
+            },
+        )
+
+    # ---- 5. 先算“无导演频道”数（删完 director_id 就被置空了，事后算不出来）----
+    matched_ids = [u.id for u in matched]
+    orphaned_channels = 0
+    if matched_ids:
+        orphaned_channels = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Channel)
+                    .where(Channel.director_id.in_(matched_ids))
+                )
+            ).scalar_one()
+        )
+
+    # ---- 6. 逐个删（每个都单独写一条审计）----
+    # ★ 为什么逐条审计而不是只写一条汇总：
+    #   排查“我这个账号怎么没了”的时候，需要按 user_id 查到那条记录。
+    #   只有汇总行的话，只能看到“批量删了 37 个”，不知道包含谁。
+    #   汇总行额外再写一条（admin_bulk_delete_users），用于回答“这一批干了什么”。
+    #
+    # ⚠️ 这里**不做逐项异常隔离**（与“发通知类必须隔离”相反）：
+    #   本项目纪律：改账目/删数据类操作不能隔离 —— 删到一半失败必须整体回滚，
+    #   否则会出现“删了几个、剩下一半”的中间态，比整个失败难收拾得多。
+    total_purged: Dict[str, int] = {}
+    for target in matched:
+        affected = await _purge_and_audit(
+            session, target, admin=admin, ip=ip, via="bulk", reason=None
+        )
+        for table, count in affected.items():
+            total_purged[table] = total_purged.get(table, 0) + count
+
+    await _write_audit(
+        session,
+        user_id=admin.id,
+        action="admin_bulk_delete_users",
+        detail={
+            "operator_id": admin.id,
+            "operator_username": admin.username,
+            "username_prefix": prefix,
+            "matched": len(matched),
+            "deleted": len(matched),
+            "usernames": usernames,
+            "purged": dict(total_purged),
+            "orphaned_channels": orphaned_channels,
+        },
+        ip=ip,
+    )
+    await session.commit()
+
+    # ---- 7. 踢线（提交后，逐个尽力）----
+    kicked = 0
+    for user_id_ in matched_ids:
+        try:
+            kicked += await manager.kick_user_everywhere(
+                user_id_, code=WS_CLOSE_FORBIDDEN, reason="账号已被清理"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("批量删除后踢线失败（忽略）: user=%s err=%s", user_id_, exc)
+
+    logger.warning(
+        "批量清理完成: prefix=%s 匹配=%s 删除=%s 影响表=%s 踢线=%s 操作人=%s",
+        prefix,
+        len(matched),
+        len(matched),
+        total_purged,
+        kicked,
+        admin.id,
+    )
+
+    return AdminBulkDeleteResponse(
+        preview=False,
+        username_prefix=prefix,
+        matched=len(matched),
+        usernames=usernames,
+        blocked=[],
+        deleted=len(matched),
+        purged=total_purged,
+        orphaned_channels=orphaned_channels,
+        message=(
+            f"已删除 {len(matched)} 个用户（前缀 {prefix!r}）"
+            + (f"（{orphaned_channels} 个频道因此变成无导演状态）" if orphaned_channels else "")
+        ),
     )
 
 

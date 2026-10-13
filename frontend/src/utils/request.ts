@@ -134,6 +134,31 @@ export const ERROR_CODES = {
    *    因此这个码的提示文案必须讲清后果，不能笼统说「无权限」。
    */
   SELF_OPERATION_FORBIDDEN: 'SELF_OPERATION_FORBIDDEN',
+  /**
+   * 超级导演账号受保护（不可删除）。
+   *
+   * ★ 与 SELF_OPERATION_FORBIDDEN 区分：
+   *   · 前者 = 「你不能删你自己」
+   *   · 本码 = 「这个/这些账号是超管，不可删」
+   *   ⚠️ 批量清理时本码意味着**整批被拒、一个都没删**，
+   *      提示里必须说清这一点（否则操作者会以为“剩下的是已清干净了”）。
+   */
+  SUPER_DIRECTOR_PROTECTED: 'SUPER_DIRECTOR_PROTECTED',
+  /**
+   * 目标用户还有未平仓持仓（、409）。
+   *
+   * ★ 单独一个码而不是 CONFLICT：前端要据此弹“他还有 N 个仓，
+   *   确认要连仓一起删吗？”并带 `force=true` 重试，
+   *   而不是笼统地说“操作冲突，请刷新”。
+   */
+  USER_HAS_ACTIVE_POSITIONS: 'USER_HAS_ACTIVE_POSITIONS',
+  /**
+   * 二次确认的用户名与目标不一致。
+   *
+   * ★ 与 INVALID_PASSWORD 分开：那个是**密码**错（聚焦密码框），
+   *   这个是**用户名打错**（聚焦用户名输入框）。
+   */
+  USER_CONFIRMATION_MISMATCH: 'USER_CONFIRMATION_MISMATCH',
   /** 运营封禁（与断线冻结 FORBIDDEN 区分，提示文案不同） */
   USER_BANNED: 'USER_BANNED',
   /**
