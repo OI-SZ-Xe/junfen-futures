@@ -381,7 +381,10 @@ async function handleSubmit(): Promise<void> {
           <button
             type="button"
             class="rounded-btn px-4 py-1.5 text-caption font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
-            :style="{ backgroundColor: mode === 'liquidate' ? 'var(--color-danger)' : 'var(--color-warning)' }"
+            :style="{
+              backgroundColor:
+                mode === 'liquidate' ? 'var(--color-danger-solid)' : 'var(--color-warning)',
+            }"
             :disabled="!canSubmit"
             @click="handleSubmit"
           >

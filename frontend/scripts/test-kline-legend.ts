@@ -588,8 +588,13 @@ async function main(): Promise<void> {
     //   ⚠️ 没有这一段，F1~F3 可能只是“碰巧都成立”（docs/09 坑 12 同源风险）
     const oldDarkBg = dark['--bg-secondary'] // 旧实现用的就是它
     const oldLightBg = light['--bg-secondary']
-    const oldDarkLabel = dark['--text-disabled'] // 旧标签色
-    const oldLightLabel = light['--text-disabled']
+    // ★★ 旧标签色用**字面量**写死，不要读 CSS 变量。
+    //   原因：P2 #4 修完之后，`--text-disabled` 已经是**新**值（达标的那一个），
+    //   再去读它就不是“旧值”了 —— 反证会变成“拿新值去证明阈值有效”，毫无意义
+    //   （本轮就撞上了：F5/F6 报 “旧值 5.62:1 ≥4.5”，而那是**修好后**的值）。
+    //   历史值：深色 #484f58（1.84:1）、浅色 #8c959f（2.60:1）—— 来自彩排实测。
+    const oldDarkLabel = '#484f58'
+    const oldLightLabel = '#8c959f'
     const oldDarkBorder = dark['--border']
     const oldLightBorder = light['--border']
 

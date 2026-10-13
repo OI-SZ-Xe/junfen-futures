@@ -60,7 +60,7 @@ import { useRoute } from 'vue-router'
 import LoanPanel from '@/components/Loan/LoanPanel.vue'
 import { useAdminStore, useChannelStore, usePositionStore, useUserStore } from '@/stores'
 import { useMobileLayout } from '@/composables/useMobileLayout'
-import { formatCompact } from '@/utils/format'
+import { formatBalance } from '@/utils/format'
 // ★★ 导航项的**单一真源**（本轮从本文件抽到 utils/navItems.ts）：
 //   手机端的 ☰ 菜单（MobileMenuSheet）消费同一份，两边不会再漂移。
 //   ⚠️ 渲染结果逐字不变（标签/图标/顺序/高亮/权限条件全部保持）—— 有测试守住这一点。
@@ -355,7 +355,7 @@ watch(
         class="num-mono text-num-sm"
         :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
       >
-        {{ formatCompact(userStore.balance) }}
+        {{ formatBalance(userStore.balance) }}
       </div>
     </div>
 

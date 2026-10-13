@@ -41,8 +41,8 @@
   --bg-tertiary: #21262d;
   --border: #30363d;
   --text-primary: #e6edf3;
-  --text-secondary: #8b949e;
-  --text-disabled: #484f58;
+  --text-secondary: #a3adb8;
+  --text-disabled: #8b949e;
   --color-up: #f85149;
   --color-down: #3fb950;
   /*
@@ -69,7 +69,17 @@
   --color-down-solid: #238636;
   --color-accent: #58a6ff;
   --color-warning: #d29922;
-  --color-danger: #da3633;
+  --color-danger: #f85149;
+  /*
+    ★ 【2026-10-13】`--color-danger` 现在只当**文字/边框/浅底**用（全部实测 ≥4.5，见下）。
+    原本它同时充当“实心按钮底色”（白字）：
+      MobilePositionCard 的左滑平仓按钮、SensitiveActionDialog 的强平按钮。
+    2026-10-13 把 danger 提亮到 #f85149（灰底上的文字才看得清）后，
+    白字写在它上面就只有 3.35:1 了 —— 所以把那两处改用下面这个 -solid。
+    ⚠️ 与 `--color-up` / `--color-up-solid` 是**同一个道理**：
+      “深底上的文字色”与“实心底上的白字”不可能用同一个值。
+  */
+  --color-danger-solid: #da3633;
   /* 涨跌背景高亮（UI 文档 2.1 表格里的「涨-背景 / 跌-背景」） */
   --color-up-bg: #3d1a1a;
   --color-down-bg: #1a3d1a;
@@ -119,10 +129,10 @@
   --bg-tertiary: #eaeef2;
   --border: #d0d7de;
   --text-primary: #1f2328;
-  --text-secondary: #656d76;
-  --text-disabled: #8c959f;
+  --text-secondary: #5c646d;
+  --text-disabled: #656b72;
   --color-up: #cf222e;
-  --color-down: #1a7f37;
+  --color-down: #197a35;
   /* 实心按钮底（见深色主题处的长说明）：浅色主题下涨跌色本身就够深，
      直接复用同一色值即可满足 4.5:1：
        up-solid   #cf222e → 5.36:1
@@ -135,9 +145,12 @@
      默认滑块在浅底上偏亮，这里给一个中性灰，与边框同系但略深一点。 */
   --scrollbar-thumb: #c2cad3;
   --scrollbar-thumb-hover: #9aa4ae;
-  --color-accent: #0969da;
-  --color-warning: #9a6700;
+  --color-accent: #0967d6;
+  --color-warning: #916100;
   --color-danger: #cf222e;
+  /* 浅色下 danger 本来就够深（文字与实心底恰好同一值），但仍保留独立槽位，
+     理由与 --color-up-solid 相同：将来若要提亮文字色，按钮不会跟着变得看不清。 */
+  --color-danger-solid: #cf222e;
   /* 浅色下背景高亮用低饱和淡色，否则红/绿块在浅底上过于刺眼 */
   --color-up-bg: #ffebe9;
   --color-down-bg: #dafbe1;

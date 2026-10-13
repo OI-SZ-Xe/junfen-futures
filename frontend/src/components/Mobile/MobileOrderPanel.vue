@@ -35,7 +35,7 @@ import { computed, ref, watch } from 'vue'
 import LeverageSlider from '@/components/OrderPanel/LeverageSlider.vue'
 import OrderTypeTabs from '@/components/OrderPanel/OrderTypeTabs.vue'
 import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
-import { formatMoney, formatPrice } from '@/utils/format'
+import { formatBalance, formatMoney, formatPrice } from '@/utils/format'
 import { parseNumberInput, type NumberInputValue } from '@/utils/numberInput'
 import { computeMaxQuantity, estimateRequired, FUNDS_BUFFER } from '@/utils/orderMath'
 import type { OrderResult, OrderSide, OrderType } from '@/types/model'
@@ -451,7 +451,7 @@ async function submit(side: OrderSide): Promise<void> {
         <div class="flex items-center justify-between text-caption">
           <span class="text-text-secondary">可用资金</span>
           <span class="num-mono text-text-primary">
-            {{ balance === null ? '—' : formatMoney(balance) }}
+            {{ balance === null ? '—' : formatBalance(balance) }}
           </span>
         </div>
         <div class="flex items-center justify-between text-caption text-text-disabled">

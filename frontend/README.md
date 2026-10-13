@@ -3688,3 +3688,154 @@ test-kline-legend    …… 真实组件 + 真实 lightweight-charts + 真实 mo
   F ★ 可见性：颜色对比度 + 字号 + 图层 + 不遮顶层（含反证）
 ```
 
+---
+
+## 四十三、P2：2 条做选项 + 3 条修真 bug（2026-10-13）
+
+> 用户拍板：**分清「选项」与「bug」** —— 风格偏好做成用户可选；
+> 功能/可访问性缺陷直接修（不做开关，否则等于把 bug 变成“你可以选择留着它”）。
+
+| # | 现象 | 性质 | 落地 |
+|:-:|:--|:--|:--|
+| 1 | 余额 `10.00万` vs `100,000` | 风格偏好 | `balanceFormat` + `formatBalance()` |
+| 2 | 贷款弹窗全屏 vs 居中卡片 | 风格偏好 | `modalVariant` + `LoanModal.variant` |
+| 3 | 强平弹窗无震动 | 感知/诊断 | 动画本来就在 → 补 `data-motion`/`data-shake` |
+| 4 | 浅色对比度 < 3:1 | **可访问性 bug** | 6 个令牌两套主题重算 |
+| 5 | 倒计时不每秒递减 | **功能 bug** | 改用 store 那份本地递减 |
+
+### 一、偏好（`utils/prefs.ts` —— 沿用既有的单一真源）
+
+`jf:ui_prefs` 一个键存全部偏好；**新增字段不用改存储键**，旧数据缺字段自动补默认值。
+
+```ts
+interface UiPrefs {
+  hapticsEnabled: boolean          // 已有
+  mobileTourDone: boolean          // 已有
+  balanceFormat: 'number' | 'wan'  // 新：默认 'number'
+  modalVariant: 'center' | 'drawer'// 新：默认 'center'
+}
+```
+
+★ 枚举字段用**白名单**校验（不是只查 `typeof === 'string'`）：
+存成 `'WAN'`、`'compact'` 这类值时，比较会全部落空而**界面只是静默不生效**（同一类静默失效）。
+
+### 二、★ 一个要特别说明的取舍：`formatMoney` **没有**跟随偏好
+
+用户的原话是「全局格式化函数 `formatMoney()` 加参数，读偏好」。
+但 `formatMoney` 目前被 **40+ 处**调用，其中大半是**要逐位对账**的金额：
+强平亏损 `98,873.06`、贷款本金、手续费、当前可用资金……
+
+如果它们也跟着变成 `9.89万`，A140 那条
+「这个数与账户实际减少额是**同一个数**，可以拿着去对账」的约定就直接失效。
+
+→ 做法：新增 `formatBalance()` 作为**余额类唯一出口**（跟随偏好），
+  精确金额继续用 `formatMoney`（不受偏好影响）。切换的 8 处：
+
+| 位置 | 文件 |
+|:--|:--|
+| 顶栏余额 | `common/AppHeader.vue` |
+| 侧栏账户余额 | `common/AppSidebar.vue` |
+| 手机菜单余额 | `Mobile/MobileMenuSheet.vue` |
+| 账户摘要格 | `views/Home.vue`（×2） |
+| 下单面板「可用」 | `OrderPanel/OrderPanel.vue` |
+| 手机下单「可用」 | `Mobile/MobileOrderPanel.vue` |
+| 个人中心余额 | `views/Auth/Profile.vue` |
+| 频道余额 | `views/Channel/ChannelPlay.vue`（×3） |
+| 贷款规则行 | `Loan/LoanForm.vue` |
+
+### 三、弹窗形态：优先级 **手机端 > prop > 偏好**
+
+```ts
+const useDrawer = computed(() => {
+  if (isMobile.value) return true                       // 窄屏恒抽屉
+  return (props.variant ?? uiPrefs.value.modalVariant) === 'drawer'
+})
+const drawerMaxWidth = computed(() => (isMobile.value ? '' : '30rem'))
+```
+
+★ 为什么手机端优先级最高：窄屏居中卡片会把表单挤变形 —— 那比“风格不合心意”严重得多。
+★ `AppDrawer` 新增可选 `maxWidth`（默认 `''` = 手机行为完全不变）；
+  桌面抽屉用 `max-width: 30rem` + `mx-auto`，否则会在 1440px 上**横跨整屏**
+  —— 那正是彩排里“贷款弹窗铺满整个视口（x=0 w=1440）”的观感。
+★ 滚动锁定 / ESC 的归属跟着 `useDrawer` 走（不再写死 `isMobile`）。
+
+### 四、★ 强平弹窗震动：它一直都在，缺的是“可诊断性”
+
+**源码事实**（不是推测）：
+
+```css
+.liq-shaking { animation: liq-shake 0.45s cubic-bezier(...) 2; }   /* 共 0.9s */
+@media (prefers-reduced-motion: reduce) { .liq-shaking { animation: none } }
+```
+
+挂在 **根元素** `.liq-root` 上（`:class="{ 'liq-shaking': !unlocked }"`），
+并且**同时保留** `navigator.vibrate`（手机真实震动）。
+
+**为什么彩排看不到**（两个原因，表现完全一样）：
+
+| 候选 | 说明 |
+|:--|:--|
+| ① 采样元素不对 | 抖动在`.liq-root`上，而报告写“弹窗**内**所有元素 animationName 均为 none” |
+| ② 处于「减少动态效果」 | 无障碍规则主动关掉了；**无头浏览器/自动化环境经常报 reduce**（动画干扰截图） |
+
+**做法**：**不为了拍摄去掉无障碍适配**（前庭敏感用户的真实需求），
+而是把事实写到 DOM：根元素带 `data-motion="reduced|full"` 与 `data-shake="on|off"`。
+现场一句就能分清：
+
+```js
+document.querySelector('.liq-root').dataset.motion   // 'reduced' → 本机开了减少动态效果
+```
+
+新增 `utils/motion.ts` 作为**单一真源**（媒体查询串与 CSS 那条**逐字一致**，
+否则会出现“JS 以为在抖、CSS 其实没抖”）。
+
+### 五、对比度：直接修（不做开关），并且**保住文字层次**
+
+| 令牌 | 浅色 旧→新 | 深色 旧→新 | 最低值 |
+|:--|:--|:--|:--|
+| `--text-secondary` | `#656d76`(4.50❌)→`#5c646d` | `#8b949e`(3.95❌)→`#a3adb8` | 5.15 / 6.69 |
+| `--text-disabled` | `#8c959f`(2.60❌)→`#656b72` | `#484f58`(1.84❌)→`#8b949e` | 4.62 / 4.95 |
+| `--color-down` | `#1a7f37`(4.36❌)→`#197a35` | 不变 | 4.65 |
+| `--color-accent` | `#0969da`(4.45❌)→`#0967d6` | 不变 | 4.59 |
+| `--color-warning` | `#9a6700`(4.17❌)→`#916100` | 不变 | 4.60 |
+| `--color-danger` | 不变 | `#da3633`(3.30❌)→`#f85149` | 4.54 |
+
+**三个不能忘的点**：
+
+1. **层次必须一起保**：disabled 提到 4.5 后会与 secondary 撞色 →
+   深色主题**同时提亮 secondary**，才能让 `primary > secondary > disabled` 的亮度顺序成立。
+   守卫脚本里专门有一条**层次断言**（只查达标会静默把层次弄丢）。
+2. **拆出 `--color-danger-solid`**：`--color-danger` 原本还兼任**实心按钮底色**
+   （手机端左滑平仓 `bg-danger` + 白字、导演强平按钮的内联背景）。
+   提亮到能当文字后，“白字写在它上面”只剩 **3.35:1**。
+   → 按项目**已有**的 `--color-up` / `--color-up-solid` 同一套办法拆开。
+   ★ **“深底上的文字色”与“实心底上的白字”永远不可能用同一个值。**
+3. **约束面写清楚，不假装“所有组合都达标”**：
+   中和文字过 3 个中性底色；彩色文字再过**自己的浅底色**。
+   不要求“涨色 vs 跌色底”这类不存在的单元格（强行要求会逼出荒谬色值）。
+
+### 六、两个**可执行**验收工具（这是本轮最有价值的部分）
+
+| 工具 | 层次 | 作用 |
+|:--|:--|:--|
+| `npm run check:contrast` | 静态 / 构建期 | 从 global.css 算两套主题矩阵，**已串联进 `npm run build`**；含 5 条**反证** |
+| `__A11Y_AUDIT__.report()` | 运行时 / 真实页面 | 遍历真实 DOM 算对比度，列出问题节点的选择器/文字/前景背景/比值 + 豁免项 |
+
+**为什么要两个**：构建期只能校验**令牌之间**（确定、可进 CI）；
+真实失效常来自令牌之外 —— `text-text-secondary/70`、`disabled:opacity-40`、叠在渐变/图片上。
+彩排那份「127 个节点、最低 1.36:1」只能靠**遍历真实 DOM** 得到。
+
+⚠️ 审计工具会**单独列出豁免项**（禁用控件、透明文字）：
+WCAG 1.4.3 **明确豁免** `inactive user interface components` ——
+把禁用控件当违规会刷一堆噪音，把真问题淹没。
+
+### 七、倒计时：根因不是“定时器没启动”
+
+`Profile.vue` 用 `getLoanStatus()` 拿的是一**一次性快照**（服务端算好的 `seconds_left`），
+而 `stores/loan.ts` **早有**一套本地递减（`secondsLeft` + 每秒 tick + 归零时拉权威值），
+文件头还写明为什么这样设计（“取值以后端为准，**递减在本地做**”，否则每人 1 QPS）。
+
+→ **不是再加一个 setInterval**（那会变成两套倒计时），而是改用 store 那一个，
+顺带把「同一个量两套口径」（侧边栏 vs 个人中心）也消掉。
+
+

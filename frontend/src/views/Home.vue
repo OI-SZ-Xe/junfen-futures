@@ -38,7 +38,7 @@ import MobileOrderPanel from '@/components/Mobile/MobileOrderPanel.vue'
 import MobilePositionList from '@/components/Mobile/MobilePositionList.vue'
 // 贷款表单主体（与 LoanModal 共用同一份，不重复实现校验）
 import LoanForm from '@/components/Loan/LoanForm.vue'
-import { formatMoney, formatPercent } from '@/utils/format'
+import { formatBalance, formatMoney, formatPercent } from '@/utils/format'
 import { assessMarginRatio, riskTextClass } from '@/utils/risk'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 import { useGameStore, usePositionStore, useSymbolStore, useUserStore, useTourStore } from '@/stores'
@@ -316,7 +316,7 @@ onMounted(() => {
           <div class="bg-bg-secondary px-3 py-2">
             <div class="text-[11px] text-text-secondary">账户余额</div>
             <div class="num-mono text-num-md" :class="(balance ?? 0) < 0 ? 'text-danger' : 'text-text-primary'">
-              {{ balance === null ? '—' : formatMoney(balance) }}
+              {{ balance === null ? '—' : formatBalance(balance) }}
             </div>
           </div>
           <div class="bg-bg-secondary px-3 py-2">
@@ -402,7 +402,7 @@ onMounted(() => {
               class="num-mono truncate-1 text-num-sm"
               :class="(balance ?? 0) < 0 ? 'text-danger' : 'text-text-primary'"
             >
-              {{ balance === null ? '—' : formatMoney(balance) }}
+              {{ balance === null ? '—' : formatBalance(balance) }}
             </span>
           </div>
           <div class="flex min-w-0 items-baseline gap-1.5">

@@ -103,7 +103,14 @@ export default {
 
         accent: 'var(--color-accent)', // 按钮、链接、选中
         warning: 'var(--color-warning)', // 风险提示
-        danger: 'var(--color-danger)', // 强平、爆仓
+        // danger 分两个槽位（同 up / up-solid 的道理）：
+        //   danger       → 文字 / 边框 / 浅底（深底上要看得清）
+        //   danger.solid → 实心按钮底（上面写白字）
+        // 两者不可能用同一个值：深底上的文字要亮、白字底下的填充要暗。
+        danger: {
+          DEFAULT: 'var(--color-danger)',
+          solid: 'var(--color-danger-solid)',
+        },
 
         // =================================================================
         // 2) 固定色值（图表与硬编码场合用；命名空间 term-*）

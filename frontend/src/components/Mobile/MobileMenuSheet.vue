@@ -67,7 +67,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppDrawer from '@/components/common/AppDrawer.vue'
 import { closeMenu, mobileMenuOpen } from '@/composables/useMobileMenu'
-import { formatCompact, ROLE_LABELS } from '@/utils/format'
+import { formatBalance, ROLE_LABELS } from '@/utils/format'
 import {
   ACCOUNT_NAV_ITEMS,
   CHANNEL_SWITCH_ITEM,
@@ -274,7 +274,7 @@ async function handleLogout(): Promise<void> {
             class="num-mono text-num-md"
             :class="userStore.balance < 0 ? 'text-danger' : 'text-text-primary'"
           >
-            {{ userStore.isLoggedIn ? formatCompact(userStore.balance) : '—' }}
+            {{ userStore.isLoggedIn ? formatBalance(userStore.balance) : '—' }}
           </span>
         </div>
       </section>

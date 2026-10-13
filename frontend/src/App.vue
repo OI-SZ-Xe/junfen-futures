@@ -37,6 +37,8 @@ import { SignalModal, SignalToast } from '@/components/Signal'
 import AppTour from '@/components/Tour/AppTour.vue'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 import { setSessionExpiredHandler } from '@/utils/request'
+// ★ 无障碍审计通道（对比度）—— 挂到 `__A11Y_AUDIT__`，任何页面可在 Console 里跑
+import { attachA11yAudit } from '@/utils/a11yAudit'
 import { useGameStore, useSymbolStore, useThemeStore, useTourStore, useUserStore } from '@/stores'
 
 const route = useRoute()
@@ -126,6 +128,10 @@ watch(
 // 会话失效处理
 // ---------------------------------------------------------------------------
 onMounted(() => {
+  // 无障碍审计通道（与 __KLINE_DEBUG__ 同一套习惯）：
+  //   挂上去成本几乎为零，但现场排查时“能不能跑一行命令”差别很大——
+  //   彩排那份“127 个文本节点、最低 1.36:1”的报告就是这么采出来的。
+  attachA11yAudit()
   // 主题：应用当前模式并开始监听系统偏好变化
   themeStore.init()
   // 品种表：全局启动即加载。

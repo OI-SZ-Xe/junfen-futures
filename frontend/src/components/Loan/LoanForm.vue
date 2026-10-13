@@ -34,7 +34,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 
 import { useLoanStore, useUserStore } from '@/stores'
-import { formatCountdown, formatMoney, formatPercent } from '@/utils/format'
+import { formatBalance, formatCountdown, formatMoney, formatPercent } from '@/utils/format'
 import { parsePositiveNumber, type NumberInputValue } from '@/utils/numberInput'
 
 const props = withDefaults(
@@ -622,7 +622,7 @@ watch(
         先还本金，本金还完利息冻结 · 应还
         <span class="num-mono">{{ money(loanStore.totalDebt) }}</span>
         <template v-if="balance !== null">
-          · 余额 <span class="num-mono">{{ money(balance) }}</span>
+          · 余额 <span class="num-mono">{{ formatBalance(balance) }}</span>
         </template>
       </p>
 

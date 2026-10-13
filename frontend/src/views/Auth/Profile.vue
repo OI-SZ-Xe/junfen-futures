@@ -62,22 +62,22 @@ import { fetchDividendStatus } from '@/api/dividend'
 import { fetchSettlementSummary } from '@/api/account'
 import { authApi, changePassword } from '@/api/auth'
 import { getAchievements } from '@/api/achievement'
-import { getLoanStatus } from '@/api/loan'
 import { getLeaderboard } from '@/api/leaderboard'
-import { useEndingStore, useUserStore } from '@/stores'
+import { useEndingStore, useLoanStore, useUserStore } from '@/stores'
 import { buildCsv, downloadTextFile, fileStamp } from '@/utils/csv'
 import { parseServerTime } from '@/utils/assetCurve'
 // ★ 界面偏好（振动反馈开关）+ 能力检测（iOS/桌面浏览器没有 Vibration API）
 import { isHapticsSupported, vibrate } from '@/utils/haptics'
-import { setHapticsEnabled, uiPrefs } from '@/utils/prefs'
+import { setBalanceFormat, setHapticsEnabled, setModalVariant, uiPrefs } from '@/utils/prefs'
 import {
   POSITION_SIDE_LABELS,
   ROLE_LABELS,
   SETTLEMENT_REASON_LABELS,
+  formatBalance,
   formatCompact,
   formatMoney,
+  formatPercent,
 } from '@/utils/format'
-import type { LoanStatusResponse } from '@/types/api'
 import type {
   AchievementList,
   LeaderboardEntry,
@@ -95,10 +95,27 @@ const profile = computed<UserProfile | null>(() => userStore.profile)
 // 各区块的数据（并行加载，任一块失败不影响其它块）
 // ===========================================================================
 const achievements = ref<AchievementList | null>(null)
-const loan = ref<LoanStatusResponse | null>(null)
 const settlements = ref<SettlementList | null>(null)
 const myProfit = ref<LeaderboardEntry | null>(null)
 const dividendReceived = ref<number | null>(null)
+
+/**
+ * ★★ 贷款数据**不再自己拉**（2026-10-13，修 P2 #5「倒计时不每秒递减」）。
+ *
+ * 旧实现的真因（不是“定时器没启动”）：
+ *   本页用 `getLoanStatus()` 拿了一个**一次性快照**，
+ *   而 `seconds_left` 是服务端算好的**静态值** ——
+ *   界面上写着「距应还期限 55 分 53 秒」，但它永远不会变。
+ *   （同一页刷三次，三次都是 55 分 53 秒。）
+ *
+ * 而 `stores/loan.ts` **早就有**一套本地递减的实现（`secondsLeft` + 每秒 tick，
+ * 并在归零时拉一次权威值），文件头还写着它为什么这样设计：
+ *   「取值以后端为准，**递减在本地做**」（否则每个玩家 1 QPS 去问后端）。
+ *
+ * 所以修法不是“再加一个 setInterval”（那会变成两套倒计时），而是
+ * **改用 store 那一个** —— 顺带把「同一个量两套口径」（侧边栏 vs 本页）也消掉。
+ */
+const loanStore = useLoanStore()
 
 /** 各块的加载状态（用于骨架/占位，避免显示 0 让人误以为真的是 0） */
 const loadingStats = ref(true)
@@ -143,14 +160,11 @@ async function loadAll(): Promise<void> {
         achievements.value = null
       }),
 
-    // 贷款状态（没贷款也会返回 has_loan: false）
-    getLoanStatus()
-      .then((data) => {
-        loan.value = data
-      })
-      .catch(() => {
-        loan.value = null
-      }),
+    // 贷款状态（**交给 store**：它内部是幂等的，且带了本地递减的倒计时）
+    // ★ 不再直接调 getLoanStatus() —— 那是“两套口径”的来源
+    loanStore.ensureLoaded().catch(() => {
+      // store 内部已吞掉并打印错误（贷款面板是附属块，不该让整页失败）
+    }),
 
     // 累计分红（顺带展示；详细面板在 /game/positions 或侧边栏）
     fetchDividendStatus()
@@ -217,11 +231,28 @@ const winRateText = computed(() => {
 /** 是否已重置过（决定要不要显示「重置次数」这一格） */
 const resetCount = computed(() => profile.value?.reset_count ?? 0)
 
-/** 是否有未还清贷款 */
-const hasLoan = computed(() => loan.value?.has_loan === true)
+/** 是否有未还清贷款（取自 store —— 与侧边栏同一个真源） */
+const hasLoan = computed(() => loanStore.hasLoan)
 
-/** 逾期提示 */
-const isOverdue = computed(() => loan.value?.is_overdue === true)
+/** 逾期提示（以后端判定为准，store 透传） */
+const isOverdue = computed(() => loanStore.isOverdue)
+
+/**
+ * ★ 距应还期限（**每秒递减**）。
+ *
+ * 取自 store 的本地倒计时（见上面 loanStore 的说明）：
+ *   `secondsLeft` 由后端快照初始化，然后每秒减 1；归零时拉一次权威值。
+ * ⚠️ 因此模板**不能**再用 `loan.seconds_left` —— 那是静态快照（就是本 bug 的成因）。
+ */
+const loanSecondsLeft = computed(() => loanStore.secondsLeft)
+
+/** 倒计时文案（分钟 + 秒，负数归零） */
+const loanCountdownText = computed(() => {
+  const left = loanSecondsLeft.value
+  if (left === null || left === undefined) return null
+  const safe = Math.max(0, left)
+  return { minutes: Math.floor(safe / 60), seconds: safe % 60 }
+})
 
 // ===========================================================================
 // 修改密码
@@ -342,6 +373,39 @@ function onToggleHaptics(next: boolean): void {
     vibrate(60)
   }
   ElMessage.success(next ? '已开启振动反馈' : '已关闭振动反馈')
+}
+
+/**
+ * 设置面板是否展开。
+ *
+ * ★ 为什么默认展开（而不是折叠）：
+ *   彩排后新增了两个偏好，若默认折叠，玩家根本不知道它们存在。
+ *   等偏好变多后再考虑默认收起（届时用 localStorage 记住展开态）。
+ */
+const prefsExpanded = ref(true)
+
+/** 余额格式文案（用于按钮组与提示） */
+const BALANCE_FORMAT_OPTIONS = [
+  { value: 'number' as const, label: '100,000', hint: '等宽、逗号分隔（默认）' },
+  { value: 'wan' as const, label: '10.00万', hint: '简写，窄栏不折行' },
+]
+
+/** 弹窗风格选项 */
+const MODAL_VARIANT_OPTIONS = [
+  { value: 'center' as const, label: '居中卡片', hint: '桌面默认' },
+  { value: 'drawer' as const, label: '底部抽屉', hint: '从下方滑入' },
+]
+
+/** 切换余额格式（立即生效：所有余额显示点都读同一个偏好） */
+function onChangeBalanceFormat(next: 'number' | 'wan'): void {
+  setBalanceFormat(next)
+  ElMessage.success(next === 'wan' ? '余额改为简写（10.00万）' : '余额改为数字（100,000）')
+}
+
+/** 切换弹窗风格 */
+function onChangeModalVariant(next: 'center' | 'drawer'): void {
+  setModalVariant(next)
+  ElMessage.success(next === 'drawer' ? '弹窗改为底部抽屉' : '弹窗改为居中卡片')
 }
 
 // ===========================================================================
@@ -562,7 +626,7 @@ onMounted(async () => {
               class="num-mono text-num-md"
               :class="(profile?.balance ?? 0) < 0 ? 'text-danger' : 'text-text-primary'"
             >
-              {{ profile ? formatMoney(profile.balance) : '—' }}
+              {{ profile ? formatBalance(profile.balance) : '—' }}
             </div>
           </div>
 
@@ -675,7 +739,7 @@ onMounted(async () => {
 
       <!-- ================= 贷款（有才显示） ================= -->
       <section
-        v-if="hasLoan && loan?.loan"
+        v-if="hasLoan && loanStore.loan"
         class="rounded-card border p-4"
         :class="isOverdue ? 'border-danger/50 bg-danger/5' : 'border-warning/40 bg-warning/5'"
       >
@@ -693,35 +757,40 @@ onMounted(async () => {
 
         <dl class="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4">
           <div>
-            <dt class="text-[11px] text-text-disabled">剩余本金</dt>
+            <dt class="text-[11px] text-text-secondary">剩余本金</dt>
             <dd class="num-mono text-body text-text-primary">
-              {{ formatMoney(loan.loan.remaining) }}
+              {{ formatMoney(loanStore.loan.remaining) }}
             </dd>
           </div>
           <div>
-            <dt class="text-[11px] text-text-disabled">未付利息</dt>
+            <dt class="text-[11px] text-text-secondary">未付利息</dt>
             <dd class="num-mono text-body text-warning">
-              {{ formatMoney(loan.accrued_interest) }}
+              {{ formatMoney(loanStore.accruedInterest) }}
             </dd>
           </div>
           <div>
-            <dt class="text-[11px] text-text-disabled">总欠款</dt>
+            <dt class="text-[11px] text-text-secondary">总欠款</dt>
             <dd class="num-mono text-body text-danger">
-              {{ formatMoney(loan.total_debt) }}
+              {{ formatMoney(loanStore.totalDebt) }}
             </dd>
           </div>
-          <div v-if="loan.seconds_left !== null && loan.seconds_left !== undefined">
-            <dt class="text-[11px] text-text-disabled">距应还期限</dt>
+          <!--
+            ★ 距应还期限：取自 store 的**本地递减**值（每秒变一次）。
+              旧实现用的是快照 `loan.seconds_left` → 永远不动（P2 #5）。
+          -->
+          <div v-if="loanCountdownText" data-testid="profile-loan-countdown">
+            <dt class="text-[11px] text-text-secondary">距应还期限</dt>
             <dd class="num-mono text-body" :class="isOverdue ? 'text-danger' : 'text-text-primary'">
-              {{ Math.floor(loan.seconds_left / 60) }} 分
-              {{ loan.seconds_left % 60 }} 秒
+              {{ loanCountdownText.minutes }} 分
+              {{ loanCountdownText.seconds }} 秒
             </dd>
           </div>
         </dl>
 
         <p v-if="isOverdue" class="mt-2 text-[11px] leading-relaxed text-danger">
-          已逾期 —— 请尽快在「持仓与账目」里还款。利息按 {{ (loan.interest_rate * 100).toFixed(0) }}% /
-          {{ loan.interest_interval_s }} 秒单利累计。
+          已逾期 —— 请尽快在「持仓与账目」里还款。利息按
+          {{ formatPercent(loanStore.interestRate) }} /
+          {{ loanStore.interestIntervalS }} 秒单利累计。
         </p>
       </section>
 
@@ -851,47 +920,122 @@ onMounted(async () => {
              换设备/清浏览器数据后会回到默认值，界面上要如实说明。
       -->
       <section class="rounded-card border border-border bg-bg-secondary p-4">
-        <h2 class="mb-1 text-title-sm text-text-primary">界面偏好</h2>
-        <p class="mb-3 text-[11px] leading-relaxed text-text-disabled">
-          这些偏好只存在<b class="text-text-secondary">本设备</b>，不会跟着账号走。
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 text-left"
+          :aria-expanded="prefsExpanded"
+          data-testid="prefs-toggle"
+          @click="prefsExpanded = !prefsExpanded"
+        >
+          <h2 class="text-title-sm text-text-primary">界面偏好</h2>
+          <span class="text-[11px] text-text-secondary">
+            {{ prefsExpanded ? '收起 ▴' : '展开 ▾' }}
+          </span>
+        </button>
+        <p class="mt-1 text-[11px] leading-relaxed text-text-secondary">
+          这些偏好只存在<b class="text-text-primary">本设备</b>，不会跟着账号走。
         </p>
 
-        <div class="flex items-center justify-between gap-3">
-          <div class="min-w-0">
-            <div class="text-caption text-text-primary">振动反馈</div>
-            <div class="mt-0.5 text-[11px] leading-relaxed text-text-disabled">
-              只在两处触发：<b class="text-text-secondary">强平弹窗</b>与
-              <b class="text-text-secondary">上天台画面</b>。其它场景不震动。
+        <div v-show="prefsExpanded" class="mt-4 flex flex-col gap-5">
+          <!-- ================= 余额格式（2026-10-13 新增） ================= -->
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-caption text-text-primary">余额格式</div>
+              <div class="mt-0.5 text-[11px] leading-relaxed text-text-secondary">
+                顶栏 / 侧栏 / 账户摘要 / 本页余额都跟着它变（以前是两种写法混用）。
+                只影响余额，不影响亏损、贷款这类要逐位对账的金额。
+              </div>
+            </div>
+            <div class="flex shrink-0 gap-1" role="radiogroup" aria-label="余额格式">
+              <button
+                v-for="opt in BALANCE_FORMAT_OPTIONS"
+                :key="opt.value"
+                type="button"
+                role="radio"
+                :aria-checked="uiPrefs.balanceFormat === opt.value"
+                :data-testid="`pref-balance-${opt.value}`"
+                :title="opt.hint"
+                class="num-mono min-h-touch rounded-btn border px-3 text-caption transition-colors"
+                :class="
+                  uiPrefs.balanceFormat === opt.value
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-border text-text-secondary hover:bg-bg-tertiary'
+                "
+                @click="onChangeBalanceFormat(opt.value)"
+              >
+                {{ opt.label }}
+              </button>
             </div>
           </div>
 
-          <!--
-            ★ 用原生 checkbox 而不是组件库的 Switch：
-              · 它在手机上无需额外尺寸适配（外面包一层 44px 的 label 即可）；
-              · 不增加一个组件库依赖的耦合（本页其余地方也未用 Switch）。
-            ★ 整个 label 都是可点区域（≥44px）——在触摸屏上比小方块好点得多。
-          -->
-          <label
-            class="flex min-h-touch shrink-0 cursor-pointer select-none items-center gap-2 rounded-btn px-2"
-            :title="!hapticsSupported ? '当前浏览器不支持震动（iPhone 与多数桌面浏览器不支持）' : ''"
-          >
-            <input
-              type="checkbox"
-              class="h-6 w-6 cursor-pointer accent-[var(--color-accent)]"
-              :checked="uiPrefs.hapticsEnabled"
-              :disabled="!hapticsSupported"
-              @change="onToggleHaptics(($event.target as HTMLInputElement).checked)"
-            />
-            <span class="text-caption text-text-secondary">
-              {{ uiPrefs.hapticsEnabled ? '已开启' : '已关闭' }}
-            </span>
-          </label>
+          <!-- ================= 弹窗风格（2026-10-13 新增） ================= -->
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-caption text-text-primary">贷款弹窗风格</div>
+              <div class="mt-0.5 text-[11px] leading-relaxed text-text-secondary">
+                手机端始终用底部抽屉（窄屏里居中卡片会把表单挤变形）。
+              </div>
+            </div>
+            <div class="flex shrink-0 gap-1" role="radiogroup" aria-label="弹窗风格">
+              <button
+                v-for="opt in MODAL_VARIANT_OPTIONS"
+                :key="opt.value"
+                type="button"
+                role="radio"
+                :aria-checked="uiPrefs.modalVariant === opt.value"
+                :data-testid="`pref-modal-${opt.value}`"
+                :title="opt.hint"
+                class="min-h-touch rounded-btn border px-3 text-caption transition-colors"
+                :class="
+                  uiPrefs.modalVariant === opt.value
+                    ? 'border-accent bg-accent/10 text-accent'
+                    : 'border-border text-text-secondary hover:bg-bg-tertiary'
+                "
+                @click="onChangeModalVariant(opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+
+          <!-- ================= 振动反馈（原有） ================= -->
+          <div class="flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-caption text-text-primary">振动反馈</div>
+              <div class="mt-0.5 text-[11px] leading-relaxed text-text-secondary">
+                只在两处触发：<b class="text-text-primary">强平弹窗</b>与
+                <b class="text-text-primary">上天台画面</b>。其它场景不震动。
+              </div>
+            </div>
+
+            <!--
+              ★ 用原生 checkbox 而不是组件库的 Switch：
+                · 它在手机上无需额外尺寸适配（外面包一层 44px 的 label 即可）；
+                · 不增加一个组件库依赖的耦合（本页其余地方也未用 Switch）。
+              ★ 整个 label 都是可点区域（≥44px）——在触摸屏上比小方块好点得多。
+            -->
+            <label
+              class="flex min-h-touch shrink-0 cursor-pointer select-none items-center gap-2 rounded-btn px-2"
+              :title="!hapticsSupported ? '当前浏览器不支持震动（iPhone 与多数桌面浏览器不支持）' : ''"
+            >
+              <input
+                type="checkbox"
+                class="h-6 w-6 cursor-pointer accent-[var(--color-accent)]"
+                :checked="uiPrefs.hapticsEnabled"
+                :disabled="!hapticsSupported"
+                @change="onToggleHaptics(($event.target as HTMLInputElement).checked)"
+              />
+              <span class="text-caption text-text-secondary">
+                {{ uiPrefs.hapticsEnabled ? '已开启' : '已关闭' }}
+              </span>
+            </label>
+          </div>
         </div>
 
         <!-- 不支持时如实告知（而不是留一个点了也没用的开关） -->
         <p
-          v-if="!hapticsSupported"
-          class="mt-2 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5 text-[10px] leading-relaxed text-text-disabled"
+          v-if="prefsExpanded && !hapticsSupported"
+          class="mt-2 rounded-btn border border-border bg-bg-primary/50 px-2 py-1.5 text-[10px] leading-relaxed text-text-secondary"
         >
           当前浏览器不支持震动（iOS Safari 与多数桌面浏览器都没有 Vibration API），
           手机上建议用 Android Chrome / Edge 体验。

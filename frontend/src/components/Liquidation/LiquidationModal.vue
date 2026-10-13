@@ -63,6 +63,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatMoney, formatSigned, POSITION_SIDE_LABELS } from '@/utils/format'
 // ★ 振动反馈（强平弹窗出现时震一下；开关/能力检测在该模块内部）
 import { vibrateLiquidation } from '@/utils/haptics'
+import { prefersReducedMotion } from '@/utils/motion'
 import { usePositionStore, useSymbolStore } from '@/stores'
 import type { WsLiquidationClosedItem } from '@/types/ws'
 
@@ -92,6 +93,27 @@ const countdownSeconds = computed(() => Math.ceil(remainingMs.value / 1000))
 
 /** 锁定进度（1 → 0，用于进度条宽度） */
 const progress = computed(() => Math.max(0, remainingMs.value / LOCK_MS))
+
+/**
+ * ★★ 是否因「减少动态效果」而关掉了震动动画（2026-10-13，回应彩排 P2 #3）。
+ *
+ * 【为什么要把它显示出来】
+ *   彩排报告写「弹窗内所有元素 animationName 均为 none」，于是看起来像
+ *   “震动没做”。实际上震动**一直都在**（`.liq-shaking` 的 `liq-shake` 关键帧），
+ *   只是被下面这条无障碍规则关掉了：
+ *       @media (prefers-reduced-motion: reduce) { .liq-shaking { animation: none } }
+ *   而**无头浏览器/自动化环境常常报告 reduce**（保存动画会干扰截图与稳定性），
+ *   于是“开着减少动态效果的机器”上永远看不到抖动 —— 却看不出原因。
+ *
+ *   现在把事实写到 DOM 属性上，任何人一眼能判：
+ *     document.querySelector('.liq-root').dataset.motion  →  'reduced' | 'full'
+ *     并在 Console 里可直接验：matchMedia('(prefers-reduced-motion: reduce)').matches
+ *
+ * ⚠️ 注意：**不会**因为“拍摄需要”而去掉无障碍适配 ——
+ *   那是前庭敏感用户的真实需求（用户明确要求保留）。
+ *   若拍摄机器被设成了“减少动态效果”，请改系统设置，而不是改代码。
+ */
+const motionReduced = computed(() => prefersReducedMotion())
 
 /** 去向代码（兼容扁平与嵌套两种形状，见文件头说明） */
 const actionCode = computed<string | null>(() => {
@@ -326,6 +348,8 @@ onBeforeUnmount(() => {
         v-if="visible"
         class="liq-root fixed inset-0 z-[3000] flex flex-col items-center justify-center overflow-hidden"
         :class="{ 'liq-shaking': !unlocked }"
+        :data-motion="motionReduced ? 'reduced' : 'full'"
+        :data-shake="!unlocked ? 'on' : 'off'"
         role="alertdialog"
         aria-modal="true"
         :aria-label="isRooftop ? '已爆仓，即将上天台' : '已爆仓'"

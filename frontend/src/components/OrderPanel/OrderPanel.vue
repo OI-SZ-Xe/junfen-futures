@@ -56,7 +56,14 @@ import LeverageSlider from './LeverageSlider.vue'
 import OrderTypeTabs from './OrderTypeTabs.vue'
 
 import { useGameStore, useMarketStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
-import { formatAverage, formatCountdown, formatMoney, formatPrice, nowMs } from '@/utils/format'
+import {
+  formatAverage,
+  formatBalance,
+  formatCountdown,
+  formatMoney,
+  formatPrice,
+  nowMs,
+} from '@/utils/format'
 // ★ 数字输入框统一取值入口（同时接受 string 与 number）+ 数字输入的 ref 类型
 import {
   isBlankInput,
@@ -843,7 +850,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex items-center justify-between text-[11px] text-text-disabled">
           <span>可用资金</span>
-          <span class="num-mono">{{ balance === null ? '—' : formatMoney(balance) }}</span>
+          <span class="num-mono">{{ balance === null ? '—' : formatBalance(balance) }}</span>
         </div>
         <div
           v-if="estimate && leverage !== 0"

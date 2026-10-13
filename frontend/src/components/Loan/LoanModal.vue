@@ -38,10 +38,11 @@
 -->
 
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import AppDrawer from '@/components/common/AppDrawer.vue'
 import { useMobileLayout } from '@/composables/useMobileLayout'
+import { uiPrefs } from '@/utils/prefs'
 
 import LoanForm from './LoanForm.vue'
 
@@ -53,6 +54,18 @@ const props = withDefaults(
     title?: string
     /** 点击遮罩是否关闭（默认 true） */
     closeOnMask?: boolean
+    /**
+     * 弹窗形态（2026-10-13，彩排 P2 #2 做成可选项）。
+     *
+     * · 不传（默认）→ 读用户偏好 `uiPrefs.modalVariant`（默认居中卡片）
+     * · `'center'` → 居中大卡片
+     * · `'drawer'` → 底部抽屉（复用 AppDrawer）
+     *
+     * ★★ 为什么只在**桌面端**生效：
+     *   手机端保持底部抽屉 —— 窄屏上的居中卡片会把表单挤变形，
+     *   而彩排反馈的“弹窗铺满全屏”问题只发生在桌面。
+     */
+    variant?: 'center' | 'drawer'
   }>(),
   { title: '贷款', closeOnMask: true },
 )
@@ -67,6 +80,27 @@ function close(): void {
 
 /** 是否手机端（< 1024px）—— 决定用底部 Sheet 还是居中大卡片 */
 const { isMobile } = useMobileLayout()
+
+/**
+ * 实际使用哪种形态。
+ *
+ * ★★ 优先级：手机端 > 显式 prop > 用户偏好
+ *   手机端必须最高——用户把偏好设成“居中卡片”也不应该在窄屏上生效
+ *   （那样表单会挤成一团，比“风格不合心意”严重得多）。
+ */
+const useDrawer = computed<boolean>(() => {
+  if (isMobile.value) return true
+  return (props.variant ?? uiPrefs.value.modalVariant) === 'drawer'
+})
+
+/**
+ * 抽屉在**桌面**上需要用最大宽度约束。
+ *
+ * 否则底部抽屉会在 1440px 屏幕上横跨整屏 —— 那正是彩排里
+ * “贷款弹窗铺满整个视口（x=0 w=1440）”的那个观感。
+ * 手机端不限制（它本来就该满宽）。
+ */
+const drawerMaxWidth = computed(() => (isMobile.value ? '' : '30rem'))
 
 /** 表单操作成功后的回调（借到钱/还完钱不自动关：玩家常要接着做下一步） */
 const lastAction = ref<'borrow' | 'repay' | null>(null)
@@ -110,9 +144,9 @@ function unbindEsc(): void {
 watch(
   () => props.modelValue,
   (open) => {
-    // ★★ 手机端不自己做滚动锁定/ESC —— 那些由 AppDrawer 负责。
+    // ★★ 抽屉形态（手机 / 用户偏好选了抽屉）不自己做滚动锁定/ESC —— 那些由 AppDrawer 负责。
     //   两边都做会出现「先关 A 再关 B」的恢复顺序问题（body overflow 被提前恢复）。
-    if (isMobile.value) return
+    if (useDrawer.value) return
     if (open) {
       lockScroll()
       bindEsc()
@@ -124,9 +158,9 @@ watch(
   { immediate: true },
 )
 
-/** 跨越断点时的收尾：从桌面切到手机时要**交还**滚动锁定与 ESC（交给 AppDrawer） */
-watch(isMobile, (nowMobile) => {
-  if (nowMobile) {
+/** 跨越断点时的收尾：桌面卡片 → 抽屉时要**交还**滚动锁定与 ESC（交给 AppDrawer） */
+watch(useDrawer, (nowDrawer) => {
+  if (nowDrawer) {
     unlockScroll()
     unbindEsc()
   } else if (props.modelValue) {
@@ -150,12 +184,13 @@ onBeforeUnmount(() => {
        而且“哪个在屏幕上”会变得很难判断。
   -->
 
-  <!-- ============ 手机端：底部 Sheet（复用 AppDrawer） ============ -->
+  <!-- ============ 抽屉形态：手机端恒用；桌面端由偏好决定 ============ -->
   <AppDrawer
-    v-if="isMobile"
+    v-if="useDrawer"
     :model-value="modelValue"
     :title="title"
     height="auto"
+    :max-width="drawerMaxWidth"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div data-testid="loan-sheet">
@@ -167,10 +202,11 @@ onBeforeUnmount(() => {
     </div>
   </AppDrawer>
 
-  <!-- ============ 桌面端：居中大卡片（未改） ============ -->
+  <!-- ============ 桌面端：居中大卡片 ============ -->
   <Teleport v-else to="body">
     <div
       v-if="modelValue"
+      data-testid="loan-card"
       class="fixed inset-0 z-[950] flex items-end justify-center sm:items-center"
       role="dialog"
       aria-modal="true"

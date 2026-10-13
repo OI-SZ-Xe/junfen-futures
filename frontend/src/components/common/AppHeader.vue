@@ -33,7 +33,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import ThemeToggle from '@/components/common/ThemeToggle.vue'
 import { useMobileLayout } from '@/composables/useMobileLayout'
 import { useMobileMenu } from '@/composables/useMobileMenu'
-import { ROLE_LABELS, formatCompact } from '@/utils/format'
+import { ROLE_LABELS, formatBalance } from '@/utils/format'
 import { useUserStore } from '@/stores'
 
 const userStore = useUserStore()
@@ -52,7 +52,7 @@ const showRoleBadge = computed(() => userStore.isDirector)
 
 /** 余额显示：等宽 + 千分位 */
 const balanceText = computed(() =>
-  userStore.isLoggedIn ? formatCompact(userStore.balance) : '—',
+  userStore.isLoggedIn ? formatBalance(userStore.balance) : '—',
 )
 
 /**

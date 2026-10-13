@@ -76,6 +76,7 @@ import { getChannelLeaderboard } from '@/api/leaderboard'
 import {
   CHANNEL_MODE_LABELS,
   CHANNEL_STATUS_LABELS,
+  formatBalance,
   formatCompact,
   formatMoney,
 } from '@/utils/format'
@@ -507,7 +508,7 @@ function reconnect(): void {
             :title="initialFund !== null ? `本场初始资金 ${formatMoney(initialFund)}` : undefined"
             data-testid="channel-mobile-balance"
           >
-            {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
+            {{ hasChannelBalance ? formatBalance(channelBalance) : '—' }}
           </span>
 
           <!-- 排行榜入口（改为抽屉，见 mobileBoardOpen 的说明） -->
@@ -623,7 +624,7 @@ function reconnect(): void {
               initialFund !== null ? `本场初始资金 ${formatMoney(initialFund)}` : undefined
             "
           >
-            {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
+            {{ hasChannelBalance ? formatBalance(channelBalance) : '—' }}
           </span>
 
           <button
@@ -752,7 +753,7 @@ function reconnect(): void {
               class="num-mono truncate-1 text-num-sm"
               :class="hasChannelBalance && channelBalance < 0 ? 'text-danger' : 'text-text-primary'"
             >
-              {{ hasChannelBalance ? formatCompact(channelBalance) : '—' }}
+              {{ hasChannelBalance ? formatBalance(channelBalance) : '—' }}
             </span>
           </div>
           <div class="flex min-w-0 items-baseline gap-1.5">

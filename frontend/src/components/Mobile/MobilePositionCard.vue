@@ -234,7 +234,7 @@ function requestClose(): void {
     <!-- ============ 底层：平仓操作（左滑露出） ============ -->
     <button
       type="button"
-      class="absolute inset-y-0 right-0 flex w-[88px] items-center justify-center bg-danger text-caption font-medium text-white active:opacity-80 disabled:opacity-50"
+      class="absolute inset-y-0 right-0 flex w-[88px] items-center justify-center bg-danger-solid text-caption font-medium text-white active:opacity-80 disabled:opacity-50"
       :disabled="disabled"
       title="平掉该持仓（全平）"
       @click="requestClose()"

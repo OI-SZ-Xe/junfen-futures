@@ -655,13 +655,22 @@ async function main(): Promise<void> {
 
     const loanModal = codeOnly(read('src/components/Loan/LoanModal.vue'))
     check(/import AppDrawer from/.test(loanModal), 'E8 LoanModal 导入 AppDrawer')
+    // ★★ 2026-10-13 修正（P2 #2 把弹窗形态做成用户偏好）：
+    //   条件从 `v-if="isMobile"` 变成了 `v-if="useDrawer"`
+    //   （useDrawer = 手机端 或 偏好选了抽屉）。
+    //   旧断言把**具体条件表达式**当成了正确性 —— 与 test-kline-hover 里
+    //   “锁住 bg-bg-secondary” 是同一类错误（改对的时候它反而会变红）。
+    //   现在只断言**结构不变量**：抽屉分支存在 + 两分支互斥 + 手机端优先级。
     check(
-      /<AppDrawer[\s\S]{0,120}?v-if="isMobile"/.test(loanModal.replace(/\s+/g, ' ')) ||
-        /v-if="isMobile"/.test(loanModal),
-      'E9 ★★ LoanModal 手机端用 AppDrawer（底部 Sheet）',
+      /<AppDrawer[\s\S]{0,160}?v-if="useDrawer"/.test(loanModal.replace(/\s+/g, ' ')),
+      'E9 ★★ LoanModal 的抽屉分支存在（v-if="useDrawer"）',
     )
     check(
-      /v-if="isMobile"[\s\S]{0,400}?<Teleport v-else/.test(loanModal.replace(/\s+/g, ' ')),
+      /if \(isMobile\.value\) return true/.test(loanModal.replace(/\s+/g, ' ')),
+      'E9b ★★ 手机端**优先**走抽屉（偏好不得在窄屏生效）',
+    )
+    check(
+      /v-if="useDrawer"[\s\S]{0,400}?<Teleport v-else/.test(loanModal.replace(/\s+/g, ' ')),
       'E10 ★ 两套容器用 v-if/v-else 互斥（不会同时挂载）',
     )
 

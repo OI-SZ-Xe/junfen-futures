@@ -764,6 +764,90 @@ class ShimDocument extends ShimNode {
  *
  * ⚠️ 必须在 import Vue 之前调用（见文件头）。
  */
+// ===========================================================================
+// matchMedia（可动态切换 —— 测试需要模拟“窄屏 / 减少动态效果”）
+// ===========================================================================
+/**
+ * ★★ 为什么要做成**可切换**的（而不仅仅是“永远返回 false”）
+ *   产品里有两处依赖媒体查询：
+ *     · `useMobileLayout` → `(max-width: 1023px)`：决定弹窗用卡片还是抽屉
+ *     · `prefers-reduced-motion` → 决定要不要关掉动画
+ *   旧桩一律返回 `matches: false`，于是“手机端行为”**根本测不了**
+ *   （我曾试图用 `window.innerWidth = 390` 模拟，完全无效 —— 它读的是 matchMedia）。
+ *
+ * ★ 两份副本的陷阱同样适用于这里：列表存在 `globalThis` 上，
+ *   这样 runner 那份与测试包里那份看到的是同一个。
+ */
+const mediaLists =
+  globalThis.__JF_MEDIA_LISTS__ ?? (globalThis.__JF_MEDIA_LISTS__ = new Map())
+/**
+ * ★★ 还要记一份“**期望值**”（本轮踩到的真坑）
+ *   `useMobileLayout` 在最后一个使用者卸载时会 `removeEventListener` 并把自己缓存的
+ *   `mediaQueryList` 置为 null；下次使用时**重新调 `window.matchMedia()`** ——
+ *   于是桩会**新建一个 list 对象**，`matches` 回到 false。
+ *   只改旧对象的 `matches` 会被这步重建静默抹掉（表现：手机端模拟“不生效”）。
+ *   所以“期望值”要单独存一份，创建时向它初始化。
+ */
+const mediaDesired =
+  globalThis.__JF_MEDIA_DESIRED__ ?? (globalThis.__JF_MEDIA_DESIRED__ = new Map())
+
+function createMediaQueryList(query) {
+  const list = {
+    media: query,
+    // 新建时向“期望值”初始化（默认 false = 匹配真实浏览器里的常规状态）
+    matches: mediaDesired.get(query) ?? false,
+    onchange: null,
+    _listeners: new Set(),
+    addEventListener(type, handler) {
+      if (type === 'change' && typeof handler === 'function') list._listeners.add(handler)
+    },
+    removeEventListener(type, handler) {
+      if (type === 'change') list._listeners.delete(handler)
+    },
+    // 已废弃的旧 API：lightweight-charts 底层 fancy-canvas 用的就是它
+    // （`_resolutionMediaQueryList.addListener`）。只给 addEventListener
+    // 会让库在挂载时抛 “addListener is not a function” ——
+    // 而那是真实浏览器里存在的 API，所以这是**桩的缺口**，不是产品 bug。
+    addListener(handler) {
+      if (typeof handler === 'function') list._listeners.add(handler)
+    },
+    removeListener(handler) {
+      list._listeners.delete(handler)
+    },
+    dispatchEvent: () => true,
+  }
+  mediaLists.set(query, list)
+  return list
+}
+
+/**
+ * 测试便利方法：修改某个媒体查询的匹配结果，并**触发 change 监听**。
+ *
+ * 用法：`setMatchMedia('(max-width: 1023px)', true)` → 模拟窄屏。
+ * ⚠️ 它也支持前缀匹配：传 `'max-width'` 就能命中项目里那条查询。
+ */
+export function setMatchMedia(queryOrFragment, matches) {
+  for (const [query, list] of mediaLists) {
+    if (query === queryOrFragment || query.includes(queryOrFragment)) {
+      mediaDesired.set(query, Boolean(matches))
+      list.matches = Boolean(matches)
+      for (const handler of [...list._listeners]) {
+        try {
+          handler({ matches: list.matches, media: query })
+        } catch {
+          /* 监听器抛错不阻断其它监听器 */
+        }
+      }
+    }
+  }
+}
+
+/** 测试便利方法：清空已注册的媒体查询列表（用例隔离） */
+export function resetMediaLists() {
+  mediaLists.clear()
+  mediaDesired.clear()
+}
+
 /**
  * 最小 ResizeObserver（测试桩）。
  *
@@ -928,20 +1012,7 @@ export function installDom() {
     addEventListener: () => {},
     removeEventListener: () => {},
     dispatchEvent: () => true,
-    matchMedia: (query) => ({
-      matches: false,
-      media: String(query),
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      // ★ 已废弃的旧 API：lightweight-charts 底层 fancy-canvas 用的就是它
-      //  （`_resolutionMediaQueryList.addListener`）。只给 addEventListener
-      //  会让库在挂载时抛 “addListener is not a function” ——
-      //  而那是真实浏览器里存在的 API，所以这是**桩的缺口**，不是产品 bug。
-      addListener: () => {},
-      removeListener: () => {},
-      onchange: null,
-      dispatchEvent: () => true,
-    }),
+    matchMedia: (query) => createMediaQueryList(String(query)),
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     innerWidth: 1280,
     innerHeight: 800,

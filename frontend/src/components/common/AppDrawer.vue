@@ -57,12 +57,23 @@ const props = withDefaults(
     showHandle?: boolean
     /** 点击遮罩是否关闭（默认 true） */
     closeOnMask?: boolean
+    /**
+     * 抽屉面板的最大宽度（默认 `''` = 不限制）。
+     *
+     * ★★ 为什么需要它（2026-10-13）：
+     *   本组件原本只服务手机端（满宽是对的）。但贷款弹窗现在可以由
+     *   用户偏好选“底部抽屉”，而**桌面**下满宽抽屉会横跨整屏 ——
+     *   那正是彩排里“弹窗铺满整个视口”的观感。
+     *   手机端不传，行为完全不变。
+     */
+    maxWidth?: string
   }>(),
   {
     title: '',
     height: 'auto',
     showHandle: true,
     closeOnMask: true,
+    maxWidth: '',
   },
 )
 
@@ -238,7 +249,9 @@ onBeforeUnmount(() => {
       <div
         ref="panelRef"
         class="relative flex flex-col overflow-hidden rounded-t-modal border-t border-border bg-bg-primary"
-        :style="panelStyle"
+        :class="maxWidth ? 'mx-auto w-full' : ''"
+        :style="[panelStyle, maxWidth ? { maxWidth } : null]"
+        data-testid="drawer-panel"
       >
         <!-- 把手（拖动区） -->
         <div

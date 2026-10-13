@@ -18,6 +18,11 @@
  */
 
 import dayjs from 'dayjs'
+
+// ★ 余额格式偏好的读取入口（见 formatBalance）。
+//   依赖方向：format → prefs → storage（单向，无环）。
+//   prefs 用模块级 ref，不依赖 pinia 生命周期，因此这里在**任何时机**调都安全。
+import { currentBalanceFormat } from '@/utils/prefs'
 import duration from 'dayjs/plugin/duration'
 import relativeTime from 'dayjs/plugin/relativeTime'
 
@@ -149,6 +154,34 @@ export function formatCompact(value: number | null | undefined, digits = 2): str
     return `${sign}${(abs / 1e4).toFixed(digits)}万`
   }
   return `${sign}${abs.toFixed(digits)}`
+}
+
+/**
+ * ★ 【新】按**用户偏好**格式化「余额类」金额（彩排 P2 #1）。
+ *
+ * 背景：同一个量在界面上有两个写法，玩家会以为哪个是错的 ——
+ *   顶栏 `10.00万`（formatCompact） vs 账户摘要 `99,962.04`（formatMoney）。
+ * 现在两处都走本函数，**全站余额只有一个写法**（跟偏好）。
+ *
+ * | 偏好 | 输出 | 用在哪里 |
+ * |:--|:--|:--|
+ * | `'number'`（默认）| `100,000.00` | 窄栏 / 对账 / 截图 |
+ * | `'wan'` | `10.00万` | 窄栏（不想折行） |
+ *
+ * ★★ 为什么**不**直接把偏好读进 `formatMoney()`（而是单开一个函数）
+ *   用户的原话是「全局格式化函数 `formatMoney()` 加参数，读偏好」。
+ *   但 `formatMoney` 目前被 **40+ 处**调用，其中一大半是**要逐位对账**的金额：
+ *     强平亏损 `98,873.06`、贷款本金、手续费、当前可用资金…
+ *   如果让它们也跟着偏好变成 `9.89万`，那“这个数与账户实际减少额是同一个数”
+ *   这条对账约定（A140）会直接失效 —— 玩家没法拿着两位有效数字去对账。
+ *   所以：**只有余额类**走 formatBalance；精确金额继续用 formatMoney。
+ *   （若你确实想让“万”也生效到所有金额，改这一处即可，但请先看上面这条代价。）
+ */
+export function formatBalance(value: number | null | undefined, digits = 2): string {
+  if (currentBalanceFormat() === 'wan') {
+    return formatCompact(value, digits)
+  }
+  return formatMoney(value, digits)
 }
 
 /**

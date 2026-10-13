@@ -84,6 +84,14 @@ const STEPS = [
     label: '手机端「返回交易大厅」置顶项（4 个页面都能回大厅）',
   },
   {
+    script: 'check:contrast',
+    label: '对比度守卫（WCAG AA：文字 ≥4.5 / 非文字 ≥3，两套主题 + 反证）',
+  },
+  {
+    script: 'test:ui-prefs',
+    label: 'UI 偏好（余额格式 / 弹窗风格 / 倒计时每秒递减 / 震动可诊断）',
+  },
+  {
     script: 'test:rehearsal-fixes',
     label: '彩排修复（P0-1 游客 401 不断行情 / P1-2 贷款面板 / P0-2 vercel.json）',
   },
