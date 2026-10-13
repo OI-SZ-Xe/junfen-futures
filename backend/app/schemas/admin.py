@@ -467,6 +467,13 @@ class AdminBulkDeleteResponse(OrmModel):
             "预览会原样返回让你看，真删则**直接 403 拒绝整批**"
         ),
     )
+    # ★ 上限相关信息（P25 补，settings.BULK_DELETE_MAX）
+    #   为什么预览也要回：这样界面可以在用户按下删除**之前**就提示
+    #   “命中 N 个，超过单次上限 200，请缩小前缀范围”，而不是让他填完密码再吃一个 400。
+    limit: int = Field(description="单次批量删除的**上限**（来自服务端配置，不是写死值）")
+    exceeds_limit: bool = Field(
+        description="匹配数是否超过上限。⚠️ 预览为 true 时**仍然只是预览**（不会删）"
+    )
     deleted: int = Field(description="实际删除数（预览时恒为 0）")
     purged: Dict[str, int] = Field(
         default_factory=dict, description="逐表影响行数（真删时才有；预览为空）"

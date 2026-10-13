@@ -383,6 +383,17 @@ export interface AdminBulkDeleteResult {
   usernames: string[]
   /** 匹配到的**受保护账号**（超管）；非空时真删会被整批拒绝 */
   blocked: string[]
+  /**
+   * 单次批量删除的**上限**（来自服务端配置 `BULK_DELETE_MAX`，默认 200）。
+   *
+   * ★ 为什么由后端下发、而不是前端写死 200：
+   *   上限是**服务端可配置**的（改 `.env` 就变）。前端写死的话，
+   *   两边一旦不一致就会出现“界面以为能删、后端报 400”或者反过来 ——
+   *   同一事实两套口径（`docs/09` S8）。
+   */
+  limit: number
+  /** 匹配数是否超过上限。⚠️ 预览为 true 时仍然**只是预览**（不会删任何东西） */
+  exceeds_limit: boolean
   deleted: number
   purged: Record<string, number>
   orphaned_channels: number
@@ -454,6 +465,8 @@ export function adjustUserBalance(
  *   真删还需要密码。两步分开能防住绝大多数误操作。
  *
  * ⚠️ `preview=true` 时**不需要密码**（只读操作，见后端 schemas/admin.py 的说明）。
+ * ⚠️ 单次上限：命中超过 `limit`（默认 200）时真删返回 **400 `BULK_DELETE_LIMIT_EXCEEDED`**。
+ *    预览不受限，但会回 `exceeds_limit` —— 界面应当据此在按删除**之前**就提醒。
  */
 export function bulkDeleteUsers(payload: {
   prefix: string
@@ -556,6 +569,16 @@ export function describeAdminError(error: unknown): string {
       return expected
         ? `确认的用户名与目标不一致 —— 请输入完全一致的「${expected}」（区分大小写）`
         : '确认的用户名与目标不一致，请逐字输入要删除的用户名（区分大小写）'
+    }
+
+    case ERROR_CODES.BULK_DELETE_LIMIT_EXCEEDED: {
+      // ★ 这条不是“系统坏了”，而是“请把范围改小” —— 提示必须给出下一步动作
+      const matched = typeof detail.matched === 'number' ? detail.matched : null
+      const limit = typeof detail.limit === 'number' ? detail.limit : null
+      if (matched !== null && limit !== null) {
+        return `匹配到 ${matched} 个用户，超过单次上限 ${limit} 个 —— 请缩小前缀范围（或分批执行）`
+      }
+      return apiError.message || '单次批量删除数量超过上限，请缩小前缀范围'
     }
 
     case ERROR_CODES.INVALID_PASSWORD:

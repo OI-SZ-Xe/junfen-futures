@@ -46,8 +46,10 @@ from fastapi import APIRouter, Query, status
 from sqlalchemy import func, select
 
 from app.api.deps import ClientIp, DbSession, SuperDirectorUser
+from app.core.config import get_settings
 from app.core.exceptions import (
     AppException,
+    BulkDeleteLimitExceededError,
     ConflictError,
     DirectorApplicationNotFoundError,
     DirectorApplicationNotPendingError,
@@ -113,6 +115,8 @@ from app.ws.manager import manager
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["超级导演后台"])
+
+settings = get_settings()
 
 
 # ===========================================================================
@@ -1019,10 +1023,14 @@ async def adjust_user_balance(
         "**仅超管**。按用户名前缀（大小写不敏感）找出用户，先预览再删。\n\n"
         "· `preview=true` → 只返回个数 + 前 10 个用户名（**不删任何东西**，无需密码）；\n"
         "· `preview=false`（默认）→ 真删，需 `confirm_password`。\n\n"
-        "保护（两道）：\n"
+        "保护（三道）：\n"
         "1. **空前缀直接拒**（空串会匹配全体用户）；\n"
-        "2. 若前缀**匹配到了超级导演** → **整批拒绝**（403，不删一个）。\n"
-        "   ⚠️ 不会“跳过超管继续删”：静默跳过会让人以为这批已清干净。\n\n"
+        "2. 若前缀**匹配到了超级导演** → **整批拒绝**（403，不删一个）；\n"
+        "   ⚠️ 不会“跳过超管继续删”：静默跳过会让人以为这批已清干净。\n"
+        "3. **单次上限** `settings.BULK_DELETE_MAX`（默认 200）：命中超过则 400，\n"
+        "   返回 `BULK_DELETE_LIMIT_EXCEEDED` 与 `请缩小前缀范围`。\n"
+        "   ⚠️ **预览不受上限限制**，但会在响应里回 `exceeds_limit`，\n"
+        "   让界面在按下删除**之前**就能提醒。\n\n"
         "⚠️ 前缀里的 `%` / `_` 会被**转义**（`e2e_` 只匹配字面 `e2e_`，\n"
         "不会匹配 `e2e1foo`）—— 否则“清理测试账号”会误删一批账号。"
     ),
@@ -1037,6 +1045,7 @@ async def bulk_delete_users(
 
     :raises AppException(VALIDATION_ERROR 400):        前缀为空 / 缺确认密码
     :raises InvalidPasswordError:                        二次密码错误（403）
+    :raises BulkDeleteLimitExceededError:                命中数超过单次上限（400）
     :raises SuperDirectorProtectedError:                 前缀命中超管（403）
     """
     prefix = normalize_prefix(payload.username_prefix)
@@ -1055,6 +1064,11 @@ async def bulk_delete_users(
     matched = await _match_users_by_prefix(session, prefix)
     blocked = [u.username for u in matched if u.role == UserRole.SUPER_DIRECTOR]
     usernames = [u.username or f"#{u.id}" for u in matched[:10]]
+    # ★ 单次上限（P25 补，settings.BULK_DELETE_MAX，默认 200）。
+    #   在**预览与真删两处**都要算：预览要提前告诉用户“这批超了”，
+    #   而不是让他填完密码再吃一个 400（那种体验会让人以为“是不是后端坏了”）。
+    max_batch = int(settings.BULK_DELETE_MAX)
+    exceeds_limit = len(matched) > max_batch
 
     # ---- 2. 预览分支：只读，直接返回 ----
     if payload.preview:
@@ -1064,12 +1078,15 @@ async def bulk_delete_users(
             matched=len(matched),
             usernames=usernames,
             blocked=blocked,
+            limit=max_batch,
+            exceeds_limit=exceeds_limit,
             deleted=0,
             purged={},
             orphaned_channels=0,
             message=(
                 f"前缀 {prefix!r} 匹配到 {len(matched)} 个用户（尚未删除）"
                 + (f"；⚠️ 其中包含受保护账号：{', '.join(blocked)}" if blocked else "")
+                + (f"；⚠️ 超过单次上限 {max_batch} 个，请缩小前缀范围" if exceeds_limit else "")
             ),
         )
 
@@ -1086,6 +1103,11 @@ async def bulk_delete_users(
     await _verify_admin_password(admin, payload.confirm_password, action="admin_bulk_delete")
 
     # ---- 4. 命中超管 → 整批拒绝（fail-closed）----
+    # ★ 为什么它必须在**上限检查之前**（本轮修正了一处注释/代码不一致）：
+    #   · 超管保护是**安全约束**，优先级高于“范围太大”这种操作提示；
+    #   · 若先报上限（“请缩小前缀范围”），使用者会以为“我只要把范围改小一点就行”，
+    #     而真正的障碍是“这个前缀碰到了超管” —— **提示必须给出真实原因**，
+    #     否则他会反复试前缀却始终搞不明白（docs/09 S1：日志/提示要说真话）。
     if blocked:
         raise SuperDirectorProtectedError(
             f"前缀 {prefix!r} 匹配到了超级导演 {', '.join(blocked)}，已拒绝本次操作",
@@ -1096,7 +1118,21 @@ async def bulk_delete_users(
             },
         )
 
-    # ---- 5. 先算“无导演频道”数（删完 director_id 就被置空了，事后算不出来）----
+    # ---- 5. 单次上限（settings.BULK_DELETE_MAX，默认 200）----
+    # ★ 必须放在**密码校验之后**：否则一个没密码的人就能通过本接口
+    #   探测出“这个前缀命中了多少人”（信息泄露），而且他会以为是自己有权跟。
+    if exceeds_limit:
+        raise BulkDeleteLimitExceededError(
+            f"匹配到 {len(matched)} 个用户，超过单次上限 {max_batch} 个，请缩小前缀范围",
+            detail={
+                "username_prefix": prefix,
+                "matched": len(matched),
+                "limit": max_batch,
+                "hint": "把前缀写得更精确一些；也可以分批执行",
+            },
+        )
+
+    # ---- 6. 先算“无导演频道”数（删完 director_id 就被置空了，事后算不出来）----
     matched_ids = [u.id for u in matched]
     orphaned_channels = 0
     if matched_ids:
@@ -1110,7 +1146,7 @@ async def bulk_delete_users(
             ).scalar_one()
         )
 
-    # ---- 6. 逐个删（每个都单独写一条审计）----
+    # ---- 7. 逐个删（每个都单独写一条审计）----
     # ★ 为什么逐条审计而不是只写一条汇总：
     #   排查“我这个账号怎么没了”的时候，需要按 user_id 查到那条记录。
     #   只有汇总行的话，只能看到“批量删了 37 个”，不知道包含谁。
@@ -1145,7 +1181,7 @@ async def bulk_delete_users(
     )
     await session.commit()
 
-    # ---- 7. 踢线（提交后，逐个尽力）----
+    # ---- 8. 踢线（提交后，逐个尽力）----
     kicked = 0
     for user_id_ in matched_ids:
         try:
@@ -1171,6 +1207,8 @@ async def bulk_delete_users(
         matched=len(matched),
         usernames=usernames,
         blocked=[],
+        limit=max_batch,
+        exceeds_limit=False,
         deleted=len(matched),
         purged=total_purged,
         orphaned_channels=orphaned_channels,

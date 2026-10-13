@@ -135,6 +135,14 @@ export const ERROR_CODES = {
    */
   SELF_OPERATION_FORBIDDEN: 'SELF_OPERATION_FORBIDDEN',
   /**
+   * 批量删除命中数超过单次上限（400）。
+   *
+   * ★ 与 VALIDATION_ERROR 分开：这条不是“参数格式错”，而是
+   *   “请把前缀改得更精确” —— 前端要保留预览结果并高亮上限提示，
+   *   而不是把人当成表单填错。
+   */
+  BULK_DELETE_LIMIT_EXCEEDED: 'BULK_DELETE_LIMIT_EXCEEDED',
+  /**
    * 超级导演账号受保护（不可删除）。
    *
    * ★ 与 SELF_OPERATION_FORBIDDEN 区分：

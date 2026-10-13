@@ -128,6 +128,12 @@ class ErrorCode:
     # ★ 与 INVALID_PASSWORD 分开：那个是**密码**错，这个是**用户名**打错，
     #   前端要聚焦的输入框不同。
     USER_CONFIRMATION_MISMATCH: Final[str] = "USER_CONFIRMATION_MISMATCH"
+    # 批量删除命中数超过单次上限（settings.BULK_DELETE_MAX，默认 200）。
+    # ★ 单独一个码而不是 VALIDATION_ERROR：
+    #   前端要据此显示“请缩小前缀范围”并**保留预览结果**（让用户看到到底命中了多少），
+    #   VALIDATION_ERROR 太笼统，会被当成“参数格式错”去重填表单。
+    #   审计上也要能区分：“有人真的删了” vs “有人试图删但被上限拦住”。
+    BULK_DELETE_LIMIT_EXCEEDED: Final[str] = "BULK_DELETE_LIMIT_EXCEEDED"
 
     # ---------- 账号安全 ----------
     # 「修改密码时旧密码错误」单独一个码（不复用 AUTH_FAILED）的原因：
@@ -672,6 +678,18 @@ class UserConfirmationMismatchError(AppException):
 
     code: str = ErrorCode.USER_CONFIRMATION_MISMATCH
     message: str = "二次确认的用户名不匹配"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+class BulkDeleteLimitExceededError(AppException):
+    """批量删除的命中数超过单次上限（P25 补：settings.BULK_DELETE_MAX）。
+
+    用 400 而不是 403：这不是“你没资格”，而是“请把范围改小一点” ——
+    用户改一个前缀就能继续，所以提示必须给出**下一步动作**。
+    """
+
+    code: str = ErrorCode.BULK_DELETE_LIMIT_EXCEEDED
+    message: str = "单次批量删除数量超过上限，请缩小前缀范围"
     status_code: int = status.HTTP_400_BAD_REQUEST
 
 

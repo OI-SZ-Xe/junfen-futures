@@ -30,6 +30,7 @@
  *     · 预览结果里显示匹配数与前 10 个名字
  *     · ★ 命中超管时预览就提示“整批会被拒绝”，且确认按钮禁用
  *     · 预览请求不带密码；真删请求带密码
+ *     · ★ 单次上限：超限时预览就显示警告 + 确认按钮禁用；上限值来自**后端下发**（不写死 200）
  *
  *   E 段 · 列表接线（源码级，防回归）
  *     · 每行有「改余额」「删除」按钮；顶部有「清理测试账号」
@@ -512,6 +513,8 @@ async function sectionD(): Promise<void> {
       matched: 4,
       usernames: ['e2e_1', 'e2e_2', 'e2e_3', 'e2e_4'],
       blocked: [],
+      limit: 200,
+      exceeds_limit: false,
       deleted: 0,
       purged: {},
       orphaned_channels: 0,
@@ -560,6 +563,8 @@ async function sectionD(): Promise<void> {
       matched: 2,
       usernames: ['superdirector', 'super_second'],
       blocked: ['superdirector'],
+      limit: 200,
+      exceeds_limit: false,
       deleted: 0,
       purged: {},
       orphaned_channels: 0,
@@ -592,6 +597,94 @@ async function sectionD(): Promise<void> {
     confirmDisabled() === true,
     'D11 命中超管时即便填了密码也不能删（前端也拦一道）',
   )
+  m.unmount()
+
+  // ---- D12~D18 单次上限（P25 补）----
+  resetHttp()
+  HTTP.queue.push({
+    status: 200,
+    body: {
+      preview: true,
+      username_prefix: 'e2e_',
+      matched: 250,
+      usernames: ['e2e_1'],
+      blocked: [],
+      limit: 200,
+      exceeds_limit: true,
+      deleted: 0,
+      purged: {},
+      orphaned_channels: 0,
+      message: '前缀\'e2e_\' 匹配到 250 个用户（尚未删除）；⚠️ 超过单次上限 200 个，请缩小前缀范围',
+    },
+  })
+  m = await mount(BulkDeleteDialog, { modelValue: true })
+  const prefixEl3 = inBody('[data-testid="bulk-prefix"]')
+  prefixEl3.value = 'e2e_'
+  prefixEl3.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }))
+  await sleep(20)
+  inBody('[data-testid="bulk-preview"]').click()
+  await sleep(40)
+
+  check(
+    inBody('[data-testid="bulk-limit"]') !== null,
+    'D12 ★★ 超单次上限时预览里就显示警告（不是让他填完密码再吃 400）',
+  )
+  const limitText = String(inBody('[data-testid="bulk-limit"]')?.textContent ?? '')
+  check(
+    limitText.includes('250') && limitText.includes('200'),
+    'D13 ★ 警告里同时给出命中数与上限（两个数字都要有，否则无法判断差多少）',
+    limitText.replace(/\s+/g, ' ').slice(0, 80),
+  )
+  const pwEl3 = inBody('[data-testid="bulk-password"]')
+  pwEl3.value = 'pw'
+  pwEl3.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }))
+  await sleep(20)
+  check(
+    confirmDisabled() === true,
+    'D14 ★★ 超上限时即便填了密码也**不能删**（前端也拦一道）',
+  )
+  // 上限值来自后端下发（不写死 200）
+  const dialogText = String((globalThis as any).document.body.textContent ?? '')
+  check(
+    dialogText.includes('200'),
+    'D15 ★ 上限值与“服务端可配置”的说明都在界面上',
+  )
+  m.unmount()
+
+  // ---- D16 上限恰好等于命中数（等于上限 = 允许）----
+  resetHttp()
+  HTTP.queue.push({
+    status: 200,
+    body: {
+      preview: true,
+      username_prefix: 'e2e_',
+      matched: 200,
+      usernames: ['e2e_1'],
+      blocked: [],
+      limit: 200,
+      exceeds_limit: false,
+      deleted: 0,
+      purged: {},
+      orphaned_channels: 0,
+      message: '',
+    },
+  })
+  m = await mount(BulkDeleteDialog, { modelValue: true })
+  const prefixEl4 = inBody('[data-testid="bulk-prefix"]')
+  prefixEl4.value = 'e2e_'
+  prefixEl4.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }))
+  await sleep(20)
+  inBody('[data-testid="bulk-preview"]').click()
+  await sleep(40)
+  check(
+    inBody('[data-testid="bulk-limit"]') === null,
+    'D16 ★ 恰好等于上限时不报超限（边界用 > 而不是 >=；与后端同一口径）',
+  )
+  const pwEl4 = inBody('[data-testid="bulk-password"]')
+  pwEl4.value = 'pw'
+  pwEl4.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }))
+  await sleep(20)
+  check(confirmDisabled() === false, 'D17 恰好等于上限时可以删')
   m.unmount()
 }
 
@@ -674,6 +767,44 @@ async function sectionE(): Promise<void> {
   check(
     /USER_HAS_ACTIVE_POSITIONS/.test(store) && /forceRequired/.test(store),
     'E14 ★ store 把 409 持仓门控映射成 forceRequired（不是当成失败）',
+  )
+
+  // ---- API 契约里也要有上限相关字段（P25 补）----
+  const apiSrc = read('src/api/admin.ts')
+  check(
+    apiSrc.includes('exceeds_limit') && apiSrc.includes('limit: number'),
+    'E15 ★ 前端类型里有 limit 与 exceeds_limit（上限由后端下发，前端不写死 200）',
+  )
+  check(
+    /BULK_DELETE_LIMIT_EXCEEDED/.test(apiSrc),
+    'E16 ★ 前端把 BULK_DELETE_LIMIT_EXCEEDED 翻成人话（带 matched / limit 两个数字）',
+  )
+  const bulkSrc = read('src/components/Admin/BulkDeleteDialog.vue')
+  // ★ 剥注释后再查是否写死 200（注释里必然会提到 200 这个默认值）
+  const bulkCode = bulkSrc
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n')
+  check(
+    !/\b200\b/.test(bulkCode),
+    'E17 ★★ 批量弹窗里**没有写死 200**（上限一律用后端下发的 limit）',
+  )
+
+  // ---- 后端接线（上限）----
+  // ⚠️ `__PROJECT_ROOT__` 是 **frontend/** 目录（runner 里就是这么定义的），
+  //    因此后端文件要写 `../backend/...`。第一版直接写了 `backend/...`，
+  //    于是报 ENOENT —— 而那是**路径写错**，不是“文件不存在”。
+  const backendAdmin = read('../backend/app/api/admin.py')
+  const backendCfg = read('../backend/app/core/config.py')
+  check(
+    backendAdmin.includes('settings.BULK_DELETE_MAX'),
+    'E18 ★ 后端上限从 settings 读（不写死）',
+  )
+  check(
+    backendCfg.includes('BULK_DELETE_MAX: int = Field(default=200'),
+    'E19 ★ settings 里有 BULK_DELETE_MAX，默认 200',
   )
 }
 

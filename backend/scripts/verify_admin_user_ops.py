@@ -189,14 +189,27 @@ async def _seed_test_user(
     *,
     role: UserRole = UserRole.PLAYER,
     balance: str = "100000",
+    precomputed_hash: Optional[str] = None,
 ) -> int:
-    """造一个普通测试用户。"""
+    """造一个普通测试用户。
+
+    :param precomputed_hash: 传入则**不再调 bcrypt**。
+        ★ 为什么需要它（F 段要造 201 个用户）：
+          `hash_password` 是 bcrypt cost=12，**每次约 250ms** ——
+          201 次就是 ~50 秒，把整个脚本拖成一分钟级，注入验证直接跑不完。
+          而密码与“批量删除上限”这个被测行为**毫无关系**。
+        ⚠️ 仍然走**同一张表、同一个 ORM 模型、同一组字段**（只是密码值复用），
+          不手写 INSERT —— “造数据必须走与生产同一条路径”这条纪律指的是
+          **字段与默认值与生产一致**，而不是“每个用户必须花 250ms 算一个哈希”。
+    """
     from app.core.security import hash_password
+
+    password_hash = precomputed_hash or hash_password(TEST_PASSWORD)
 
     async with maker() as session:
         user = User(
             username=username,
-            password_hash=hash_password(TEST_PASSWORD),
+            password_hash=password_hash,
             role=role,
             balance=Decimal(balance),
         )
@@ -921,6 +934,132 @@ async def section_d() -> None:
 
 
 # ===========================================================================
+# F 段：单次上限（P25 补：settings.BULK_DELETE_MAX）
+# ===========================================================================
+async def section_f() -> None:
+    R.section("F · 单次上限（命中超过 BULK_DELETE_MAX 时拒绝真删）")
+
+    from httpx import ASGITransport, AsyncClient
+
+    from app.core.config import get_settings
+
+    max_batch = int(get_settings().BULK_DELETE_MAX)
+    R.eq("F1 上限来自 settings（不写死）", max_batch, 200)
+
+    env = await _make_env()
+    try:
+        await _seed_super(env["maker"])
+        # 造 max_batch + 1 个账号 —— 刚好越界一个，最能暴露“用 > 还是 >=”的错
+        # ★ 密码哈希**只算一次复用**（见 _seed_test_user 的说明：
+        #   否则 201 次 bcrypt × 250ms ≈ 50 秒，会把整个脚本拖爆）。
+        from app.core.security import hash_password
+
+        shared_hash = hash_password(TEST_PASSWORD)
+        over_prefix = "e2eff"
+        ids = []
+        for i in range(max_batch + 1):
+            ids.append(
+                await _seed_test_user(
+                    env["maker"],
+                    f"{over_prefix}_{i:04d}",
+                    precomputed_hash=shared_hash,
+                )
+            )
+        # 再一个“刚好等于上限”的对照组（少一个）
+        ok_prefix = "e2fok"
+        ok_ids = []
+        for i in range(3):
+            ok_ids.append(
+                await _seed_test_user(
+                    env["maker"], f"{ok_prefix}_{i}", precomputed_hash=shared_hash
+                )
+            )
+
+        url = "/api/admin/users/bulk-delete"
+        transport = ASGITransport(app=env["app"])
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            token = await _login(client, SUPER_NAME, SUPER_PASSWORD)
+            headers = _auth(token)
+
+            # ---- F2~F5 预览：不受限，但会告知“超了” ----
+            resp = await client.post(
+                url, json={"username_prefix": over_prefix, "preview": True}, headers=headers
+            )
+            R.eq("F2 预览（超限）仍返回 200（只读不受限）", resp.status_code, 200)
+            body = resp.json()
+            R.eq("F3 预览 matched 是真实命中数", body.get("matched"), max_batch + 1)
+            R.eq("F4 预览回下发 limit（前端不写死）", body.get("limit"), max_batch)
+            R.eq("F5 ★★ 预览就标出 exceeds_limit（界面据此提前禁用删除）", body.get("exceeds_limit"), True)
+            R.check(
+                "F6 预览的 message 里也写了“请缩小前缀范围”",
+                "请缩小前缀范围" in (body.get("message") or ""),
+                body.get("message"),
+            )
+            R.eq("F7 预览没有删任何东西（deleted=0）", body.get("deleted"), 0)
+
+            # ---- F8~F10 真删：被上限拦住 ----
+            resp = await client.post(
+                url,
+                json={
+                    "username_prefix": over_prefix,
+                    "preview": False,
+                    "confirm_password": SUPER_PASSWORD,
+                },
+                headers=headers,
+            )
+            R.eq("F8 ★★ 真删超限 → 400", resp.status_code, 400)
+            R.eq(
+                "F9 错误码 BULK_DELETE_LIMIT_EXCEEDED",
+                resp.json().get("code"),
+                "BULK_DELETE_LIMIT_EXCEEDED",
+            )
+            detail = resp.json().get("detail") or {}
+            R.eq("F10 detail 带 matched", detail.get("matched"), max_batch + 1)
+            R.eq("F11 detail 带 limit", detail.get("limit"), max_batch)
+            async with env["maker"]() as session:
+                R.eq(
+                    "F12 ★★ 被上限拒时**一个都没删**（fail-closed）",
+                    await _count(session, User, id=ids[0]),
+                    1,
+                )
+
+            # ---- F13 边界：命中数 == 上限 → 允许（用 > 而不是 >=）----
+            #   造一个“刚好 200”的场景代价太大，这里用**直接改小上限**的方式验证边界：
+            #   把 settings 临时改小到命中数，再验证“等于上限”能过。
+            settings_obj = get_settings()
+            original_max = settings_obj.BULK_DELETE_MAX
+            settings_obj.BULK_DELETE_MAX = len(ok_ids)
+            try:
+                resp = await client.post(
+                    url,
+                    json={
+                        "username_prefix": ok_prefix,
+                        "preview": False,
+                        "confirm_password": SUPER_PASSWORD,
+                    },
+                    headers=headers,
+                )
+                R.eq(
+                    "F13 ★ 命中数 == 上限 → 允许删除（边界用 > 而不是 >=）",
+                    resp.status_code,
+                    200,
+                )
+                R.eq("F14 确实删了", resp.json().get("deleted"), len(ok_ids))
+            finally:
+                settings_obj.BULK_DELETE_MAX = original_max
+
+            async with env["maker"]() as session:
+                R.eq(
+                    "F15 等于上限那批已删",
+                    await _count(session, User, id=ok_ids[0]),
+                    0,
+                )
+    finally:
+        env["restore"]()
+        await env["engine"].dispose()
+
+
+# ===========================================================================
 # E 段：源码接线
 # ===========================================================================
 def _read(rel: str) -> str:
@@ -1025,6 +1164,31 @@ def section_e() -> None:
         "不支持的外键规则" in svc_src,
     )
 
+    # ---- 单次上限（P25 补）----
+    R.check(
+        "E19 ★ 上限从 settings 读（不写死 200）",
+        "settings.BULK_DELETE_MAX" in admin_src,
+    )
+    R.check(
+        "E20 ★ 上限检查在**密码校验之后**（否则无密码者可探测命中数）",
+        admin_src.index("_verify_admin_password(admin, payload.confirm_password, action=\"admin_bulk_delete\")")
+        < admin_src.index("if exceeds_limit:"),
+    )
+    R.check(
+        "E21 ★ 上限检查在**超管保护之后**（先报真因：碰到超管比“范围大”更具体）",
+        admin_src.index("if blocked:\n        raise SuperDirectorProtectedError(")
+        < admin_src.index("if exceeds_limit:"),
+    )
+    R.check(
+        "E22 预览分支会回 limit 与 exceeds_limit（让界面提前提醒）",
+        "exceeds_limit=exceeds_limit," in admin_src and "limit=max_batch," in admin_src,
+    )
+    cfg_src = _strip_comments(_read("backend/app/core/config.py"))
+    R.check(
+        "E23 settings 里有 BULK_DELETE_MAX（默认 200）",
+        "BULK_DELETE_MAX: int = Field(default=200" in cfg_src,
+    )
+
     # ---- pytest 用例文件的**静态**可行性（不跑 pytest，但把它会踩的坑查一遍）----
     test_path = PROJECT_ROOT / "backend/tests/test_api_admin_user_ops.py"
     R.check("E14 pytest 用例文件存在", test_path.is_file())
@@ -1105,6 +1269,7 @@ def main() -> int:
     asyncio.run(section_b())
     asyncio.run(section_c())
     asyncio.run(section_d())
+    asyncio.run(section_f())
     section_e()
     return R.summary()
 

@@ -21,6 +21,11 @@
      界面上要把这件事讲出来：否则用户会以为“前缀匹配是模糊的”，
      从而不敢用 `e2e_`，或者反过来以为 `%` 能当通配符用。
 
+  4) ★ **单次上限：命中过多时“预览就报警”，而不是让他填完密码再吃 400**
+     上限取自**后端下发**的 `limit`（`settings.BULK_DELETE_MAX`，默认 200），
+     前端**不写死 200** —— 否则改配置后两边不一致（同一事实两套口径，docs/09 S8）。
+     `exceeds_limit` 为真时：预览里显示红框警告 + **禁用确认按钮**。
+
   4) **密码框只在“真删”这一步要求**
      预览是只读操作（后端也不要求密码）。
      若预览也要密码，用户会把密码一直留在输入框里 —— 反而更不安全。
@@ -73,12 +78,20 @@ const previewFresh = computed(
 /** 受保护账号（超管）命中数 */
 const blocked = computed(() => preview.value?.blocked ?? [])
 
+/** 是否超过单次上限（由**后端下发**的 limit 判定，前端不写死 200） */
+const exceedsLimit = computed(() => preview.value?.exceeds_limit === true)
+
+/** 上限（预览结果里给；没预览时为 null，界面不猜） */
+const limit = computed(() => preview.value?.limit ?? null)
+
 const canDelete = computed(
   () =>
     previewFresh.value &&
     prefix.value.trim().length > 0 &&
     password.value.length > 0 &&
-    blocked.value.length === 0,
+    blocked.value.length === 0 &&
+    // ★ 超上限时直接禁用：让他先把前缀改精确，而不是先填密码再吃 400
+    !exceedsLimit.value,
 )
 
 /** 预览里展示的名字（后端只给前 10 个） */
@@ -134,6 +147,13 @@ async function onConfirm(): Promise<void> {
   }
   if (blocked.value.length > 0) {
     hint.value = `前缀匹配到了受保护账号（${blocked.value.join('、')}），整批将被拒绝。请改用更精确的前缀。`
+    return
+  }
+  if (exceedsLimit.value) {
+    // ★ 后端也会拦（400 BULK_DELETE_LIMIT_EXCEEDED），但这里先拦住可以省一次白填的密码
+    hint.value = `匹配到 ${preview.value?.matched ?? 0} 个，超过单次上限 ${
+      limit.value ?? ''
+    } 个 —— 请缩小前缀范围（或分批执行）`
     return
   }
   if (!password.value) {
@@ -215,7 +235,16 @@ async function onConfirm(): Promise<void> {
       >
         <div class="flex items-baseline justify-between gap-2">
           <span class="text-[11px] text-text-secondary">匹配到的用户</span>
-          <span class="num-mono text-body text-text-primary">{{ preview.matched }} 个</span>
+          <span
+            class="num-mono text-body"
+            :class="exceedsLimit ? 'text-danger' : 'text-text-primary'"
+          >
+            {{ preview.matched }} 个
+          </span>
+        </div>
+        <!-- 单次上限：常驻显示（不只在超限时）—— 让用户先知道规则，再决定前缀 -->
+        <div class="mt-0.5 text-[10px] text-text-disabled">
+          单次上限 <span class="num-mono">{{ preview.limit }}</span> 个
         </div>
         <div v-if="previewNames.length > 0" class="mt-1 text-[11px] leading-relaxed">
           <span class="text-text-secondary">前 {{ previewNames.length }} 个：</span>
@@ -225,6 +254,16 @@ async function onConfirm(): Promise<void> {
           </span>
         </div>
         <p v-else class="mt-1 text-[11px] text-text-secondary">没有匹配到任何用户。</p>
+
+        <!-- ★ 超单次上限：预览里就说清（否则用户会填完密码再吃 400） -->
+        <p
+          v-if="exceedsLimit"
+          data-testid="bulk-limit"
+          class="mt-2 rounded-btn border border-danger/40 bg-danger/10 px-2 py-1.5 text-[11px] leading-relaxed text-danger"
+        >
+          ⚠️ 匹配到 {{ preview.matched }} 个，**超过单次上限 {{ preview.limit }} 个** ——
+          请缩小前缀范围（或分批执行）。删除按钮已禁用。
+        </p>
 
         <!-- ★ 超管命中：必须在预览里就说清“整批会被拒绝” -->
         <p
@@ -258,6 +297,11 @@ async function onConfirm(): Promise<void> {
         <div>频道本身、导演日志、审批记录、审计日志会保留。</div>
         <div class="mt-1">
           每个被删账号写一条审计，另写一条汇总 —— 事后能查出“谁删的、删了哪些”。
+        </div>
+        <div class="mt-1">
+          单次最多删
+          <b class="num-mono text-text-primary">{{ limit ?? '—' }}</b>
+          个（服务端 `BULK_DELETE_MAX`）：防止前缀打错一不小心删掉一整批。
         </div>
       </div>
 
