@@ -668,9 +668,32 @@ async function partE(): Promise<void> {
   // ---- 4. 图例自身的两个“不能改坏”的细节 ----
   check('图例根节点带 data-kline-legend 锚点', legendSrc.includes('data-kline-legend'))
   check('图例带 pointer-events-none（否则会卡住十字光标）', legendSrc.includes('pointer-events-none'))
+
+  // ★★ 2026-10-13 修正：这条断言原来把**旧设计**当成了正确性。
+  //
+  //   原文是：legendSrc.includes('bg-bg-secondary') && !legendSrc.includes('bg-bg-secondary/95')
+  //   它只验证了「底色不透明」（防半透明糊成一团），却把**具体令牌**写死了 ——
+  //   而那个令牌是错的：图例浮在**画布**上，不是浮在页面上，
+  //   bg-secondary 与画布只差 1.09:1/1.06:1（“功能正常但看不清”的真因）。
+  //   于是这条断言反而**锁住了 bug**：改成正确令牌时它会变红。
+  //   （同类教训：docs/09 坑 11 —— 断言锁住了错的实现，看起来还像保护。）
+  //
+  //   现在只断言**从需求推出的不变量**：
+  //     · 用绝对不透明色（不得出现 /95、/80 这类透明度后缀，也不得用 rgba 背景）
+  //     · 必须走 legend 专用槽位（它才是与画布对照设计过的）
+  //     · 具体的对比度阈值由 test-kline-legend 的 F 段用**实测比值**验证。
   check(
-    '图例用不透明底色（bg-bg-secondary，无 /95）—— 半透明在浅色主题下会糊成一团',
-    legendSrc.includes('bg-bg-secondary') && !legendSrc.includes('bg-bg-secondary/95'),
+    '图例底色必须是**绝对不透明**（不得出现 /95 这类透明度后缀）',
+    !/bg-(?:legend-bg|bg-secondary|bg-tertiary)\/(?:\d{1,3})\b/.test(legendSrc) &&
+      !/(?:^|\s)bg-\w+\/\d{1,3}/.test(legendSrc),
+  )
+  check(
+    '图例用 legend 专用底色槽位（bg-legend-bg：按“浮在画布上”设计，非页面面板色）',
+    legendSrc.includes('bg-legend-bg'),
+  )
+  check(
+    '图例边框用 legend 专用槽位（border-legend-border，≥3:1 才能看出盒子边界）',
+    legendSrc.includes('border-legend-border'),
   )
 }
 

@@ -3590,3 +3590,101 @@ __KLINE_DEBUG__.on(); __KLINE_DEBUG__.report()
 `ResizeObserver`、canvas `getContext`、`document.defaultView`、`matchMedia().addListener`、
 `getClientRects`、`toggleAttribute`、`parentElement`、`document.elementFromPoint`、
 以及 `clientWidth/clientHeight`（组件正是读它建图的）。
+
+---
+
+## 四十二、K 线图例可见性：浮层的参照物选错了（2026-10-13，A225）
+
+> 上一条（P1-1）修好诊断后，玩家回报：
+> “**功能正常**（DOM 在、有 OHLC、事件也在、不是遮罩），但**肉眼看不清楚**”。
+
+### 一、诊断：三条根因，**都不是坐标/层级问题**
+
+用 WCAG 公式实算（不是眼估）：
+
+| 项 | 旧值 | 实测 | 问题 |
+|:--|:--|:--|:--|
+| 盒子底色 | `bg-bg-secondary` | vs 画布 **1.09:1**(深) / **1.06:1**(浅) | ❌ 盒子几乎不可见 |
+| 边框 | `border-border` | **1.55:1** / **1.45:1** | ❌ 撑不起边界 |
+| 标签 `开/高/低/收` | `text-text-disabled` | **2.09:1** / **2.85:1** | ❌ 远低于 AA 4.5 |
+| 字号 | `text-[11px]` | 11px | ❌ 偏小 |
+
+**根因一句话**：图例浮在 **canvas** 上，而 canvas 底色来自 `CHART_COLORS`
+（`#0d1117` / `#ffffff`），**不是**页面的 `--bg-primary`。
+旧实现拿「页面面板色」当浮层底 —— **参照物错了**（`docs/09` **S17**）。
+
+> 注意它为什么能活很久：`check:css` 是绿的（变量名没拼错！错的是**值**），
+> `build` 零警告，自动化断言（DOM 在/文本对/数值一致）全绿。
+> **能发现它的只有人眼**，所以修完之后必须把它**算成断言**。
+
+### 二、修法
+
+```css
+/* global.css —— 两套主题各一份，值为“浮在画布上”设计 */
+:root[data-theme='dark']  { --color-legend-bg:#1c2128; --color-legend-border:#6e7681; }
+:root[data-theme='light'] { --color-legend-bg:#f6f8fa; --color-legend-border:#6e7781; }
+```
+
+```html
+<!-- KLineHoverLegend.vue -->
+<div class="pointer-events-none absolute left-2 top-2 z-10 rounded-card
+            border border-legend-border bg-legend-bg
+            px-3 py-2 text-body shadow-mid">
+```
+
+| 改动 | 从 → 到 | 理由 |
+|:--|:--|:--|
+| 底色/边框 | 页面面板色 → **legend 专用槽位** | 参照物是 canvas |
+| 标签色 | `text-text-disabled` → `text-text-secondary` | 2.09:1 → **5.26:1** |
+| 字号 | `text-[11px]` → `text-body` | 11px → **14px**（设计系统令牌） |
+| 图层 | 无 → `z-10` | 不再依赖“DOM 里写在 canvas 后面” |
+| 布局 | 4×`flex-wrap` → **两列网格** | 原会不可预测折行（3 个一行、1 个掉行），数字对不齐 |
+
+**未改动**（刻意的）：`pointer-events-none`（否则卡住十字光标）、
+**固定在左上角而不跟随鼠标**（跟随会遮住光标与它要读的那根 K 线）。
+
+### 三、★ 验完了还差一步：把“看得见”变成**带反证的数字断言**
+
+`test-kline-legend` 新增 **F 段（30 项）**，从 **global.css + constants.ts 的真实值**算：
+
+| 断言 | 阈值 | 实测 |
+|:--|:--|:--|
+| 文字（时间/标签/涨/跌）vs 图例底 | ≥4.5 | 5.26 / 4.83 / 6.37（深）· 4.93 / 5.03 / 4.77（浅） |
+| 边框 vs **画布** | ≥3（WCAG 1.4.11） | **4.12 / 4.55** |
+| 图例底 vs 画布（填充差异） | 深 ≥1.15 ；浅 >1.0 | 1.17 / 1.06 |
+| 底色必须不透明 | 不得是 rgba/transparent | ✅ |
+| 字号 | ≥14px | 14 |
+| 无硬编码颜色 | 全走令牌 | ✅ |
+| 不遮挡顶部信息栏 | 结构（不在 `<header>` 内 + header 在最前） | ✅ |
+
+★★ **每条阈值都配一条“反证”**（F4~F8）：把**旧值**代进去，必须**不达标**：
+
+```
+旧深色底 #161b22 vs 画布 = 1.09:1  < 1.15  ✓
+旧标签   #484f58 vs 底   = 2.09:1  < 4.5   ✓
+旧边框   #30363d vs 画布 = 1.55:1  < 3     ✓
+```
+
+> 为什么非加不可：没有反证，就无法排除“这几个阈值只是碰巧都成立”
+> （= `docs/09` 坑 12 同源风险：**断言可能不可证伪**）。
+
+### 四、两条方法论产出（已写进 docs/09）
+
+1. **阈值必须分主题，而不是把门槛调低**。浅色画布是纯白，淡色底的填充差异
+   **物理上限就是 1.06**；强行调暗到 `#eaeef2` 会把绿字压到 **4.36:1**（不达标）。
+   两个要求互斥 → 选“保文字对比度，可见性交给边框”，**把上限写进注释**。
+2. **一条旧测试锁住了这个 bug**（附录 B 坑 11 同类）：
+   `test-kline-hover.ts` 曾断言 `legendSrc.includes('bg-bg-secondary')` ——
+   它只验了“底色不透明”，却把**具体令牌**当成正确性，
+   于是 **改对的时候它会变红**。已改为只断言从需求推出的不变量
+   （绝对不透明 + 走 legend 专用槽位）。
+
+### 五、依赖图（两层测试各管一段）
+
+```
+test-kline-hover     …… 纯函数决策 + SSR 渲染 + 源码接线（哪些细节不能改坏）
+test-kline-legend    …… 真实组件 + 真实 lightweight-charts + 真实 mousemove
+  A 接线 / B 端到端图例进 DOM / C 留白边界 / D 诊断四段 / E 遮挡探测
+  F ★ 可见性：颜色对比度 + 字号 + 图层 + 不遮顶层（含反证）
+```
+

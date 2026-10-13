@@ -463,6 +463,237 @@ async function main(): Promise<void> {
   }
 
   // =====================================================================
+  section('F 段 · ★ 可见性：颜色/字号/图层（彩排反馈“功能正常但看不清楚”）')
+  {
+    const { readFileSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const root = __PROJECT_ROOT__
+
+    // ---- 1. 读三个**真实真源**（不在这里抄一份色值）----
+    const cssRaw = readFileSync(join(root, 'src/assets/styles/global.css'), 'utf8')
+    const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '') // 剥掉注释（里面有大量示例色值）
+    const twRaw = readFileSync(join(root, 'tailwind.config.js'), 'utf8')
+    const consts = readFileSync(join(root, 'src/utils/constants.ts'), 'utf8')
+    const legendSrcRaw = readFileSync(
+      join(root, 'src/components/KLine/KLineHoverLegend.vue'),
+      'utf8',
+    )
+    // 组件源码同样要剥注释：注释里必然写着旧实现（bg-bg-secondary / text-disabled）
+    const legendSrc = legendSrcRaw
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((l) => l.replace(/^\s*\/\/.*$/, ''))
+      .join('\n')
+
+    /** 从 global.css 的一个主题块里取变量表 */
+    function themeVars(theme: 'dark' | 'light'): Record<string, string> {
+      const m = css.match(new RegExp(`:root\\[data-theme='${theme}'\\]\\s*\\{([\\s\\S]*?)\\n\\}`))
+      const body = m ? m[1] : ''
+      const out: Record<string, string> = {}
+      for (const hit of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
+        out[hit[1]] = hit[2].trim()
+      }
+      return out
+    }
+
+    /** 从 CHART_COLORS 里取画布底色（**这才是图例真正的参照物**） */
+    function canvasBg(theme: 'dark' | 'light'): string {
+      const block = consts.slice(consts.indexOf('export const CHART_COLORS'))
+      const m = block.match(new RegExp(`${theme}:\\s*\\{[\\s\\S]*?background:\\s*'(#[0-9A-Fa-f]{6})'`))
+      return m ? m[1] : ''
+    }
+
+    // ---- 2. WCAG 对比度（真实公式；不靠眼估）----
+    const srgb = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4))
+    const lum = (hexColor: string) => {
+      const h = hexColor.replace('#', '')
+      const [r, g, b] = [0, 2, 4].map((i) => srgb(parseInt(h.slice(i, i + 2), 16) / 255))
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    const contrast = (a: string, b: string) => {
+      const la = lum(a)
+      const lb = lum(b)
+      const [hi, lo] = la > lb ? [la, lb] : [lb, la]
+      return (hi + 0.05) / (lo + 0.05)
+    }
+    const r2 = (n: number) => `${n.toFixed(2)}:1`
+
+    const dark = themeVars('dark')
+    const light = themeVars('light')
+
+    check(
+      Boolean(dark['--color-legend-bg'] && dark['--color-legend-border']),
+      'F0a 深色主题定义了 --color-legend-bg / --color-legend-border',
+      `${dark['--color-legend-bg']} / ${dark['--color-legend-border']}`,
+    )
+    check(
+      Boolean(light['--color-legend-bg'] && light['--color-legend-border']),
+      'F0b 浅色主题定义了这两个令牌（两套主题都要有，否则另一套会退回透明）',
+      `${light['--color-legend-bg']} / ${light['--color-legend-border']}`,
+    )
+
+    // ---- 3. 对比度阈值（从真实令牌值算）----
+    //   参照物：图例底要跟**画布**比（不是跟页面底色比）
+    for (const theme of ['dark', 'light'] as const) {
+      const vars = theme === 'dark' ? dark : light
+      const canvas = canvasBg(theme)
+      const bg = vars['--color-legend-bg']
+      console.log(
+        `   [${theme}] 画布=${canvas}  图例底=${bg}  边框=${vars['--color-legend-border']}`,
+      )
+
+      // 3a 底色必须**不透明**（用户要求“断言图例有非透明背景”）
+      check(
+        /^#[0-9a-fA-F]{6}$/.test(bg),
+        `F0c [${theme}] 图例底必须是**不透明色值**（不是 rgba / transparent）`,
+        bg,
+      )
+
+      // 3b 盒子相对画布要有填充差异。
+      //
+      // ★★ 阈值**分主题**（不是偷懒的妥协，是物理约束）：
+      //   深色画布 #0d1117 → 一个比它亮一档的底色能轻松超 1.15；
+      //   浅色画布是 **#ffffff** → 任何「淡色底」最多只能到 ~1.06（白底不可能更白）。
+      //   强行把浅色底调暗到 ≥1.15（如 #eaeef2）会同时把**绿字压到 4.36:1**（不达 AA）——
+      //   两个要求互相冲突，所以选“保文字对比度、可见性交给边框”（见 3c）。
+      const fill = contrast(bg, canvas)
+      const fillMin = theme === 'dark' ? 1.15 : 1.0
+      check(
+        fill > fillMin,
+        `F1 [${theme}] 图例底 vs 画布 >${fillMin}（现在 ${r2(fill)}）` +
+          (theme === 'light' ? ' —— 浅色下仅表“与画布不同”，可见性靠 F2 的边框' : ''),
+      )
+
+      // 3c ★ 边框 ≥3:1（WCAG 1.4.11 非文字对比）—— 这才是“盒子看得见”的真正保证
+      const edge = contrast(vars['--color-legend-border'], canvas)
+      check(
+        edge >= 3,
+        `F2 ★ [${theme}] 图例边框 vs 画布 ≥3:1（现在 ${r2(edge)}）`,
+      )
+
+      // 3d 底色下的**每一个**文字色都要 ≥4.5:1
+      const texts: Array<[string, string]> = [
+        ['时间/标签 text-secondary', vars['--text-secondary']],
+        ['涨 color-up', vars['--color-up']],
+        ['跌 color-down', vars['--color-down']],
+      ]
+      for (const [name, color] of texts) {
+        const cr = contrast(color, bg)
+        check(cr >= 4.5, `F3 [${theme}] ${name} vs 图例底 ≥4.5:1（现在 ${r2(cr)}）`)
+      }
+    }
+
+    // ---- 4. ★ 反证：旧值必须**不达标**（证明上面的阈值不是恒真）----
+    //   ⚠️ 没有这一段，F1~F3 可能只是“碰巧都成立”（docs/09 坑 12 同源风险）
+    const oldDarkBg = dark['--bg-secondary'] // 旧实现用的就是它
+    const oldLightBg = light['--bg-secondary']
+    const oldDarkLabel = dark['--text-disabled'] // 旧标签色
+    const oldLightLabel = light['--text-disabled']
+    const oldDarkBorder = dark['--border']
+    const oldLightBorder = light['--border']
+
+    const nc1 = contrast(oldDarkBg, canvasBg('dark'))
+    check(
+      nc1 < 1.15,
+      `F4 反证：旧深色底 ${oldDarkBg} vs 画布 只有 ${r2(nc1)} → 低于填充阈值（旧 bug 可被 F1 拦住）`,
+    )
+    check(
+      contrast(oldDarkLabel, oldDarkBg) < 4.5,
+      `F5 反证：旧深色标签 ${oldDarkLabel} 只有 ${r2(contrast(oldDarkLabel, oldDarkBg))} → 低于 4.5（旧 bug 可被 F3 拦住）`,
+    )
+    check(
+      contrast(oldLightLabel, oldLightBg) < 4.5,
+      `F6 反证：旧浅色标签 ${oldLightLabel} 只有 ${r2(contrast(oldLightLabel, oldLightBg))} → 低于 4.5`,
+    )
+    check(
+      contrast(oldDarkBorder, canvasBg('dark')) < 3,
+      `F7 反证：旧深色边框 ${oldDarkBorder} 只有 ${r2(contrast(oldDarkBorder, canvasBg('dark')))} → 低于 3（旧 bug 可被 F2 拦住）`,
+    )
+    check(
+      contrast(oldLightBorder, canvasBg('light')) < 3,
+      `F8 反证：旧浅色边框 ${oldLightBorder} 只有 ${r2(contrast(oldLightBorder, canvasBg('light')))} → 低于 3`,
+    )
+
+    // ---- 5. 组件走令牌、不写死颜色 ----
+    const hexInSrc = legendSrc.match(/#[0-9a-fA-F]{3,8}\b/)
+    check(
+      hexInSrc === null,
+      'F9 组件（剥注释后）**没有硬编码颜色**（全走 CSS 令牌，才能随主题切换）',
+      hexInSrc ? `发现 ${hexInSrc[0]}` : '',
+    )
+    check(
+      legendSrc.includes('bg-legend-bg') && legendSrc.includes('border-legend-border'),
+      'F10 组件用的是 legend 专用令牌类（bg-legend-bg / border-legend-border）',
+    )
+    check(
+      !legendSrc.includes('bg-bg-secondary') && !legendSrc.includes('text-text-disabled'),
+      'F11 旧的误导性类已消失（bg-bg-secondary / text-text-disabled）',
+    )
+    check(
+      /['"]?legend-bg['"]?:\s*'var\(--color-legend-bg\)'/.test(twRaw) &&
+        /['"]?legend-border['"]?:\s*'var\(--color-legend-border\)'/.test(twRaw),
+      'F12 tailwind 里把这两个槽位映射到了 CSS 变量（否则类名不会被生成）',
+    )
+
+    // ---- 6. 字号 ≥14px（从 tailwind 的字号表解析，不写死 14）----
+    const bodySize = Number((twRaw.match(/body:\s*\['(\d+)px'/) ?? [])[1] ?? 0)
+    const mounted = await mountChart()
+    const canvases = canvasesOf(mounted.container)
+    hoverAtRatio(canvases, 0.45)
+    await nextFrames(3)
+    const legend = legendOf(mounted.container)
+    const cls = String(legend?.attributes?.class ?? legend?.className ?? '')
+    console.log(`   [图例 class] ${cls}`)
+
+    // 所有 `text-[Npx]` 都要 ≥14
+    const arbitrary = [...cls.matchAll(/text-\[(\d+)px\]/g)].map((m) => Number(m[1]))
+    const tooSmall = arbitrary.filter((n) => n < 14)
+    check(tooSmall.length === 0, 'F13 类里没有 <14px 的字号（现在 ' + (arbitrary.join(', ') || '无任意值') + '）')
+    check(
+      cls.includes('text-body') && bodySize >= 14,
+      `F14 字号用设计系统令牌 text-body = ${bodySize}px（≥14）`,
+    )
+    check(
+      legend !== null && /\bbg-legend-bg\b/.test(cls) && /\bborder-legend-border\b/.test(cls),
+      'F15 真实渲染出的图例节点上带着这两个类（不是只写在源码里）',
+    )
+
+    // ---- 7. 图层与位置（固定在左上角，不依赖 DOM 顺序）----
+    check(/\bz-\d+\b/.test(cls), 'F16 显式声明了 z-index（不再依赖“写在 canvas 后面”这个隐式事实）', cls.match(/\bz-\d+\b/)?.[0] ?? '')
+    check(
+      /\babsolute\b/.test(cls) && /\bleft-2\b/.test(cls) && /\btop-2\b/.test(cls),
+      'F17 定位为 absolute + 左上角内缩 8px（left-2/top-2）→ 不会贴边或出界',
+      cls.match(/\b(?:left|top)-\d+\b/g)?.join(' ') ?? '',
+    )
+
+    // ---- 8. 不遮挡顶部信息栏（结构性断言）----
+    //   ⚠️ 本测试桩没有布局引擎（getBoundingClientRect 回退到同一个默认矩形），
+    //      所以**不用坐标**做断言（那会恒真、成了不可证伪的假断言）。
+    //      改用结构：图例不是 <header> 的后代，且 <header> 在图表区**之前**。
+    let ancestor = legend?.parentNode ?? null
+    let insideHeader = false
+    while (ancestor) {
+      if (String(ancestor.tagName) === 'HEADER') insideHeader = true
+      ancestor = ancestor.parentNode
+    }
+    check(!insideHeader, 'F18 图例不在 <header>（顶部信息栏）里 → 不会遮住品种/价格那一行')
+
+    const rootEl: any = mounted.container.firstChild
+    const childTags: string[] = (rootEl?.childNodes ?? [])
+      .filter((n: any) => n.nodeType === 1)
+      .map((n: any) => String(n.tagName))
+    console.log(`   [结构] 顶层子元素顺序：${childTags.join(' → ')}`)
+    check(
+      childTags[0] === 'HEADER',
+      'F19 顶部信息栏是第一个子元素（图例在它下面的图表区里）',
+      childTags.join(' → '),
+    )
+
+    mounted.unmount()
+  }
+
+  // =====================================================================
   console.log()
   console.log('='.repeat(90))
   const failed = CHECKS.filter((x) => !x.ok)

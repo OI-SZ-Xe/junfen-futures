@@ -71,6 +71,16 @@ export default {
         'text-secondary': 'var(--text-secondary)',
         'text-disabled': 'var(--text-disabled)',
 
+        // 浮在**图表 canvas 上**的图例/浮层专用槽位（2026-10-13，docs/08 A225）。
+        //
+        // ★ 为什么不能复用 bg-secondary / border：它们是「页面面板」的色，
+        //   参照物是 --bg-primary；而 K 线画布的底色是 CHART_COLORS 里的
+        //   #0d1117 / #ffffff。实测复用后“盒子 vs 画布”只有 1.09:1 / 1.06:1
+        //   → 功能正常但肉眼看不出（真实 bug）。
+        //   单开槽位后：边框 vs 画布 4.12:1 / 4.55:1，底色下文字均 ≥4.5:1。
+        'legend-bg': 'var(--color-legend-bg)',
+        'legend-border': 'var(--color-legend-border)',
+
         // 涨红跌绿（中国市场习惯：红涨绿跌）
         //   深色: up #F85149 / down #3FB950
         //   浅色: up #CF222E / down #1A7F37
