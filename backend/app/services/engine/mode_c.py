@@ -55,7 +55,15 @@ class ModeCEngine(PriceEngine):
         """Mode C 不自动变化，只有导演改价才变（设计文档 7.5）。
 
         仍会递增 tick_index：广播任务需要 tick 号来做丢帧检测与心跳。
+
+        ★★ 【分数上限保护（2026-10-13）】唯一会变的是**分数**：
+          `self._apply_score_regression()` 会把超限的均分/总分温和拉回。
+          ⚠️ 它**不会**碰价格 —— Mode C 的价格完全由导演控制
+             （已拍板规则 A216：导演改价/插针只改价格、不改分数；反之亦然）。
+             因此导演可能看到“均分在回落，但价格没动”——这是**正确**的，
+             要同步价格请用「事件」（它会同时改分数与价格）。
         """
+        self._apply_score_regression()
         self.tick_index += 1
         return self.snapshot()
 
@@ -165,7 +173,7 @@ class ModeCEngine(PriceEngine):
         #   但分数要跟着导演给出的方向/幅度同步变化。
         #   ⚠️ **只对事件生效**：导演的 set_price / adjust_price / manual_pin
         #      属于“市场操作”，**不会**改分数 —— 见文件头说明。
-        self._apply_quantity_impact(impacts)
+        self._apply_quantity_impact(impacts, rng=self._score_rng)
 
         result = self._apply_impact(impacts, event_tag=event_type)
         self.last_event_type = event_type

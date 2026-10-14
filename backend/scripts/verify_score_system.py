@@ -62,6 +62,7 @@ try:
         SUBJECT_AVERAGES,
         get_all_symbols,
         get_initial,
+        get_max_score,
         get_sigma,
     )
 except ModuleNotFoundError as exc:  # pragma: no cover
@@ -274,17 +275,78 @@ def section_c() -> None:
     R.check("C5 事件只改受影响品种（其余价格、分数都不动）",
             after["ENG"] == before["ENG"] and engine.averages["ENG"] == SUBJECT_AVERAGES["ENG"])
 
-    # C6 班级事件：总分与价格同比例变
+    # C6 班级事件：总分与锚点价同比例跟随
+    #
+    # ★★ 2026-10-13 更新（分数上限保护，A237/A238）—— **旧断言被新规则推翻**：
+    #   Q2 定下「班级总分上限 = 初始值」，而三个班的初始总分**就是**上限，
+    #   因此**开局即在天花板上** → 任何正向考试都会触发「到顶强制回落」
+    #   （变成一个 -0.5%~-2% 的小幅下跌），旧断言里的 ratio_total ≈ 1.02
+    #   **再也不可能成立**。
+    #
+    #   这与 A33 撤销时那条 forbidden 断言是同一类事故：
+    #   旧裁定一倒，那条测试就从“保护”变成“拦路的”（本项目写下过这个教训）。
+    #   因此这里拆成两段：
+    #     ① 先离开天花板，再验证同比例跟随（保留原意）；
+    #     ② 另外**正面钉住**新行为（开局即顶 → 正向考试回落），
+    #        以免以后有人把它当 bug“修”回去。
     engine = ModeAEngine(seed=9)
+
+    # ---- ① 离开天花板后考试：测“同比例跟随”本身 ----
+    #   545 × 0.9 = 490.5，取 400（≈ 73%）确保不在软化区（否则涨幅会被衰减）
+    engine.class_totals["CLS5"] = Decimal("400")
     before_total = engine.class_totals["CLS5"]
     engine.trigger_event("final", ["CLS5"], magnitude=0.02)
     ratio_total = float(engine.class_totals["CLS5"] / before_total)
     anchor = engine.anchor_price("CLS5")
     R.check("C6 班级：总分变动 ±2%，锚点价同比例跟随",
-            abs(ratio_total - 1.02) < 1e-9 or abs(ratio_total - 0.98) < 1e-9)
-    R.check("C6 班级价格 = 初始价 × 新比例",
-            abs(anchor - Decimal("25") * Decimal(str(ratio_total))) < Decimal("0.0002"),
-            f"锚点 {anchor}")
+            abs(ratio_total - 1.02) < 1e-9 or abs(ratio_total - 0.98) < 1e-9,
+            f"实际 ratio={ratio_total}")
+    # 锚点价的分母是**初始**总分（545），不是“考试前的总分”，两者不是同一个量。
+    R.check("C6b ★ 锚点价 = 初始价 × (总分÷初始总分)",
+            abs(anchor - Decimal("25") * engine.class_totals["CLS5"] / Decimal("545")) < Decimal("0.0002"),
+            f"锚点 {anchor}，总分 {engine.class_totals['CLS5']}")
+
+    # ---- ② 正面钉住新行为（★ 2026-10-13 Q3 拍板后再次更新）----
+    #
+    #   Q3 把三个班的上限从「初始总分」改成 **630（= 8 科满分之和）**，
+    #   于是素养班开局 600 而上限 630 → **开局不再在天花板上**，
+    #   正向考试会让总分**上涨**（旧断言 C6d「必然回落」因此作废）。
+    #   这里改成两段：① 开局有空间 → 涨；② 推到 630 之后再考 → 回落。
+    fresh = ModeAEngine(seed=9)
+    R.eq("C6c ★ 素养班开局总分 = 600（初始值）",
+         fresh.class_totals["CLS1"], Decimal("600"))
+    R.eq("C6c2 ★★ 而班级上限是 630（Q3：8 科满分之和）",
+         get_max_score("CLS1"), Decimal("630"))
+    total_before = fresh.class_totals["CLS1"]
+    fresh.trigger_event("final", ["CLS1"], magnitude=0.02)
+    after_total = fresh.class_totals["CLS1"]
+    R.check("C6d ★★ 班级开局低于上限 → 正向考试**上涨**（不再“只降不升”）",
+            after_total > total_before,
+            f"{total_before} → {after_total}")
+    R.check("C6e ★ 涨幅被软化（600/630 = 95.2% 已在软化区，拿不到全额 +2%）",
+            Decimal("0") < after_total - total_before < Decimal("12"),
+            f"实际涨 {after_total - total_before}（全额应为 12）")
+
+    # ---- ③ 推到上限后再考 → 回落（“不是到顶就停”在班级上同样成立）----
+    fresh.class_totals["CLS1"] = Decimal("630")
+    before_top = fresh.class_totals["CLS1"]
+    fresh.trigger_event("final", ["CLS1"], magnitude=0.02)
+    after_top = fresh.class_totals["CLS1"]
+    R.check("C6f ★★ 班级到顶（630）后正向考试反而**回落**（A238）",
+            after_top < before_top,
+            f"{before_top} → {after_top}")
+    R.check("C6g 回落幅度很小（占上限 0.5%~2%，不会跳一大截）",
+            Decimal("0.004") <= (before_top - after_top) / Decimal("630") <= Decimal("0.021"),
+            f"实际回落 {before_top - after_top}")
+
+    # ---- ④ 平行班政治特化（Q3 补充）：政治变动要反映在平行班总分上 ----
+    pol_eng = ModeAEngine(seed=9)
+    R.eq("C6h ★ 平行班开局总分 = 545（政治特化在开局修正量为 0）",
+         pol_eng.quantity_of("CLS5"), Decimal("545"))
+    pol_eng.averages["POL"] = Decimal("46")   # 特化：min(46+4,50) = 50，比初始多 5
+    R.eq("C6i ★★ 政治涨到 46 → 平行班总分 550（+5）",
+         pol_eng.quantity_of("CLS5"), Decimal("550"))
+    R.eq("C6j ★ 素养班不受政治特化影响", pol_eng.quantity_of("CLS1"), Decimal("600"))
 
     # C7 Mode B / C 也维护分数
     b = ModeBEngine(seed=1)

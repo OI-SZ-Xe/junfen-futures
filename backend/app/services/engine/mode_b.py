@@ -123,6 +123,12 @@ class ModeBEngine(PriceEngine):
         """
         current_ms = now_ms()
 
+        # ---- 第 0 步：先收拾超限分数（回归力）----
+        #   ★ Mode B 的价格跟随导演的**目标路径**（不依赖分数），所以这里改变分数
+        #     不会直接影响本帧价格 —— 但分数会通过 tick 广播的 averages 字段
+        #     送到前端，也会在下次考试时作为新涨幅的起点，因此必须每 tick 维护。
+        self._apply_score_regression()
+
         for symbol in get_all_symbols():
             target = self._interpolate_target(symbol, current_ms)
             price = self.prices[symbol]
@@ -344,7 +350,7 @@ class ModeBEngine(PriceEngine):
         #   Mode B 的价格规则本轮不变（仍是“当前价 + 噪声 + 向目标路径回归”，
         #   导演设置的趋势优先），但分数必须同步阶跃 —— 否则频道里会出现
         #   “考试说数学均分跌 3%，界面上均分纹丝不动”（本需求要修的就是这个）。
-        self._apply_quantity_impact(impacts)
+        self._apply_quantity_impact(impacts, rng=self._rng)
 
         # 先平移路径，再施加冲击。
         # 顺序很重要：两者的乘数作用对象不同（路径 vs 当前价），

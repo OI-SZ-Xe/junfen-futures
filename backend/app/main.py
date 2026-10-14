@@ -109,6 +109,22 @@ async def _on_startup() -> None:
     else:
         mark_redis_available(reason="startup-probe")
 
+    # ---- 2.5 ★ 分数上限保护参数（2026-10-13）----
+    # 为什么放在这里（而不是模块导入时）：
+    #   · 参数来自 .env（由 pydantic 读入），必须等 settings 就绪；
+    #   · 放在启动流程里，越界参数会让**启动失败**（而不是静默用默认值跑起来）。
+    #   ★ 它只写四个模块级 Decimal，不碰数据库/Redis，因此放在探活之前。
+    try:
+        from app.services.score_config import apply_score_settings
+
+        apply_score_settings()
+    except Exception as exc:  # noqa: BLE001
+        # 参数写错属于部署错误：生产直接启动失败，避免“带着错误的上限静默运行”
+        logger.exception("分数上限参数注入失败: %s", exc)
+        if settings.is_production:
+            raise
+        logger.warning("开发环境继续运行（将使用代码内置的默认上限参数）")
+
     # ---- 3. 把 Redis 里的最新行情刷进内存镜像 ----
     # 不做这一步的话，进程启动后的一段时间内 get_current_price 会返回「初始价」，
     # 前端会看到价格先从初始值跳变到真实值。

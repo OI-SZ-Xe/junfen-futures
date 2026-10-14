@@ -42,6 +42,13 @@ __all__ = [
     "get_initial",
     "get_initial_average",
     "get_initial_class_total",
+    "get_max_score",
+    "get_max_price",
+    "CLASS_TOTAL_MAX",
+    "PARALLEL_POLITICS_CLASS",
+    "PARALLEL_POLITICS_BONUS",
+    "parallel_politics_score",
+    "parallel_politics_bonus_delta",
     "get_all_symbols",
     "get_name",
     "get_type",
@@ -59,15 +66,23 @@ __all__ = [
 # ===========================================================================
 SYMBOLS: Final[Dict[str, Dict[str, Any]]] = {
     # ---------------- 8 个科目（type=subject） ----------------
-    "CHN": {"name": "语文", "initial": Decimal("8.00"), "type": "subject", "sigma": Decimal("0.0005")},
-    "MAT": {"name": "数学", "initial": Decimal("8.10"), "type": "subject", "sigma": Decimal("0.0005")},
-    "ENG": {"name": "英语", "initial": Decimal("8.50"), "type": "subject", "sigma": Decimal("0.0005")},
-    "POL": {"name": "政治", "initial": Decimal("4.10"), "type": "subject", "sigma": Decimal("0.0005")},
-    "HIS": {"name": "历史", "initial": Decimal("5.35"), "type": "subject", "sigma": Decimal("0.0005")},
-    "PHY": {"name": "物理", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005")},
-    "CHE": {"name": "化学", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005")},
-    "PE":  {"name": "体育", "initial": Decimal("4.90"), "type": "subject", "sigma": Decimal("0.0001")},
+    # 【★★ 分数上限改造（2026-10-13）：新增 max_score = **满分】**
+    #   它是均分的**硬上限**（Q1：各科上限 = 满分），对应价格上限 = max_score ÷ 10。
+    #   ⚠️ 与 initial 区分开：initial 是**开局价**，max_score 是**天花板**。
+    #   取值一律走 get_max_score()，不要在外部直接读字典（那是 S8 的开头）。
+    "CHN": {"name": "语文", "initial": Decimal("8.00"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("120")},
+    "MAT": {"name": "数学", "initial": Decimal("8.10"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("100")},
+    "ENG": {"name": "英语", "initial": Decimal("8.50"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("100")},
+    "POL": {"name": "政治", "initial": Decimal("4.10"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("50")},
+    "HIS": {"name": "历史", "initial": Decimal("5.35"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
+    "PHY": {"name": "物理", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
+    "CHE": {"name": "化学", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
+    "PE":  {"name": "体育", "initial": Decimal("4.90"), "type": "subject", "sigma": Decimal("0.0001"), "max_score": Decimal("50")},
     # ---------------- 3 个班级（type=class） ----------------
+    # ⚠️ 班级**没有** max_score 字段 —— 它的上限是「初始平均总分」（Q2），
+    #   因此由 CLASS_TOTALS **派生**（见 get_max_score）。
+    #   ★ 为什么不在这里再写一份 600/545/430：同一个事实存两处就是 S8
+    #     （两套口径），改了一处另一处不变，而失败是静默的。
     "CLS1": {"name": "素养班", "initial": Decimal("50.00"), "type": "class", "sigma": Decimal("0.0002")},
     "CLS5": {"name": "平行班", "initial": Decimal("25.00"), "type": "class", "sigma": Decimal("0.0005")},
     "CLS8": {"name": "差班",   "initial": Decimal("10.00"), "type": "class", "sigma": Decimal("0.001")},
@@ -118,6 +133,81 @@ PRICE_DIVISOR: Final[Decimal] = Decimal("10")
 
 
 # ===========================================================================
+# 班级总分上限（Q3，2026-10-13 拍板：**三个班都是 630**）
+# ===========================================================================
+# 630 = 8 科满分之和 = 120+100+100+50+70+70+70+50。
+#
+# ★★ 为什么**推导**而不是写死 Decimal("630")：
+#   用户给的理由就是“8 科满分和”—— 那它是一条**规则**，不是常数。
+#   写死的话，将来改任何一科的满分（比如语文变 150），班级上限会静默地停在 630，
+#   而“8 科满分和”已经变成 660 —— 这正是 docs/09 S8「同一个量两套口径」。
+#   推导写法让上限自动跟随，并让“为什么是 630”在代码里自证。
+# ⚠️ 本值当前 = 630（脚本/测试有断言钉住）。
+CLASS_TOTAL_MAX: Final[Decimal] = sum(
+    (SYMBOLS[code]["max_score"] for code in SUBJECT_CODES), Decimal("0")
+)
+
+
+# ===========================================================================
+# 平行班的「政治特化」（Q3 补充，2026-10-13 拍板）
+# ===========================================================================
+# 平行班总分里，政治那一项不直接用政治均分，而用：
+#     平行班政治分 = min(政治均分 + 4, 50)
+# （50 = 政治满分，从 max_score 推导，不写死）
+#
+# ★ 为什么只给平行班：这是**班级特征**（平行班政治相对占优），素养/差班用原始均分。
+# ★ 封顶取政治满分的意义：加成不能把单科分数推过满分（否则“某科分 > 满分”这种荒谬数就会出现，
+#   而那正是本次上限保护要消除的东西）。
+
+#: 平行班在品种表里的代码（“平行班政治分”只作用于这个班）
+PARALLEL_POLITICS_CLASS: Final[str] = "CLS5"
+
+#: 平行班政治加成
+PARALLEL_POLITICS_BONUS: Final[Decimal] = Decimal("4")
+
+
+def parallel_politics_score(politics_average: Decimal) -> Decimal:
+    """**平行班**总分里“政治”那一项的取值：`min(政治均分 + 4, 政治满分)`。
+
+    已拍板的四条例子（测试里逐条钉住）：
+        政治 41 → 45     （41 + 4，未触顶）
+        政治 46 → 50     （46 + 4 = 50，恰好触顶）
+        政治 47 → 50     （封顶）
+        政治 50 → 50     （封顶）
+
+    ★ 本函数是**纯函数**（只依赖入参 + 品种表），因此可以被测试直接调用，
+      不依赖引擎实例 —— 这是“特化规则只有一处实现”的前提。
+    """
+    return min(politics_average + PARALLEL_POLITICS_BONUS, _politics_max_score())
+
+
+def _politics_max_score() -> Decimal:
+    """政治满分（从品种表推导，不写死 50）。"""
+    return SYMBOLS["POL"]["max_score"]
+
+
+def parallel_politics_bonus_delta(politics_average: Decimal) -> Decimal:
+    """平行班政治特化带来的**增量**（相对**初始**政治均分）。
+
+    ★★ 为什么要“相对初始”而不是直接用 `parallel_politics_score()`：
+      班级总分（`CLASS_TOTALS`）在本系统里是**独立状态**（初始 600/545/430），
+      **不是**「8 科均分加和」—— 两者对不上：初始 8 科均分之和只有 **499.5**。
+      （这一点很重要，容易误解；推导见交付说明。）
+      因此如果把 `min(政治+4,50)` 直接当作总分里的一项，就会把开局总分从 545 推到 504，
+      进而把平行班开局价从 25.00 推到 23.1 —— 而 A215 明确保证「开局价 = 初始价」。
+
+      用“相对初始”的增量就可以两全：
+        · **开局时增量为 0**（政治 = 41 → 45，减自身 → 0）→ 开局价仍精确等于 25.00；
+        · 政治**变动**时总分跟着动（这才是特化想要的效果）。
+
+    ⚠️ 这是本轮**唯一一处需要你确认的判断**（需求描述与代码模型不一致，
+       我选了“不改变开局状态”的那一侧）。详见交付说明第二节。
+    """
+    initial_politics = SUBJECT_AVERAGES["POL"]
+    return parallel_politics_score(politics_average) - parallel_politics_score(initial_politics)
+
+
+# ===========================================================================
 # 查询函数（设计文档 7.2 明确要求这三个）
 # ===========================================================================
 def get_sigma(symbol: str) -> Decimal:
@@ -159,6 +249,41 @@ def get_initial_class_total(symbol: str) -> Decimal:
     :raises KeyError: 品种不是班级
     """
     return CLASS_TOTALS[symbol]
+
+
+def get_max_score(symbol: str) -> Decimal:
+    """取品种的**分数上限**（均分 / 平均总分的天花板）。
+
+    Q1（已拍板）：**各科上限 = 满分**
+        语文 120 / 数学 100 / 英语 100 / 政治 50
+        历史 70 / 物理 70 / 化学 70 / 体育 50
+    Q3（2026-10-13 追加拍板）：**三个班的上限都是 630**
+        （= 8 科满分之和 = 120+100+100+50+70+70+70+50；由 `CLASS_TOTAL_MAX` 推导）
+
+    ★★ 班级为何用**共同上限**（而不再是“各班初始总分”）：
+      用户拍板 Q3 的理由是“8 科满分和”—— 那意味着总分是**可长到满分水平**的量，
+      因此三个班共用同一个天花板；各班差异体现在**初始值**（600/545/430）与涨幅速度上。
+      ⚠️ 副作用（已确认并写进文档）：改之前“班级开局即天花板、总分只能降”，
+         现在三个班开局都低于 630 → **总分可以涨了**。
+
+    ★ 班级为何仍是**推导**而不是另存常量：见 `CLASS_TOTAL_MAX` 的注释（S8）。
+
+    :raises KeyError: 品种代码不存在
+    """
+    meta = SYMBOLS[symbol]
+    if meta["type"] == "subject":
+        return meta["max_score"]
+    return CLASS_TOTAL_MAX
+
+
+def get_max_price(symbol: str) -> Decimal:
+    """取品种的**价格上限**（分数上限 ÷ 10）—— 供文档与测试引用。
+
+    ⚠️ 它只是「分数上限对应的价格」，**不是**价格引擎的封顶值：
+      锚定式下价格 = 锚点 × (1+噪声)，因此上限价附近还会有微小噪声溢出
+      （价格引擎自己的封顶是 MAX_PRICE，一个防御性的天文数字）。
+    """
+    return get_max_score(symbol) / PRICE_DIVISOR
 
 
 def get_all_average_symbols() -> List[str]:
@@ -208,12 +333,14 @@ def is_class(symbol: str) -> bool:
 def assert_symbol_table_consistent() -> None:
     """校验品种表自身的一致性，不一致就抛异常。
 
-    检查三件事：
+    检查四件事：
       1) 科目：**初始均分 ÷ 10 == initial_price**（改造前的措辞是
          「initial == 均分 ÷ 10」，两边等价；现在明确成“初始分数 → 初始价”
          这一方向，因为运行期的均分是**状态**，不再等于 initial × 10）
       2) 所有 initial > 0 且 sigma > 0，且初始均分/总分 > 0
       3) 科目 8 个、班级 3 个，合计 11 个品种
+      4) ★ 分数上限（max_score）齐全且合理：科目必须有 max_score，
+         且 max_score > 初始均分（否则开局就在天花板之上，一开服就要回落）
 
     什么时候跑：模块导入时自动执行一次（见文件末尾），
     以及在 tests/test_engine.py 里显式调用。
@@ -266,6 +393,55 @@ def assert_symbol_table_consistent() -> None:
         raise ValueError("SUBJECT_AVERAGES 与科目集合不一致")
     if set(CLASS_TOTALS) != set(CLASS_CODES):
         raise ValueError("CLASS_TOTALS 与班级集合不一致")
+
+    # 5) ★ 分数上限（Q1/Q2）—— 导入期就把“缺上限 / 上限不合理”报出来
+    #
+    #   为什么必须在导入期检查：上限是**保护性**参数，它缺失或颠倒时的表现是
+    #   “分数可以无限涨”（静默失效，没人会报错）。
+    for code in SUBJECT_CODES:
+        meta = SYMBOLS[code]
+        if "max_score" not in meta:
+            raise ValueError(f"{code} 缺少 max_score（Q1：各科上限 = 满分）")
+        if meta["max_score"] <= 0:
+            raise ValueError(f"{code} max_score 必须为正，实际 {meta['max_score']}")
+        # ⚠️ 这条断言很容易被误认为是多余的 —— 它防的是“把满分写成比初始分还小”
+        #    （例如语文写 80）：那样开局就在天花板上，**开服第一帧就要回落**，
+        #    而且现象是“分数莫名下跌”，很难联想到这里。
+        if meta["max_score"] <= SUBJECT_AVERAGES[code]:
+            raise ValueError(
+                f"{code} max_score({meta['max_score']}) 不得小于等于初始均分"
+                f"({SUBJECT_AVERAGES[code]})：否则开局即超限"
+            )
+    for code in CLASS_CODES:
+        # 班级上限 = 8 科满分之和（Q3），三班共用；不适用“开局即上限”那条。
+        # ⚠️ 但初始总分**不得大于**上限 —— 否则开局就在天花板之上，
+        #    服务一启动就要回落（与“语文满分写成 80”那类错误同源）。
+        limit = get_max_score(code)
+        if limit <= 0:
+            raise ValueError(f"{code} 的上限必须为正，实际 {limit}")
+        if CLASS_TOTALS[code] > limit:
+            raise ValueError(
+                f"{code} 初始总分({CLASS_TOTALS[code]}) 不得大于上限({limit})："
+                "否则开局即超限"
+            )
+
+    # 6) ★ 班级上限必须等于 8 科满分之和（Q3 拍板里的那个 630）
+    #   本断言是**自证**形式的：即使将来有人改了某一科满分，
+    #   它也会确保 CLASS_TOTAL_MAX 跟着变（而不是静默地停在旧值）。
+    expected_class_max = sum(
+        (SYMBOLS[code]["max_score"] for code in SUBJECT_CODES), Decimal("0")
+    )
+    if CLASS_TOTAL_MAX != expected_class_max:
+        raise ValueError(
+            f"班级上限({CLASS_TOTAL_MAX}) 应等于 8 科满分之和({expected_class_max})"
+        )
+
+    # 7) ★ 平行班政治特化：加成后不得超过政治满分（否则“单科分 > 满分”）
+    #   这里的“不超过”是由 min() 保证的，本断言防的是“加成写成负数 / 超过满分”这种改动。
+    if PARALLEL_POLITICS_BONUS < 0:
+        raise ValueError(f"平行班政治加成不得为负，实际 {PARALLEL_POLITICS_BONUS}")
+    if parallel_politics_score(_politics_max_score()) != _politics_max_score():
+        raise ValueError("平行班政治特化在政治满分处应恰好等于满分（封顶必须生效）")
 
 
 # 模块导入即自检：品种表写错 → 启动直接失败，不留隐性 bug

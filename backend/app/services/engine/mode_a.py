@@ -105,9 +105,16 @@ class ModeAEngine(PriceEngine):
     def tick(self) -> PriceMap:
         """推进一个 tick：把每个品种的价格重算为「当前锚点 × (1 + 噪声)」。
 
-        ★ 分数（均分/总分）在本方法中**完全不变** ——
+        ★ 分数（均分/总分）在本方法中**不因涨跌而变** ——
           这正是用户要的「平时：分数不动，价格围绕均分/10 波动」。
+          ⚠️ 唯一例外：**超限分数的回归力**（下面第 0 步）—— 它会改分数，
+             但只在“分数已经超过上限”时才会发生（存量脏数据 / 外部写入）。
         """
+        # ---- 第 0 步：先收拾超限分数，再算价格 ----
+        #   ★ 顺序很重要：锦点价 = 分数 ÷ 10，所以必须先分数、后价格，
+        #     否则本帧价格用的是旧分数，会出现“分数已回落但价格没跟上”的一帧。
+        self._apply_score_regression()
+
         for symbol in get_all_symbols():
             self.prices[symbol] = self.anchored_price(symbol)
 
@@ -163,7 +170,7 @@ class ModeAEngine(PriceEngine):
         # ---- 第 1 步：分数阶跃（均分/总分）----
         # ★ 先改分数、再锚价格：顺序反了的话，价格会先按旧分数跳一次，
         #   下一帧 tick 又按新分数拉回来 —— 玩家会看到“跳一下又弹回”。
-        self._apply_quantity_impact(multipliers)
+        self._apply_quantity_impact(multipliers, rng=self._rng)
 
         # ---- 第 2 步：价格跳到新锚点附近 ----
         for symbol in target_symbols:

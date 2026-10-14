@@ -17,20 +17,29 @@
 
 from __future__ import annotations
 
+import random
 import time
 from abc import ABC, abstractmethod
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
+from app.services.engine.score_limits import (
+    apply_positive_change,
+    apply_regression,
+    clamp_score,
+)
 from app.services.engine.symbols import (
     CLASS_CODES,
     CLASS_TOTALS,
+    PARALLEL_POLITICS_CLASS,
     PRICE_DIVISOR,
     SUBJECT_AVERAGES,
     SUBJECT_CODES,
     SYMBOLS,
     get_all_symbols,
     get_initial,
+    get_max_score,
+    parallel_politics_bonus_delta,
 )
 
 __all__ = [
@@ -180,6 +189,16 @@ class PriceEngine(ABC):
         # 供 news.generate_news 生成「利好/利空」方向的新闻。
         self.last_event_directions: Dict[str, int] = {}
 
+        # ★★ 分数上限保护用的随机源（用在「已到顶 → 强制小幅回落」的那一步：
+        #   回落幅度是 -上限×0.5% ~ -上限×2% 的随机值）。
+        #
+        #   ⚠️ 为什么另建一个，而不是复用子类的 self._rng：
+        #     `self._rng` 是 **Mode A/B 子类自己的**（它们需要 seed 可复现），
+        #     而基类不能假设子类有它（Mode C 就没有）。
+        #     但又必须让**可种子化的引擎保持可复现** —— 所以子类调用时会把自己的
+        #     `self._rng` 显式传进来（见 _apply_quantity_impact 的 rng 参数）。
+        self._score_rng: random.Random = random.Random()
+
     # -----------------------------------------------------------------------
     # 抽象接口
     # -----------------------------------------------------------------------
@@ -239,15 +258,56 @@ class PriceEngine(ABC):
     # ★ 分数（均分 / 总分）状态与锚点价
     # -----------------------------------------------------------------------
     def quantity_of(self, symbol: str) -> Decimal:
-        """取该品种的**当前分数**：科目 → 均分，班级 → 平均总分。
+        """取该品种的**当前分数**：科目 → 均分，班级 → 平均总分（含政治特化修正）。
 
         :raises KeyError: 品种不存在
         """
         if symbol in self.averages:
             return self.averages[symbol]
         if symbol in self.class_totals:
-            return self.class_totals[symbol]
+            return self.effective_class_total(symbol)
         raise KeyError(f"未知品种 {symbol!r}")
+
+    # -----------------------------------------------------------------------
+    # ★ 平行班政治特化（Q3 补充，2026-10-13 拍板）
+    # -----------------------------------------------------------------------
+    def class_total_adjustment(self, symbol: str) -> Decimal:
+        """该班级总分上需要额外的“特化修正量”（目前只有平行班非零）。
+
+        平行班的规则是：总分里的政治那一项用 `min(政治均分 + 4, 50)` 而不是政治均分。
+        本方法返回这个替换相对**初始**政治均分的增量：
+
+        ★★ 为什么要“相对初始”——这是本轮的**关键取舍**（详见交付说明）：
+          需求里写的是“平行班总分 = 8 科分数加和，其中政治换成 min(政治+4,50)”，
+          但**代码里班级总分不是加和**：`CLASS_TOTALS` 初始是 600/545/430，
+          而 8 科初始均分之和只有 **499.5** —— 两者对不上。
+          若按字面把它当加和，平行班开局总分就会从 545 变成 504，
+          进而把开局价从 25.00 变成 23.1（破坏了 A215 “开局价 = 初始价”）。
+          用“相对初始”的增量则可以两全：**开局为 0（开局价不变）**，政治一变动总分就跟着变。
+        """
+        if symbol != PARALLEL_POLITICS_CLASS:
+            return Decimal("0")
+        politics = self.averages.get("POL")
+        if politics is None:  # pragma: no cover - 品种表固定含 POL
+            return Decimal("0")
+        return parallel_politics_bonus_delta(politics)
+
+    def effective_class_total(self, symbol: str) -> Decimal:
+        """班级**对外可见**的总分 = 基础状态 + 政治特化修正，并硬封顶在上限内。
+
+        ★ 为什么要硬封顶：修正量最大 +5（政治 41→46 及以上），
+          若基础状态已接近 630，加上修正就会把“总分”顶到 630 以上
+          （而“分数不超过上限”是本次上限保护的不变量）。
+          因此这里 `clamp_score` 一次，保证对外值恒在 [MIN_SCORE, 630]。
+          副作用：接近上限时政治加成会被“吸收”（总分不再变高）—— 可接受且可解释。
+
+        :raises KeyError: 品种不是班级
+        """
+        base = self.class_totals[symbol]
+        adjustment = self.class_total_adjustment(symbol)
+        if adjustment == 0:
+            return base
+        return clamp_score(base + adjustment, get_max_score(symbol))
 
     def anchor_price(self, symbol: str) -> Decimal:
         """该品种在当前分数下的**锚点价**（价格围绕它在噪声范围内波动）。
@@ -267,16 +327,27 @@ class PriceEngine(ABC):
         if symbol in self.averages:
             return quantize_price(self.averages[symbol] / PRICE_DIVISOR)
         if symbol in self.class_totals:
-            # 初始总分由导入期自检保证 > 0，不会除零
+            # 初始总分由导入期自检保证 > 0，不会除零。
+            # ★ 分子用 effective_class_total：平行班的“政治特化”要能体现在价格上。
+            # ★ 分母保持**初始**总分（A215）：因此开局（修正量 = 0）时价格精确等于初始价。
             return quantize_price(
-                get_initial(symbol) * self.class_totals[symbol] / CLASS_TOTALS[symbol]
+                get_initial(symbol)
+                * self.effective_class_total(symbol)
+                / CLASS_TOTALS[symbol]
             )
         raise KeyError(f"未知品种 {symbol!r}")
 
-    def _apply_quantity_impact(self, multipliers: Mapping[str, Decimal]) -> Dict[str, Decimal]:
+    def _apply_quantity_impact(
+        self,
+        multipliers: Mapping[str, Decimal],
+        *,
+        rng: Optional[random.Random] = None,
+    ) -> Dict[str, Decimal]:
         """把「分数乘数」作用到均分/总分上（考试事件调用）。
 
         :param multipliers: 品种代码 → 乘数（1.03 = 分数涨 3%，0.97 = 跌 3%）
+        :param rng:         上限回落用的随机源；None = 用基类的 _score_rng。
+                            Mode A/B 应传各自的 `self._rng`，这样 seed 依然可复现。
         :return: 实际改动了的 {品种: 新分数}
 
         ★★ 为什么分数与价格用**同一个乘数**（同向，Q2 已拍板）：
@@ -288,7 +359,20 @@ class PriceEngine(ABC):
         ★ 量化到 4 位小数（与价格同精度）：
           分数会经历多次考试的连乘，不量化的话小数尾巴会累积
           （81 × 1.03 × 0.98 × …），日志与界面会出现 83.43000000000001 这种数。
+
+        ★★ 【分数上限保护（2026-10-13）】三段处理，顺序不可颠倒：
+          ① **涨**：先过 `apply_positive_change`（弹性天花板：90% 起衰减；
+             已到顶则变成小幅回落）—— 它返回的是**实际 delta**，可能为负；
+          ② **跌**：不限制（0 分是合法的“全班交白卷”，下侧只由 MIN_SCORE 兜底）；
+          ③ **硬封顶**：最后过一遍 `clamp_score`，保证“分数永远在 [0, 上限]”。
+
+        ⚠️ ③ 会把“考试造成的瞬时超限”直接夹到上限。代价是：`apply_regression`
+        （每 tick 拉回超限部分）在**考试路径上不可达**，它只能作用于
+        `load_quantities` 载入的存量超限值。这是刻意权衡 ——
+        “永远不超限”比“可以瞬时冲顶再慢慢回落”更好解释，
+        而且存量数据本来就靠一次性数据修正脚本处理（Q4 方案 B）。
         """
+        score_rng = rng if rng is not None else self._score_rng
         changed: Dict[str, Decimal] = {}
         for symbol, multiplier in multipliers.items():
             target = self.averages if symbol in self.averages else (
@@ -296,22 +380,89 @@ class PriceEngine(ABC):
             )
             if target is None:
                 continue
-            new_value = quantize_price(target[symbol] * multiplier)
-            # 分数不得非正：事件幅度上限 10%（黑天鹅），正常不会触及；
-            # 导演手输超大负值时兜底，避免出现“负分”。
-            if new_value <= 0:
-                new_value = quantize_price(Decimal("0.0001"))
+
+            # ★★ 关于平行班的“政治特化修正”为何**不**参与这里的运算（本轮修过一个真缺陷）：
+            #   第一版我把它加进来（按“对外总分”算涨幅、写完再减回去），结果当分数
+            #   被大幅下跌压到下限时，写回变成 `MIN_SCORE - 5 = -4.9999` → **总分出现负数**
+            #   （F2 当场变红）。
+            #   而且它在另一个方向也不安全：修正量为负时，反推回去的 state 会超过上限。
+            #   → 改成把修正量**只放在读侧**（effective_class_total）：
+            #     · 内部状态永远是 `[MIN_SCORE, 上限]` 内的干净值（不变量好证）；
+            #     · 对外值 = `clamp(state + 修正, 上限)`，也不会超上限；
+            #     · 代价：涨幅比例按**基础状态**而非“含修正的对总值”算。
+            #       修正量最大 5 分、相对 545 只有 0.9%，对软化/上限的判定无实质影响。
+            old_value = target[symbol]
+            max_score = get_max_score(symbol)
+            new_value = quantize_price(old_value * multiplier)
+            delta = new_value - old_value
+
+            # ---- ①/② 涨时软化（跌时不限制）----
+            #   ★ 只对 delta > 0 调 apply_positive_change：
+            #     它的语义就是“把**正向**涨幅软化”，下跌传进去没有意义。
+            #   ★ 传 symbol：体育（PE）在那里有特判（Q4：不软化）。
+            if delta > 0:
+                delta = apply_positive_change(
+                    old_value, max_score, delta, symbol=symbol, rng=score_rng
+                )
+            new_value = quantize_price(old_value + delta)
+
+            # ---- ③ 硬封顶（不变量：分数 ∈ [MIN_SCORE, 上限]）----
+            new_value = clamp_score(new_value, max_score)
+
             target[symbol] = new_value
             changed[symbol] = new_value
         return changed
+
+    def _apply_score_regression(self) -> Dict[str, Decimal]:
+        """对**超过上限**的分数施加回归力（每 tick 调用一次）。
+
+        :return: 实际被拉回了的 {品种: 新分数}（空字典 = 本 tick 没人超限）
+
+        ★★ 为什么需要有它（否则存量数据会“卡在天上”）：
+          Q4 方案 B 是用脚本一次性 clamp 历史数据；但如果脚本没跑（或跑了之后又被
+          别人的旧快照覆盖），超限分数就会一直停在那里 ——
+          而它会导致“均分 54.4 / 满分 50”这种界面，且**价格也跟着超上限**。
+          本方法让引擎自己慢慢治好：每个 tick 拉回超限部分的 5%。
+
+        ★ 为什么要“温和”而不是直接夹到上限：
+          超限分数对应超限价格，而玩家可能持有该品种的仓位。
+          一瞬间夹到上限 = 价格瞬间跳变 = 持仓浮盈亏瞬间变一大截（可能直接被强平）。
+          温和拉回把这笔冲击摊到 ~14 个 tick（约 7 秒），玩家能看见它在动。
+
+        ★ 三个模式都调它：
+          分数是三种模式**共有**的状态（科目均分/班级总分），
+          与“价格由谁决定”无关。
+          ⚠️ 唯一差异：Mode C 的价格是导演手动的，因此分数的回落
+             **不会**带动价格 —— 这是已拍板规则（A216：Mode C 改价不改分数），
+             不要在 Mode C 里“顺手”把价格拉回锦点。
+        """
+        pulled: Dict[str, Decimal] = {}
+        for score_map in (self.averages, self.class_totals):
+            for symbol, value in score_map.items():
+                max_score = get_max_score(symbol)
+                # ★ 班级的回归用**基础状态**与上限比较（不把政治修正算进去）：
+                #   修正量最大 +5 且已被 effective_class_total 封顶，
+                #   若把修正算进回归，会出现“政治一变就把总分往下拉”的奇怪耦合。
+                if value <= max_score:
+                    continue
+                new_value = apply_regression(value, max_score)
+                if new_value != value:
+                    score_map[symbol] = new_value
+                    pulled[symbol] = new_value
+        return pulled
 
     def snapshot_averages(self) -> Dict[str, Decimal]:
         """当前 8 科均分的快照（浅拷贝，防止外部改写引擎状态）。"""
         return dict(self.averages)
 
     def snapshot_class_totals(self) -> Dict[str, Decimal]:
-        """当前 3 班平均总分的快照。"""
-        return dict(self.class_totals)
+        """当前 3 班平均总分的快照（**含平行班政治特化**，与对外口径一致）。
+
+        ★ 返回对外值（而不是内部基础状态）的原因：接口与 WS 都读这里，
+          若这里返回基础状态、而 `anchor_price` 用对外值，就会出现
+          “总分显示 545、但价格按 550 算”这类两套口径（S8）。
+        """
+        return {code: self.effective_class_total(code) for code in self.class_totals}
 
     def snapshot_quantities(self) -> Dict[str, Decimal]:
         """全部 11 个品种的当前分数（科目均分 + 班级总分）—— 供广播/接口。
@@ -322,7 +473,7 @@ class PriceEngine(ABC):
           前端就得记得两个都读，漏一个又是“数据在写、只缺出口”。
         """
         merged: Dict[str, Decimal] = dict(self.averages)
-        merged.update(self.class_totals)
+        merged.update(self.snapshot_class_totals())
         return merged
 
     def snapshot_quantities_as_float(self) -> Dict[str, float]:
@@ -338,6 +489,14 @@ class PriceEngine(ABC):
 
         · 只接受已知品种，未知代码忽略（防止脏数据污染引擎）
         · 非正值忽略（宁可用初始值，也不能让分数变成 0 或负数）
+
+        ★★ 【分数上限保护（2026-10-13）：这里**不**对超限值硬夹紧，这是刻意的】
+          它保留“载入一个超限值”的能力，而那正是 `_apply_score_regression()`
+          的**可达路径**：存量超限数据会在接下来的每个 tick 被温和拉回，
+          而不是一闪而过的“跳变”（Q4 方案 B 的温和版）。
+          若这里也夹紧，回归力就彻底没有输入，会退化成死代码。
+          ⚠️ 代价：刚重启的短暂时间内，界面可能仍显示超限分数（然后逐 tick 回落）。
+             要**立即**修正存量数据，请跑 `scripts/clamp_scores.py`（Q4 方案 B）。
         """
         for source, target in ((averages, self.averages), (class_totals, self.class_totals)):
             if not source:
