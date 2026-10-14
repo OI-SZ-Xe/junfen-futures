@@ -4063,4 +4063,152 @@ services/score_config.py     桥接层：读 settings → configure_score_limits
 非法参数（回归率 0 或 > 1 等）**直接报错**：宁可启动失败，也不要静默用错参数。
 
 
+---
 
+## 四十六、行情熔断：单品种波动过大暂停开仓（2026-10-14，A251~A259）
+
+> 熔断 = 某品种**滚动 5 分钟内涨跌幅 ≥ 15%** → 暂停该品种**新开仓** 300 秒。
+> ★ 不救已开的仓（该爆还得爆），也不停行情（价格照跳）。
+
+### 一、★ 命名：与 `core/circuit.py` 严格区分
+
+| 模块 | 含义 | 保护谁 |
+|:--|:--|:--|
+| `core/circuit.py` | **依赖熔断**：DB / Redis 连不上时快速失败 | 服务进程（tick 不被拖死） |
+| `app/services/market_circuit.py` | **行情熔断**：品种波动过大暂停开仓 | 玩家（给冲动加仓一个冷静期） |
+
+两者触发条件、作用范围、解除方式完全不同，因此新模块**刻意不叫 circuit.py**。
+
+### 二、★★ 锁是按「行情域」的（不是按品种）
+
+本系统有**两套独立行情空间**：Mode A 全局一份、每个 Mode B/C 频道各一份。
+所以历史与锁都按 scope 分（`global` / `ch:{id}`）：
+
+| 项 | Redis 键 |
+|:--|:--|
+| 历史 | `jf:market:price_history:{scope}`（Hash） |
+| 锁 | `jf:market:circuit_locks:{scope}`（Hash） |
+
+★ 需求给的键名是 `jf:market:price_history:{symbol}`（无 scope）——**有意偏离**：
+不按域存的话，**频道 3 的一次 −20% 插针会把 Mode A 与其余所有频道一起熔断**，
+而且极难排查（“我没动过这个科目，怎么也被锁了”）。
+
+### 三、前端两条通道（**都必需**）
+
+| 通道 | 内容 | 为什么 |
+|:--|:--|:--|
+| `tick.locked` / `snapshot.locked` | `{品种: 剩余秒数}`，**每帧**都带 | 刷新/重连靠它对齐状态；倒计时每 500ms 自我纠正（不依赖本地长计时） |
+| `circuit_breaker` 消息 | 触发 `{symbol,pct,locked_until,duration_s,direction,scope}`；解除 `{symbol,released:true,reason,scope}` | **立即**生效（按钮马上变灰/解禁） |
+
+★ `circuit_breaker` **不在** `DROPPABLE_TYPES`：
+丢一帧 tick 只晚 500ms（下一帧还有 `locked`），丢解除通知会**多禁用 5 分钟**。
+
+### 四、★★ `locked` 的三态语义（最容易写错的地方）
+
+```ts
+if (locked) { ... }   // 只在字段**存在**时整体替换 + 删除缺失键
+```
+
+| 值 | 含义 | 前端该怎么做 |
+|:--|:--|:--|
+| `undefined` / `null` | **旧后端**不下发该字段 | **保留**本地值（不许清） |
+| `{}` | 服务端明确说“当前无锁定” | **清空**本地锁定集合（这就是“解锁”） |
+| `{MAT: 245}` | 这些品种被锁着 | 应用它们，**其余键删掉** |
+
+★ 与 `averages` 的差别：`averages` 是“已知的分数”（只增不减），
+而 `locked` 描述的是“**当前**哪些被锁着”（**完整状态**，必须能减）。
+只增不减的话，解锁后那个品种会永远显示倒计时。
+
+### 五、★ 倒计时存「绝对解锁时刻」而不是「剩余秒数」
+
+`marketStore.lockUntil[symbol] = 解锁时刻(ms)`，显示值由 `解锁时刻 − Date.now()` **现算**。
+
+为什么：若存“剩余秒数”并在本地递减，页面切到后台时浏览器会**节流定时器** →
+本地递减落后于真实时间 → 出现“显示还剩 3 分钟，但按钮已经能点了”这种自相矛盾。
+存绝对时刻不需要任何定时器，也就不会漂。
+
+★ 响应式刷新靠 `lockTick`（每帧 +1）—— 因为 `Date.now()` 不是响应式的，
+不把它纳入依赖，computed 不会重算。
+
+### 六、UI 四处（**共用同一个函数**）
+
+| 位置 | 表现 |
+|:--|:--|
+| `MarketList.vue` | 该行加黄色「⚡ 熔断中 4:32」徽标（`data-locked-code` 锚点） |
+| `KLineChart.vue` | 顶部黄色横幅（`data-testid="kline-circuit-banner"`）——**独占一行，不做浮层**（浮层会挡 K 线/十字光标） |
+| `OrderPanel.vue` | 买入/卖出 `disabled` + 提示「熔断中，剩余 X:XX（可平仓，不可开仓）」 |
+| `MobileOrderPanel.vue` | **同上** —— 只在桌面禁用的话，手机端会变成“点了没反应” |
+
+四处一律调 `marketStore.lockSecondsLeft()` / `lockCountdownText()`：
+各自写一遍一定会出现“同一秒显示 4:32 与 4:33”（docs/09 S8）。
+
+### 七、★ 新闻来源 `exchange` 必须两端同时改
+
+后端 `circuit_notify.CIRCUIT_NEWS_SOURCE = 'exchange'`；
+前端 `ChannelNews.vue` 的 `sourceLabel` 加了 `case 'exchange': return '交易所'`。
+⚠️ 那个 switch 的 `default` 会**原样显示**未知 source —— 后端加了来源而前端没加，
+界面上就会出现英文 `exchange`。
+
+### 八、前端测试
+
+`npm run test:market-circuit`（`test-market-circuit.ts`，57 项）：
+`locked` 三态、倒计时随本地时钟推进、行情列表徽标、下单面板禁用/恢复、
+`circuit_breaker` 事件立即生效、以及源码接线。
+★ 它同时被注入验证覆盖 11 条（改坏产品代码必须变红）。
+
+
+---
+
+## 四十七、测试 runner 的临时目录自清理（2026-10-14）
+
+### 问题
+
+每个 `scripts/run-test-*.mjs` 都会在 `os.tmpdir()` 下 `mkdtempSync` 一个目录放
+esbuild 产物（约 4~5 MB），**以前从不删除**。一次 `verify:all` 就是 19 个目录，
+日积月累 —— 2026-10-14 实测：一次性删掉 **536 个**历史目录、释放 **1.48 GB**，
+当时磁盘已经 **0 字节可用**（`ENOSPC`，连写一个证据文件都失败）。
+
+### 约定（已强制）
+
+凡调用 `mkdtempSync(` 的脚本，**必须**：
+
+```js
+function cleanupOutDir() {
+  try {
+    rmSync(outDir, { recursive: true, force: true })
+  } catch {
+    // 忽略：清理失败不影响结果
+  }
+}
+process.on('exit', cleanupOutDir)
+for (const _sig of ['SIGINT', 'SIGTERM']) {
+  process.on(_sig, () => { cleanupOutDir(); process.exit(1) })
+}
+```
+
+### ★★ 两个必须知道的点
+
+1. **必须是 `process.on('exit')`，不能写在 `await import()` 后面。**
+   测试脚本末尾会调 `process.exit(0)` —— 它会**当场终结进程**，
+   import 之后的代码**永远不会执行**（第一版就这么写，实测**没生效**）。
+   而 `process.exit()` **会触发** `exit` 处理器，所以两者可以共存。
+
+2. **实测覆盖**（五种退出方式）：
+   | 退出方式 | 是否清理 |
+   |:--|:--|
+   | `process.exit(0)` / `exit(1)` | ✅ |
+   | 未捕获异常（`throw`） | ✅ |
+   | Ctrl+C（SIGINT） | ✅ |
+   | `process.kill(pid,'SIGTERM')`（Windows） | ⚠️ 不清理 —— Node 文档：SIGTERM 在 Windows 不受支持，会直接终止进程。**平台限制**，Linux/macOS/CI 上有效 |
+
+### 守卫
+
+`npm run check:runner-cleanup`（已串进 `npm run build` 与 `verify:all`）。
+它要求：凡调用了 `mkdtempSync(` 的脚本，必须**真的调用** `rmSync(` 且注册
+`process.on('exit', ...)`。
+
+⚠️ 该守卫第一版**是无效的**（写成“源码里有没有 `rmSync` 这个词”），
+两条反证都显示它**仍然绿**：① 把 `rmSync(outDir,...)` 换成 `void outDir` 它不管（因为 import 行里还有 `rmSync`）；
+② 删掉钩子、只留一句注释提到它，它也不管（判据跑在**未剥注释**的源码上）。
+已改为「要求**调用括号** + 跑在**剥掉注释后**的源码上」。详见 `docs/09` 坑 20 ——
+**一个永远绿的检查器比没有检查器更糟**。

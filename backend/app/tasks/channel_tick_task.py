@@ -27,9 +27,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
-from app.services import channel_engine
+from app.services import channel_engine, circuit_notify, market_circuit
 from app.services.engine import now_ms
 
 logger = logging.getLogger(__name__)
@@ -47,12 +47,15 @@ class ChannelTickStats:
 
     channels: int = 0                                   # 推进的频道数
     delivered: int = 0                                  # 累计投递的连接数
+    # ★ 本 tick 新触发熔断的 (频道ID, 品种)；频道ID 为 None 表示全局
+    circuit_triggered: List[Tuple[int, str]] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "channels": self.channels,
             "delivered": self.delivered,
+            "circuit_triggered": [f"{cid}:{symbol}" for cid, symbol in self.circuit_triggered],
             "errors": list(self.errors),
         }
 
@@ -79,8 +82,44 @@ async def run_channel_tick() -> ChannelTickStats:
     if not produced:
         return stats
 
-    # ---- 2. 逐个广播 ----
     ts = now_ms()
+
+    # ---- 1.5 行情熔断（频道作用域）----
+    # ★★ 为什么必须按频道各算一份（而不是共用全局的）：
+    #   Mode B/C 是**每个频道一条独立行情**（见 services/channel_engine 文件头）。
+    #   同一时刻频道 3 可能正在被导演插针 -20%，而 Mode A 平静无事 ——
+    #   两者必须各自独立熔断（这是 Q3「频道模式也生效」的真正含义）。
+    #
+    # ★ 惰性恢复：频道引擎是按需创建的（ensure_engine），启动时注册表是空的，
+    #   所以恢复只能在这里做 —— 每进程每频道只试一次（load_scopes_from_redis 自带记忆）。
+    scopes = [market_circuit.scope_of(channel_id) for channel_id in produced]
+    try:
+        await market_circuit.load_scopes_from_redis(scopes)
+    except Exception as exc:  # noqa: BLE001 - 恢复失败只影响窗口完整性
+        logger.warning("频道熔断状态恢复失败（将从空窗口开始）：%s", exc)
+
+    for channel_id, prices in produced.items():
+        # ★ 逐个频道 try/except（与下面的广播循环同一原则）：
+        #   一个频道的熔断逻辑出错不该让其它频道的熔断也停摆。
+        try:
+            scope = market_circuit.scope_of(channel_id)
+            triggered = market_circuit.observe(scope, prices, now=ts)
+            if triggered:
+                stats.circuit_triggered.extend((channel_id, event.symbol) for event in triggered)
+                await circuit_notify.publish_triggers(
+                    triggered, lock_s=market_circuit.current_params().lock_s
+                )
+        except Exception as exc:  # noqa: BLE001
+            stats.errors.append(f"circuit channel {channel_id}: {type(exc).__name__}: {exc}")
+            logger.exception("频道 %s 熔断检查失败（行情不受影响）: %s", channel_id, exc)
+
+    # 一次性把本批频道的历史/锁落 Redis（带限频，不可用时静默跳过）
+    try:
+        await market_circuit.persist_scopes(scopes, now=ts)
+    except Exception as exc:  # noqa: BLE001 - 持久化失败不影响熔断本身
+        logger.debug("频道熔断状态持久化失败（忽略）：%s", exc)
+
+    # ---- 2. 逐个广播 ----
     for channel_id, prices in produced.items():
         try:
             delivered = await channel_engine.broadcast_prices(channel_id, prices, event_tag=None)

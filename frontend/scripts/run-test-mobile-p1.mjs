@@ -20,7 +20,7 @@
 import { build } from 'esbuild'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -61,6 +61,40 @@ function vuePlugin() {
 
 const outDir = mkdtempSync(join(tmpdir(), 'mobile-p1-test-'))
 const outFile = join(outDir, 'bundle.mjs')
+
+// ★★ 临时目录自清理（2026-10-14 统一补上，见 docs/08 A253 补记二）
+//
+// 为什么必须注册到 process.on('exit')：
+//   测试脚本末尾会调 process.exit(0) —— 它会**当场终结进程**，
+//   写在 await import(...) 之后的清理代码根本执行不到（第一版就这么写，没生效）。
+//   而 process.exit() **会触发** exit 处理器，所以两者可以共存。
+//
+// 实测覆盖（2026-10-14，五种退出方式）：
+//   · process.exit(0) / process.exit(1)   → ✅ 清理（exit 处理器）
+//   · 未捕获异常（throw）                 → ✅ 清理（exit 处理器）
+//   · Ctrl+C（SIGINT）                    → ✅ 清理（下面的处理器）
+//   ⚠️ Windows 上 process.kill(pid,'SIGTERM') 会**直接终止进程、不跑处理器**
+//      （Node 文档：SIGTERM 在 Windows 不受支持）。这是平台限制，不是代码缺陷；
+//      下面的 SIGTERM 处理器在 Linux/macOS 与 CI 上是有效的。
+//
+// 为什么需要：每个 runner 都在 os.tmpdir() 下 mkdtemp 一个目录（约 4~5 MB）
+//   而从不清理；日积月累把磁盘写满
+//   （2026-10-14 真实发生：一次性删掉 536 个历史目录、释放 1.48 GB）。
+//   清理失败绝不影响测试结论（退出码已由测试脚本决定）。
+function cleanupOutDir() {
+  try {
+    rmSync(outDir, { recursive: true, force: true })
+  } catch {
+    // 忽略：清理失败不影响结果
+  }
+}
+process.on('exit', cleanupOutDir)
+for (const _sig of ['SIGINT', 'SIGTERM']) {
+  process.on(_sig, () => {
+    cleanupOutDir()
+    process.exit(1)
+  })
+}
 
 await build({
   entryPoints: [join(here, 'test-mobile-p1.ts')],

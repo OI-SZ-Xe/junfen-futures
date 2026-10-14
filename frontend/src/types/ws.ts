@@ -35,6 +35,8 @@ export type WsMessageType =
   | 'trade_result' //    交易结果    {success, order_id, message}
   | 'achievement' //     成就解锁    {code, name, description}
   | 'price_set' //       导演改价    {symbol, price}
+  // ---- 行情熔断（2026-10-13，后端 2026-10-13 新增）----
+  | 'circuit_breaker' // 熔断状态变更 {symbol, locked_until, ...} / 解除 {symbol, released:true}
   // ---- 后端补充的系统消息 ----
   | 'connected' //       连接就绪
   | 'snapshot' //        首屏行情快照
@@ -61,6 +63,11 @@ export const WS_MESSAGE_TYPES = [
   'trade_result',
   'achievement',
   'price_set',
+  // ★ 熔断必须加进这份运行时清单：
+  //   websocket.ts 用 `WS_MESSAGE_TYPES.includes(type)` 判断“是不是已知类型”，
+  //   漏了它 → 收到熔断消息会走「未知类型」分支（打告警且**不处理**）——
+  //   而 TS 类型是编译后不存在的，所以漏掉这里不会有任何编译错误（静默）。
+  'circuit_breaker',
   'connected',
   'snapshot',
   'pong',
@@ -90,7 +97,7 @@ export interface WsClientMessage {
 // ===========================================================================
 // 各类型的载荷（字段名与后端 broadcast_* 的 payload 逐字对应）
 // ===========================================================================
-/** tick 与 snapshot 共用：{prices, event_tag, averages} */
+/** tick 与 snapshot 共用：{prices, event_tag, averages, locked} */
 export interface WsPricesData {
   /** 品种代码 → 当前价 */
   prices: Record<string, number>
@@ -107,6 +114,20 @@ export interface WsPricesData {
    * 旧后端不带该字段 → undefined；处理时**保留旧值**，不要把它当成“分数清空”。
    */
   averages?: Record<string, number> | null
+  /**
+   * ★ 行情熔断：品种代码 → **剩余锁定秒数**（0 或不存在 = 未锁定）。
+   *
+   * 【两条通道的分工（与后端 WsMessageType.CIRCUIT_BREAKER 的注释一致）】
+   *   · 本字段（每帧）= **状态通道**：中途连上/刷新/重连靠它对齐状态，
+   *     而且倒计时每 500ms 自我纠正一次（不依赖本地长计时，不会跑偏）；
+   *   · 'circuit_breaker' 消息（只在变更时）= **事件通道**：用于弹提示、
+   *     新闻播报与“按钮立刻解禁”。
+   *
+   * ⚠️ 关键语义：**只有键集非空才算“有锁定信息”**。
+   *   传空对象 `{}` 表示“当前无锁定”，应当**清掉**本地的锁定集合；
+   *   但旧后端根本不带这个字段（undefined）时**不能清**（否则升级期间会误清）。
+   */
+  locked?: Record<string, number> | null
 }
 
 /** event：事件触发 */
@@ -179,6 +200,44 @@ export interface WsNewsData {
 
 /** 新闻分级（与后端 schemas/news.py 的 NewsKind 一致） */
 export type NewsKind = 'signal' | 'flavor'
+
+/**
+ * circuit_breaker：行情熔断的状态变更（触发 / 解除）。
+ *
+ * 后端 `services/broadcast.broadcast_circuit_breaker` 的载荷：
+ *   · 触发：{symbol, pct, locked_until, duration_s, direction, scope}
+ *   · 解除：{symbol, released: true, reason, scope}
+ *
+ * ★ 为什么“解除”和“触发”共用同一条消息类型（而不用两个 type）：
+ *   它们描述的是**同一个字段的两个方向**（locked），前端收到后都是
+ *   “把本地状态改成服务端说的那样”。分成两个类型只会让分发代码多一倍。
+ *   用 `released === true` 区分（缺失 = 触发）。
+ */
+export interface WsCircuitBreakerData {
+  /** 品种代码 */
+  symbol: string
+  /**
+   * 窗口内涨跌幅（正=涨 / 负=跌）。
+   * ⚠️ 解除消息**不带**这个字段（它描述的是触发那一刻的事）。
+   */
+  pct?: number | null
+  /** 解锁的绝对时间（epoch 毫秒）。前端可用它做不漂移的倒计时。 */
+  locked_until?: number | null
+  /** 锁定时长（秒），仅触发时带 */
+  duration_s?: number | null
+  /** 'up' / 'down'，仅触发时带 */
+  direction?: string | null
+  /**
+   * 作用域：'global'（Mode A）或 'ch:{频道ID}'。
+   * ⚠️ 前端**不应该**用它做路由判断 —— 消息本来就是按频道发的，
+   *    信封里的 channel_id 才是可信的来源。它主要用于展示与排查。
+   */
+  scope?: string | null
+  /** true = 解除；缺省 = 触发 */
+  released?: boolean | null
+  /** 解除原因：manual_director / manual_admin（仅解除时带） */
+  reason?: string | null
+}
 
 /**
  * 取 kind，缺失/未知时回退 'signal'。
@@ -402,6 +461,12 @@ export interface WsPayloadMap {
   trade_result: WsTradeResultData
   achievement: WsAchievementData
   price_set: WsPriceSetData
+  // ★ 行情熔断（2026-10-13）：必须加进这张映射表 ——
+  //   websocket.ts 的 ws.on(type, handler) 用 `WsPayloadMap[T]` 推导 payload 类型，
+  //   漏了它 → T 不满足约束并报错，**且** handler 里的 payload 退化成 unknown。
+  //   TS 会直接报错，所以这个漏法不会静默（与 WS_MESSAGE_TYPES 那份
+  //   **运行时**清单不同：那份漏了只在真收到消息时才暴露）。
+  circuit_breaker: WsCircuitBreakerData
   connected: WsConnectedData
   subscribed: WsSubscribedData
   pong: WsPongData

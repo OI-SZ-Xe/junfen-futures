@@ -63,6 +63,13 @@ class ErrorCode:
     #   · 本码         = “钱够，但这一单开完你立刻会被强平”
     #   后者需要完全不同的提示（“减量或降杆杆”），混用会让玩家以为“再充点钱就行”。
     LIQUIDATION_IMMINENT: Final[str] = "LIQUIDATION_IMMINENT"
+    # ★ 行情熔断：单品种波动过大 → **暂停该品种的新开仓**（2026-10-13）。
+    #   ⚠️ 与 MARKET_CLOSED 的区别（不要合并，两者提示与处置完全不同）：
+    #     · MARKET_CLOSED  = 行情未开启 / 频道已结束 → 整个市场都不可交易
+    #     · SYMBOL_LOCKED  = **只有这一个品种**被临时锁 5 分钟，其余品种正常
+    #   分开的另一个理由：SYMBOL_LOCKED 是**暂时的**（前端显示倒计时即可），
+    #   而 MARKET_CLOSED 需要玩家去找导演 —— 混用会让玩家白等或白找。
+    SYMBOL_LOCKED: Final[str] = "SYMBOL_LOCKED"
     LEVERAGE_EXCEEDED: Final[str] = "LEVERAGE_EXCEEDED"
     INVALID_QUANTITY: Final[str] = "INVALID_QUANTITY"
     INVALID_PRICE: Final[str] = "INVALID_PRICE"
@@ -462,6 +469,23 @@ class MarketClosedError(AppException):
     code: str = ErrorCode.MARKET_CLOSED
     message: str = "行情未开启或已结束，暂不可交易"
     status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class SymbolLockedError(AppException):
+    """该品种处于**行情熔断**中，暂停新开仓（平仓不受影响）。
+
+    ★ 为什么单独一个异常而不是复用 MarketClosedError：
+      · 语义：整个市场关了 vs **单一品种**波动过大被临时锁；
+      · 前端处置：前者无倒计时、要去找导演；后者有倒计时、等着就行。
+    ★ 为什么是 400 而不是 403：
+      403 在本项目里表示「你（这个账号）没有权限」——而熔断与**谁**在交易无关，
+      它是**行情状态**决定的，换个人来一样下不了单。用 403 会引导前端提示
+      「权限不足」，完全指向错误的排查方向。
+    """
+
+    code: str = ErrorCode.SYMBOL_LOCKED
+    message: str = "该品种因波动过大已暂停交易"
+    status_code: int = status.HTTP_400_BAD_REQUEST
 
 
 # ===========================================================================

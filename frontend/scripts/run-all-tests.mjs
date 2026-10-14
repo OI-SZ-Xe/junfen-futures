@@ -84,6 +84,10 @@ const STEPS = [
     label: '手机端「返回交易大厅」置顶项（4 个页面都能回大厅）',
   },
   {
+    script: 'check:runner-cleanup',
+    label: 'runner 自清理守卫（每个建临时目录的 runner 必须注册 process.on(exit)）',
+  },
+  {
     script: 'check:contrast',
     label: '对比度守卫（WCAG AA：文字 ≥4.5 / 非文字 ≥3，两套主题 + 反证）',
   },
@@ -110,6 +114,10 @@ const STEPS = [
   {
     script: 'test:offline-penalty',
     label: '挂机惩罚（离线收益 ×0.1：规则下发 + 面板展示 + 不写死数字）',
+  },
+  {
+    script: 'test:market-circuit',
+    label: '行情熔断（锁定三态 + 倒计时 + 列表/K线/下单面板三处 UI + 平仓不受影响）',
   },
   { script: 'test:mobile-p0', label: '手机端 P0（引导变体 / 下单面板 / 持仓卡片 / 震动）' },
   { script: 'test:mobile-p1', label: '手机端 P1 补丁（引导抽屉 + ☰ 菜单入口）' },

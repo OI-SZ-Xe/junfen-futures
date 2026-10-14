@@ -51,6 +51,8 @@ __all__ = [
     "DirectorPricesResponse",
     "DirectorLogOut",
     "DirectorLogsResponse",
+    "DirectorUnlockRequest",
+    "DirectorUnlockResponse",
 ]
 
 # 事件类型白名单（设计文档 7.3：小测 / 月考 / 期末 / 适应性考试 / 黑天鹅）
@@ -389,3 +391,33 @@ CHANNEL_MODE_LABELS: Dict[ChannelMode, str] = {
     ChannelMode.B: "Mode B 导演控趋势 + 扰动",
     ChannelMode.C: "Mode C 导演全手动",
 }
+
+
+# ===========================================================================
+# 行情熔断解锁（2026-10-13）
+# ===========================================================================
+class DirectorUnlockRequest(_ChannelScoped):
+    """POST /api/director/unlock/{symbol} 的请求体。
+
+    ★ 为什么只有 channel_id（没有别的字段）：
+      品种在路径里，作用域由 channel_id 唯一确定 ——
+      导演**只能**解除自己频道的熔断（见 api/director.py 的权限校验），
+      不允许传 scope 去解 Mode A 或别的频道（那是超管的接口）。
+    """
+
+
+class DirectorUnlockResponse(OrmModel):
+    """POST /api/director/unlock/{symbol} 的返回。"""
+
+    ok: bool = Field(description="是否处理成功")
+    channel_id: int = Field(description="频道 ID")
+    symbol: Optional[str] = Field(
+        default=None, description='路径里的品种；"*" 表示全部（此时回显 "*"）'
+    )
+    released: List[str] = Field(
+        default_factory=list, description="**实际**被解除的品种（本来没锁的不算）"
+    )
+    remaining: Dict[str, int] = Field(
+        default_factory=dict,
+        description="解除后该频道仍锁着的品种 → 剩余秒数（前端据此刷新界面）",
+    )

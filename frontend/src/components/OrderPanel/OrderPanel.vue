@@ -128,6 +128,35 @@ const priceInput = ref<NumberInputValue>('')
 /** 提交中（防重复提交；store 也有一层，这是为了禁用 UI） */
 const submitting = ref(false)
 
+/**
+ * ★ 行情熔断（2026-10-13）：该品种剩余锁定秒数（0 = 未锁定）。
+ *
+ * 口径与行情列表 / K 线横幅**共用 marketStore 的同一个函数** ——
+ * 三处各算一遍必然会不一致（向上取整、分:秒格式），docs/09 S8。
+ */
+const lockedSeconds = computed(() => marketStore.lockSecondsLeft(symbol.value))
+/** 熔断倒计时文案（如 `4:32`） */
+const lockedText = computed(() => marketStore.lockCountdownText(symbol.value))
+
+/**
+ * 熔断中——开仓按钮的禁用开关。
+ *
+ * ★ 为什么单独抽一个布尔（而不是在模板里写 `lockedSeconds > 0`）：
+ *   模板里同一条件要用在 4 处（两个 disabled + 两个 title），
+ *   写 4 遍就一定会有一处写错（而错误的形式是“按钮能点但 submit 会被后端拒”）。
+ */
+const isLocked = computed(() => lockedSeconds.value > 0)
+/** 开仓按钮的 title：熔断时**必须说清还剩多久**与“平仓不受影响” */
+const openLockTitle = computed(
+  () => `熔断中，剩余 ${lockedText.value}（可平仓，不可开仓）`,
+)
+const buyTitle = computed(() =>
+  isLocked.value ? openLockTitle.value : `买入（做多）${symbolName.value}`,
+)
+const sellTitle = computed(() =>
+  isLocked.value ? openLockTitle.value : `卖出（做空）${symbolName.value}`,
+)
+
 /** 限价单本地倒计时：{ orderId, expiresAtMs, secondsLeft } */
 const limitCountdown = ref<{ expiresAtMs: number; secondsLeft: number } | null>(null)
 let countdownTimer: number | null = null
@@ -893,6 +922,26 @@ onBeforeUnmount(() => {
         · `v-if="!collapsed"` 与滚动区保持一致（折叠时不显示）。
     -->
     <template v-if="!collapsed">
+      <!--
+        ★★ 行情熔断提示（2026-10-13）
+
+        需求要的是「选中该品种时买入/卖出按钮**禁用** + 显示倒计时」。
+        为何**禁用**（而不仅仅是让后端报错）：后端确实会返回 400 SYMBOL_LOCKED，
+        但玩家看到的是“点了之后弹一个错误”—— 而熔断的正确交互是**先告诉他还剩多久**。
+
+        ⚠️ 它**不拦平仓**：平仓在持仓面板里（PositionList 的「平仓」按钮），
+          本面板根本不提供平仓入口，因此不存在“把平仓也禁了”的风险。
+        ⚠️ 仓位不因熔断而变：持仓浮盈亏、强平判定全部照常（后端也只拦开仓）。
+      -->
+      <p
+        v-if="lockedSeconds > 0"
+        class="shrink-0 border-t border-warning/40 bg-warning/10 px-3 py-1.5 text-center text-[11px] text-warning"
+        data-testid="order-circuit-lock"
+        :data-locked-code="symbol"
+      >
+        ⚡ 熔断中，剩余 <span class="num-mono">{{ lockedText }}</span>（可平仓，不可开仓）
+      </p>
+
       <!-- 游客提示：未登录可以看行情但不能下单，先把话说在前面 -->
       <p
         v-if="!userStore.isLoggedIn"
@@ -926,8 +975,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="min-w-[5.5rem] flex-1 whitespace-nowrap rounded-btn bg-up-solid py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
-          :disabled="submitting || !quantityValid"
-          :title="`买入（做多）${symbolName}`"
+          :disabled="submitting || !quantityValid || isLocked"
+          :title="buyTitle"
           @click="submit('buy')"
         >
           {{ submitting ? '提交中…' : '买入' }}
@@ -935,8 +984,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="min-w-[5.5rem] flex-1 whitespace-nowrap rounded-btn bg-down-solid py-2.5 text-title-sm font-medium text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
-          :disabled="submitting || !quantityValid"
-          :title="`卖出（做空）${symbolName}`"
+          :disabled="submitting || !quantityValid || isLocked"
+          :title="sellTitle"
           @click="submit('sell')"
         >
           {{ submitting ? '提交中…' : '卖出' }}

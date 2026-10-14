@@ -67,7 +67,13 @@ __all__ = [
     "AdminAdjustBalanceResponse",
     "AdminBulkDeleteRequest",
     "AdminBulkDeleteResponse",
+    # ---- 行情熔断解锁（2026-10-13）----
+    "AdminUnlockRequest",
+    "AdminUnlockResponse",
 ]
+
+#: 一个品种的剩余锁定信息（{symbol: 剩余秒数} 的可读形式）
+UnlockRemaining = Dict[str, int]
 
 #: 余额调整模式（用 Literal 而不是 str：非法值在 422 阶段就被拦，
 #: 且 OpenAPI 里会渲染成下拉枚举，前端不用猜有哪些值）
@@ -630,3 +636,57 @@ class AdminEventTriggerResponse(OrmModel):
         default=None, description="给操作者的提醒（如「当前无连接，前端不会弹窗」）"
     )
 
+
+# ===========================================================================
+# 请求 / 响应：行情熔断解锁（2026-10-13）
+# ===========================================================================
+class AdminUnlockRequest(OrmModel):
+    """POST /api/admin/unlock/{symbol} 的**请求体**。
+
+    ★ 为什么这里**不需要**二次确认密码：
+      与删用户 / 改余额不同，解锁是**可逆且无损失**的操作 ——
+      最坏的后果只是“多交易了 5 分钟”。要求密码只会让真出事时
+      超管手忙脚乱地去找密码（而那一刻最需要的是快）。
+      ⚠️ 但它仍然**会被审计**（audit_logs，action='admin_unlock_symbol'），
+        事后可查是谁解的、解的哪个品种、解了多少个。
+    """
+
+    scope: Optional[str] = Field(
+        default=None,
+        description=(
+            "只解除指定作用域：'global'（Mode A）或 'ch:{频道ID}'。"
+            "不传 = 解除**全部**（Mode A + 所有频道）"
+        ),
+    )
+    symbol: Optional[str] = Field(
+        default=None,
+        description="目标品种（路径参数已给则忽略此字段；两者都不给 = 该作用域下全部锁定品种）",
+        max_length=16,
+    )
+
+    @field_validator("symbol")
+    @classmethod
+    def _upper(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        text = value.strip().upper()
+        return text or None
+
+
+class AdminUnlockResponse(OrmModel):
+    """POST /api/admin/unlock/{symbol} 的返回。"""
+
+    ok: bool = Field(description="是否处理成功（全都没锁时也是 true）")
+    symbol: Optional[str] = Field(default=None, description="路径里指定的品种；未指定为 null")
+    released: Dict[str, List[str]] = Field(
+        default_factory=dict,
+        description="{作用域: [被解除的品种]}，例如 {\"global\": [\"MAT\"], \"ch:3\": [\"MAT\"]}",
+    )
+    released_count: int = Field(description="被解除的 (作用域, 品种) 总数")
+    #: 解除后**仍然锁着**的品种（按作用域）。
+    #: ★ 为什么必须回给调用方：解除是“尽力而为”的（可能只指定了某个作用域），
+    #:   不给残留信息的话，超管会以为“我全解了”而实际上还有活着的锁。
+    still_locked: Dict[str, int] = Field(
+        default_factory=dict,
+        description="解除后仍处于锁定状态的项 → 剩余秒数（键为 '作用域:品种'）",
+    )

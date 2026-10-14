@@ -56,7 +56,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 
 import { useKLine } from '@/composables/useKLine'
 import { useMobileLayout } from '@/composables/useMobileLayout'
-import { useThemeStore } from '@/stores'
+import { useThemeStore, useMarketStore } from '@/stores'
 import { CHART_COLORS, PERIODS } from '@/utils/constants'
 import {
   DATE_FORMATS,
@@ -106,6 +106,18 @@ const props = withDefaults(
 // 状态
 // ===========================================================================
 const themeStore = useThemeStore()
+const marketStore = useMarketStore()
+
+/**
+ * ★ 行情熔断（2026-10-13）：该品种剩余锁定秒数（0 = 未锁定）。
+ *
+ * 口径与行情列表/下单面板**共用 marketStore 的同一个函数** ——
+ * 三处各算一遍必然会不一致（向上取整、分:秒格式），docs/09 S8。
+ */
+const lockedSeconds = computed(() => marketStore.lockSecondsLeft(props.symbol))
+
+/** 熔断倒计时文案（如 `4:32`） */
+const lockedText = computed(() => marketStore.lockCountdownText(props.symbol))
 
 /**
  * 是否手机端（< 1024px）。
@@ -827,6 +839,25 @@ watch([period, () => props.symbol], () => {
         </button>
       </div>
     </header>
+
+      <!-- ================= 行情熔断横幅 ================= -->
+      <!--
+        ★ 与「隐含均分」并列放在头部区域（需求要求），但**另起一行**：
+          它是一条**警示**，不应该挤在价格/涨跌的同一行里被当成又一个数字。
+        ⚠️ 它**不覆盖图表区**（不是 absolute 浮层）——
+          浮层会挡住 K 线或十字光标（本项目吃过这个亏，见 KLineHoverLegend 的历史）。
+      -->
+      <div
+        v-if="lockedSeconds > 0"
+        class="flex shrink-0 items-center gap-2 border-b border-warning/40 bg-warning/10 px-3 py-1 text-[11px] text-warning"
+        data-testid="kline-circuit-banner"
+        :data-locked-code="symbol"
+      >
+        <span>⚡</span>
+        <span>该品种因波动过大已熔断，暂停新开仓</span>
+        <span class="num-mono">剩余 {{ lockedText }}</span>
+        <span class="text-warning/80">（平仓不受影响）</span>
+      </div>
 
     <!-- ================= 状态提示条 ================= -->
     <div

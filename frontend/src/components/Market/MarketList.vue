@@ -59,6 +59,17 @@ const symbolStore = useSymbolStore()
 const gameStore = useGameStore()
 const marketStore = useMarketStore()
 
+/**
+ * ★ 熔断倒计时文案（如 `4:32`）。
+ *
+ * 为什么用 marketStore 的函数而不是自己算：
+ *   全站只有**一处**单位换算（秒 → 分:秒）与向上取整口径，
+ *   自己再写一份一定会与 K 线图/下单面板的显示不一致（docs/09 S8）。
+ */
+function lockText(code: string): string {
+  return marketStore.lockCountdownText(code)
+}
+
 /** 已拿到行情的品种才显示价格；未拿到时显示「—」而不是 0 */
 const rows = computed(() =>
   symbolStore.items.map((symbol) => {
@@ -76,6 +87,10 @@ const rows = computed(() =>
       //   ⚠️ 不要再写成 `initial × 10`：那永远只是**开局分**，
       //      考试后分数变了它会纹丝不动（本轮要修的就是这个）。
       impliedAverage: marketStore.averageOf(symbol.code) ?? symbol.impliedAverage ?? null,
+      // ★ 行情熔断（2026-10-13）：剩余锁定秒数（0 = 未锁定）。
+      //   注意：价格**照常跳动**，熔断只是不让开仓 —— 所以行内仍然显示现价，
+      //   额外加一个黄色徽标 + 倒计时。
+      lockedSeconds: marketStore.lockSecondsLeft(symbol.code),
       // 吃分红的品种（3 个班级 + 体育）打个「息」标记
       paysDividend: symbolStore.isDividend(symbol.code),
     }
@@ -215,6 +230,18 @@ const statusBadge = computed(() => {
               </template>
               <template v-else>—</template>
             </div>
+            <!-- ★ 行情熔断：黄色「熔断中」徽标 + 倒计时。
+                 位置放在价格列**上方**：开仓被拦这件事与“当前能不能交易”相关，
+                 与价格本身无关，所以不挤在价格旁边（价格照常跳动）。 -->
+            <div
+              v-if="row.lockedSeconds > 0"
+              class="mt-0.5 inline-flex items-center gap-1 rounded-tag border border-warning/50 bg-warning/10 px-1 text-[10px] text-warning"
+              :data-locked-code="row.code"
+              :title="`该品种波动过大，已暂停新开仓 ${lockText(row.code)}（平仓不受影响）`"
+            >
+              <span>⚡ 熔断中</span>
+              <span class="num-mono">{{ lockText(row.code) }}</span>
+            </div>
           </div>
         </li>
       </ul>
@@ -269,6 +296,16 @@ const statusBadge = computed(() => {
                 {{ formatSignedPercent(row.changePct) }}
               </template>
               <template v-else>—</template>
+            </div>
+            <!-- ★ 行情熔断：同上（班级也会熔断，它们和科目走同一套逻辑） -->
+            <div
+              v-if="row.lockedSeconds > 0"
+              class="mt-0.5 inline-flex items-center gap-1 rounded-tag border border-warning/50 bg-warning/10 px-1 text-[10px] text-warning"
+              :data-locked-code="row.code"
+              :title="`该品种波动过大，已暂停新开仓 ${lockText(row.code)}（平仓不受影响）`"
+            >
+              <span>⚡ 熔断中</span>
+              <span class="num-mono">{{ lockText(row.code) }}</span>
             </div>
           </div>
         </li>

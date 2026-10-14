@@ -41,7 +41,7 @@ from app.models.base import ChannelMemberRole, ChannelStatus, PositionStatus
 from app.models.channel import ChannelMember
 from app.models.position import Position
 from app.schemas.ws import WsMessageType, build_message, now_ms
-from app.services import channel_engine, market
+from app.services import channel_engine, market, market_circuit
 from app.services.broadcast import to_jsonable
 # ★ 频道钱包：频道 WS 首帧的 player_update 必须发**频道**余额（见下方说明）
 from app.services.wallet import ensure_channel_account, get_balance, get_channel_account
@@ -173,6 +173,11 @@ async def channel_ws(
                     #   前端会把「均分」显示成开局值（要等下一帧才纠正）。
                     #   同样必须取**本频道引擎**的分数（频道各自考试）。
                     "averages": _channel_averages_as_json(channel_id),
+                    # ★ 行情熔断：首屏带**本频道自己**的锁定状态（频道各自熔断）。
+                    #   不给的话，已熔断时刷新页面会先看到 500ms 的可点按钮。
+                    "locked": market_circuit.locked_map(
+                        market_circuit.scope_of(channel_id)
+                    ),
                 },
                 channel_id=channel_id,
             ),

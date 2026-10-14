@@ -84,6 +84,8 @@ from app.schemas.admin import (
     AdminEventTriggerRequest,
     AdminEventTriggerResponse,
     AdminFreezeResponse,
+    AdminUnlockRequest,
+    AdminUnlockResponse,
     AdminUserActionRequest,
     AdminUserListResponse,
     AdminUserOut,
@@ -96,11 +98,12 @@ from app.schemas.admin import (
     DirectorRejectRequest,
     DirectorReviewResponse,
 )
+from app.services import circuit_notify, market_circuit
 from app.services.auth import get_user_by_username, normalize_username
 from app.services.broadcast import notify_player_update
 from app.services.engine import EVENT_LABELS
 # get_name 只从子模块导入（包出口 __all__ 里没有它，不动那个出口以免影响既有导出契约）
-from app.services.engine.symbols import get_name
+from app.services.engine.symbols import SYMBOLS, get_name
 from app.services.position import money, now_utc
 from app.services.user_admin import (
     adjust_global_balance,
@@ -1379,6 +1382,146 @@ async def list_all_channels(
 # ===========================================================================
 # 9) 手动触发考试事件（Mode A 全局）—— 拍摄 / 联调用
 # ===========================================================================
+@router.post(
+    "/unlock/{symbol}",
+    response_model=AdminUnlockResponse,
+    summary="手动解除熔断（全局 + 所有频道）",
+    description=(
+        "解除行情熔断（某品种因涨跌幅过大被自动暂停新开仓）。\n\n"
+        "symbol 传 `*` 或 `all` 表示**全部品种**；body 里的 scope 可限定只解某一个作用域"
+        "（`global` 或 `ch:{频道ID}`），不传则解**全部**（Mode A + 所有频道）。\n\n"
+        "⚠️ 与导演端的区别：导演只能解**自己频道**的熔断，超管可解**任意**作用域。\n\n"
+        "★ 不需要二次确认密码（解锁可逆、无损失），但**会写审计日志**"
+        "（action=`admin_unlock_symbol`），可事后追溯是谁解的。"
+    ),
+)
+async def unlock_symbol(
+    symbol: str,
+    payload: AdminUnlockRequest,
+    admin: SuperDirectorUser,
+    session: DbSession,
+    ip: ClientIp,
+) -> AdminUnlockResponse:
+    """超管手动解除熔断（全局 + 所有频道）。
+
+    :raises AppException(400 VALIDATION_ERROR): 品种或作用域非法
+    """
+    # ---- 1) 解析品种（路径参数优先；"*"/"all" = 全部）----
+    raw = (symbol or "").strip()
+    path_symbol = None if raw in ("", "*", "all") else raw.upper()
+    if path_symbol is None and payload.symbol:
+        path_symbol = payload.symbol.strip().upper() or None
+    if path_symbol is not None and path_symbol not in SYMBOLS:
+        raise AppException(
+            f"未知品种 {path_symbol!r}",
+            code=ErrorCode.SYMBOL_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"symbol": path_symbol},
+        )
+
+    # ---- 2) 解析作用域 ----
+    # ★ 非法 scope 直接 400 而不是“当成全部”：一个写错的 scope 若被静默忽略，
+    #   超管会以为“只解了频道 3”，实际上全解了 —— 不可逆的误解。
+    scope = (payload.scope or "").strip() or None
+    if scope is not None and scope != market_circuit.GLOBAL_SCOPE:
+        if not scope.startswith("ch:") or not scope[3:].isdigit():
+            raise AppException(
+                f"非法作用域 {scope!r}（应为 'global' 或 'ch:{{频道ID}}'）",
+                code=ErrorCode.VALIDATION_ERROR,
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"scope": scope},
+            )
+
+    # ---- 3) 执行解除 ----
+    targets = None if path_symbol is None else [path_symbol]
+    before: Dict[str, Dict[str, int]] = {}
+    released: Dict[str, List[str]] = {}
+    if scope is None:
+        # 全部作用域：逐个解（不用 unlock_all，因为它不便记录 before）
+        for one_scope in _locked_scopes():
+            before[one_scope] = market_circuit.locked_map(one_scope)
+            got = market_circuit.unlock(one_scope, targets)
+            if got:
+                released[one_scope] = got
+    else:
+        before[scope] = market_circuit.locked_map(scope)
+        got = market_circuit.unlock(scope, targets)
+        if got:
+            released[scope] = got
+
+    # ---- 4) 写回 Redis（先持久化再广播：重启不该让锁“复活”）----
+    touched = sorted(set(released) | set(before))
+    if touched:
+        try:
+            await market_circuit.persist_scopes(touched)
+        except Exception as exc:  # noqa: BLE001 - 持久化失败不影响解锁本身
+            logger.warning("超管解锁后持久化失败（内存已解锁）: %s", exc)
+
+    # ---- 5) 广播解除事件（逐作用域发到对应频道）----
+    released_count = 0
+    for one_scope, symbols in released.items():
+        if not symbols:
+            continue
+        released_count += len(symbols)
+        await circuit_notify.publish_release(
+            symbols,
+            scope=one_scope,
+            channel_id=market_circuit.channel_id_of_scope(one_scope),
+            reason="manual_admin",
+        )
+
+    # ---- 6) 审计日志 ----
+    # ★ detail 里带 **both** before/after：审计要能回答“解的时候还剩多少秒”，
+    #   用来区分“确实提前解开了”与“本来就快到期了”。
+    await _write_audit(
+        session,
+        user_id=admin.id,
+        action="admin_unlock_symbol",
+        detail={
+            "symbol": path_symbol or "*",
+            "scope": scope or "*",
+            "released": {k: v for k, v in released.items() if v},
+            "locked_before": {k: v for k, v in before.items() if v},
+            "released_count": released_count,
+        },
+        ip=ip,
+    )
+    await session.commit()
+
+    # ---- 7) 回读：解除后仍锁着哪些（“我全解了”必须可核验）----
+    still: Dict[str, int] = {}
+    for one_scope in set(_locked_scopes()) | set(released):
+        for one_symbol, seconds in market_circuit.locked_map(one_scope).items():
+            still[f"{one_scope}:{one_symbol}"] = seconds
+
+    logger.info(
+        "超管解除熔断：操作人=%s 品种=%s 作用域=%s 解除=%d 项 仍锁着=%d 项",
+        admin.id,
+        path_symbol or "*",
+        scope or "*",
+        released_count,
+        len(still),
+    )
+
+    return AdminUnlockResponse(
+        ok=True,
+        symbol=path_symbol,
+        released={k: v for k, v in released.items() if v},
+        released_count=released_count,
+        still_locked=still,
+    )
+
+
+def _locked_scopes() -> List[str]:
+    """当前**内存里存在锁定**的作用域（含 global 与各频道）。
+
+    ★ 为什么不从频道注册表取：一个已结束/已下线的频道，
+      其锁可能还留在内存里（尚未到期）—— 那种“幽灵锁”恰恰最需要能被解开。
+      因此以“哪里还有锁”为准，而不是“哪些频道还活着”。
+    """
+    return list(market_circuit.state_summary()["scopes"].keys())
+
+
 @router.post(
     "/events/trigger",
     response_model=AdminEventTriggerResponse,

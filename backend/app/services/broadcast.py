@@ -38,6 +38,7 @@ __all__ = [
     "broadcast_announcement",
     "broadcast_channel_status",
     "broadcast_price_set",
+    "broadcast_circuit_breaker",
     "broadcast_achievement",
     "notify_trade_result",
     "notify_player_update",
@@ -102,6 +103,7 @@ async def broadcast_market(
     channel_id: int = GLOBAL_CHANNEL_ID,
     channel_ids: Optional[Iterable[int]] = None,
     averages: Optional[Mapping[str, Any]] = None,
+    locked: Optional[Mapping[str, Any]] = None,
 ) -> int:
     """推送行情（type=tick）。
 
@@ -113,6 +115,12 @@ async def broadcast_market(
         前端用它更新「均分」那一列 —— 考试后分数会变，不随帧下发的话
         前端永远停在开局值（本轮要修的正是这个）。
         None 表示不下发该字段（兼容旧调用方与旧测试）。
+    :param locked:      ★ 行情熔断新增：已熔断品种的**剩余秒数** {symbol: 秒}。
+        为什么每帧都带（而不是只在触发时发一次）：
+          · 中途连上/刷新/重连的客户端靠它拿到当前锁定状态；
+          · 前端倒计时每 500ms 自我纠正，不依赖客户端本地长计时（不会跑偏）。
+        ★ 传 None 时下发**空字典**（与 averages 同一约定）：
+          “本帧没带锁定信息”与“当前无锁定”是同一件事 —— 无锁定就是全部为 0。
     :return: 入队成功的连接数
     """
     payload: Dict[str, Any] = {
@@ -124,6 +132,11 @@ async def broadcast_market(
     payload["averages"] = (
         {symbol: to_jsonable(value) for symbol, value in averages.items()}
         if averages is not None
+        else {}
+    )
+    payload["locked"] = (
+        {symbol: int(seconds) for symbol, seconds in locked.items()}
+        if locked is not None
         else {}
     )
 
@@ -305,6 +318,42 @@ async def broadcast_price_set(channel_id: int, symbol: str, price: Any) -> int:
         channel_id=channel_id,
     )
     return await _safe_broadcast("price_set", manager.broadcast(channel_id, message))
+
+
+async def broadcast_circuit_breaker(
+    payload: Mapping[str, Any],
+    *,
+    channel_id: int = GLOBAL_CHANNEL_ID,
+    ts: Optional[int] = None,
+) -> int:
+    """推送行情熔断**状态变更**（type=circuit_breaker）。
+
+    :param payload: 载荷，至少含 symbol；其余字段由 services/market_circuit 拼装：
+        · 触发：{symbol, pct, locked_until, duration_s, direction, scope}
+        · 解除：{symbol, released: True, scope}
+    :param ts: 指定时间戳（与同一 tick 的其他消息对齐）；None 取当前毫秒
+    :return: 入队成功的连接数
+
+    ★ 与 tick 载荷里的 `locked` 的关系（两条通道，分工不同）：
+      · 本函数 = **事件通道**，只在触发/解除那一刻发，携带精确 locked_until；
+      · tick.locked = **状态通道**，每帧携带剩余秒数，负责重连后的状态对齐。
+      只留事件通道的话，刷新页面的玩家就不知道当前锁没锁。
+
+    ★ 为什么全局消息要 broadcast_all（而不是只发给 Mode A 的连接）：
+      Mode A 的行情是“全局频道”，所有在线连接都订阅了它（包括正在看频道页的人），
+      与 broadcast_market 在 channel_id == GLOBAL_CHANNEL_ID 时的行为保持一致。
+    """
+    message = build_message(
+        WsMessageType.CIRCUIT_BREAKER,
+        dict(payload),
+        channel_id=channel_id,
+        timestamp=ts,
+    )
+    if channel_id == GLOBAL_CHANNEL_ID:
+        return await _safe_broadcast(
+            "circuit_breaker", manager.broadcast_all(message)
+        )
+    return await _safe_broadcast("circuit_breaker", manager.broadcast(channel_id, message))
 
 
 async def broadcast_achievement(user_id: int, *, code: str, name: str, description: Optional[str] = None) -> int:

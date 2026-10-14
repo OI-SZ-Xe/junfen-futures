@@ -46,7 +46,7 @@ from app.schemas.ws import (
     build_message,
     now_ms,
 )
-from app.services import market
+from app.services import market, market_circuit
 from app.services.broadcast import to_jsonable
 from app.ws.deps import (
     GLOBAL_CHANNEL_ID,
@@ -158,12 +158,17 @@ async def game_ws(
         #   不给的话，刚连上的一瞬间界面会把「均分」显示成开局值，
         #   最长 500ms 后才被第一帧 tick 纠正 —— 玩家看到的是“分数闪一下又变了”。
         averages = to_jsonable(market.get_all_quantities())
+        # ★ 行情熔断：首屏也带一份**当前锁定状态**。
+        #   不给的话，在一个已熔断的品种上刷新页面，会看到按钮先是可点的，
+        #   500ms 后才变灰 —— 而中间这 500ms 里玩家真能下单（下单接口会拒，
+        #   但界面上看就是“我点了没反应”）。
+        locked = market_circuit.locked_map(market_circuit.GLOBAL_SCOPE)
         await manager.send_to(
             GLOBAL_CHANNEL_ID,
             conn.user_id,
             build_message(
                 WsMessageType.SNAPSHOT,
-                {"prices": snapshot, "event_tag": None, "averages": averages},
+                {"prices": snapshot, "event_tag": None, "averages": averages, "locked": locked},
                 channel_id=GLOBAL_CHANNEL_ID,
             ),
         )

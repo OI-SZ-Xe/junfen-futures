@@ -54,6 +54,7 @@ from app.core.exceptions import (
     InvalidQuantityError,
     LeverageExceededError,
     LiquidationImminentError,
+    SymbolLockedError,
     SymbolNotFoundError,
     UserBannedError,
 )
@@ -70,6 +71,9 @@ from app.services.achievement import (
 )
 from app.services.engine.base import to_decimal
 from app.services.engine.symbols import SYMBOLS
+# ★ 行情熔断（单品种波动过大 → 暂停该品种**新开仓**）
+#   ⚠️ 与 core.circuit（依赖熔断）完全不同，见 services/market_circuit.py 文件头。
+from app.services import market_circuit
 from app.services.position import (
     MIN_QUANTITY,
     ZERO_LEVERAGE_EFFECTIVE,
@@ -491,6 +495,38 @@ async def place_order(
     # ⚠️ 保留下来的这条才是真正的门：
     if user.banned:
         raise UserBannedError("账号已被封禁，暂时无法交易")
+
+    # ---- 2.5 行情熔断（只拦**开仓**，不拦平仓）----
+    #
+    # ★★ 为什么放在这里（很早、很便宜）：
+    #   `is_locked` 是**纯内存读**（无 I/O、无 DB），放在其它校验之前可以
+    #   让被锁的品种**直接返回**，不做任何取行情/查持仓/算资金的开销。
+    #   在 500ms 的 tick 节奏下，这是热路径上最划算的一步。
+    #
+    # ★★ 为什么 place_order 就是“开仓”这条路径（所以不需要再判断方向）：
+    #   本系统是**双向持仓**（order_side_to_position_side：buy→LONG / sell→SHORT），
+    #   buy 与 sell 都是**新建**一笔仓位，不存在“sell 一笔把多头平掉”的语义。
+    #   平仓走的是另一条路径（api/position 的平仓接口 → services/position.close_*），
+    #   那里**完全不检查熔断** —— 这正是需求 Q2「锁定期间必须允许平仓」。
+    #
+    # ★★ 为什么按 scope（钱包/行情域）查：
+    #   频道有**自己一套行情**。频道 3 的插针不该锁住 Mode A 的仓（反之亦然）。
+    #   传 None 会让频道玩家被全局熔断误伤、且完全不报错。
+    #
+    # ★ 为什么连**限价单挂单**也拦：
+    #   挂单也是“开仓的意图”；不拦的话玩家可以在一分钟内连挂几十张限价单，
+    #   解锁后集中成交 —— 等于绕过了熔断。
+    lock_scope = market_circuit.scope_of(channel_id)
+    if market_circuit.is_locked(lock_scope, symbol):
+        seconds_left = market_circuit.remaining_seconds(lock_scope, symbol)
+        raise SymbolLockedError(
+            f"{symbol} 因波动过大已暂停交易，剩余 {seconds_left} 秒（平仓不受影响）",
+            detail={
+                "symbol": symbol,
+                "seconds_left": seconds_left,
+                "lock_scope": lock_scope,
+            },
+        )
 
     # ---- 3. 方向 / 类型 / 数量 ----
     order_side = _coerce_side(side)

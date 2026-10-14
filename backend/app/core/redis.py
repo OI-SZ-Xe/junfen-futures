@@ -125,6 +125,32 @@ class RedisKeys:
         """单品种最新 tick 快照（Hash：price / ts / change_pct ...）。"""
         return f"jf:tick:{symbol}"
 
+    # ---- 行情熔断：价格历史与锁（2026-10-13） ----
+    # 【为什么按 scope 分，而不是按 symbol】
+    #   本系统有**两套独立行情空间**：Mode A 全局一份，每个 Mode B/C 频道各一份。
+    #   同一个 MAT 在不同空间里是不同的价。不按作用域存的话，
+    #   频道 3 的一次插针会把 Mode A 与其余频道一起熔断（跨域误伤）。
+    #   scope 取值："global" 或 "ch:{channel_id}"（见 services/market_circuit）。
+    #
+    # 【为什么一个 scope 一个 Hash，而不是一个 (scope,symbol) 一个键】
+    #   · 每 scope 只需 2 个键（历史 / 锁），而不是 11~22 个；
+    #   · 恢复时只需 HGETALL，**不需要 SCAN**（SCAN 在生产上是禁忌操作）；
+    #   · 有 TTL 的键数量少，键空间更好观察。
+    @staticmethod
+    def market_price_history(scope: str) -> str:
+        """某作用域下各品种的熔断窗口历史（Hash：symbol -> JSON [[ts, price], ...]）。"""
+        return f"jf:market:price_history:{scope}"
+
+    @staticmethod
+    def market_circuit_locks(scope: str) -> str:
+        """某作用域下已熔断品种的解锁时间（Hash：symbol -> lock_until_ms）。
+
+        ★ 用 Hash 而不是每个品种一个键（带 TTL）：锁**专门**会被手动解除，
+          空 Hash 可以直接删，而“每人一个键”在手动解锁后要么留一堆空键、
+          要么需要 SCAN 才能清干净。
+        """
+        return f"jf:market:circuit_locks:{scope}"
+
     @staticmethod
     def market_kline(symbol: str, period: str = "1m") -> str:
         """K 线缓存（List）。"""

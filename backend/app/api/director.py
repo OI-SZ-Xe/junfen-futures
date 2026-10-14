@@ -50,6 +50,7 @@ from app.core.exceptions import (
     ChannelNotFoundError,
     ErrorCode,
     PermissionDeniedError,
+    SymbolNotFoundError,
     UserNotFoundError,
 )
 from app.core.security import verify_password
@@ -85,8 +86,10 @@ from app.schemas.director import (
     DirectorPriceResponse,
     DirectorPricesResponse,
     DirectorSymbolPrice,
+    DirectorUnlockRequest,
+    DirectorUnlockResponse,
 )
-from app.services import channel_engine
+from app.services import channel_engine, circuit_notify, market_circuit
 from app.services.achievement import (
     EVENT_BALANCE,
     EVENT_DIRECTOR_LIQUIDATE,
@@ -94,6 +97,9 @@ from app.services.achievement import (
     safe_check_achievements,
 )
 from app.services.announcement import publish_announcement
+# ★ 品种表：解锁端点要校验品种代码是否存在（`*` 除外）。
+#   直接从引擎包取，保证与引擎认识的品种集合**同源**（自己再写一份列表必然会漂）。
+from app.services.engine.symbols import SYMBOLS
 from app.services.broadcast import (
     broadcast_channel_status,
     broadcast_event,
@@ -1528,6 +1534,97 @@ async def kick_player(
 # ===========================================================================
 # 12. 导演操作日志（排查用）
 # ===========================================================================
+@router.post(
+    "/unlock/{symbol}",
+    response_model=DirectorUnlockResponse,
+    summary="手动解除熔断（本频道）",
+    description=(
+        "解除本频道内某品种的行情熔断（该品种因涨跌幅过大被自动暂停新开仓）。"
+        "symbol 传 `*` 表示解除本频道全部锁定品种。"
+        "⚠️ 只影响**本频道**；频道之间、频道与 Mode A 互不影响。"
+    ),
+)
+async def unlock_symbol(
+    symbol: str,
+    payload: DirectorUnlockRequest,
+    user: CurrentUser,
+    session: DbSession,
+    request: Request,
+) -> DirectorUnlockResponse:
+    """导演手动解除熔断（Q3 拍板：频道模式下导演可手动解除）。
+
+    :raises PermissionDeniedError: 不是该频道导演
+    :raises SymbolNotFoundError:   品种不存在（`*` 除外）
+
+    ★ 为什么只能解自己频道的：
+      `_require_channel_director` 已保证“你是这个频道的导演（或超管）”。
+      频道行情是**独立的** —— 若允许带上任意 scope，导演 A 就能解掉
+      导演 B 的熔断（甚至 Mode A 的），这是权限越界。
+
+    ★ 为什么解除后不需要再广播 tick：
+      tick 的 `locked` 字段每 500ms 就重新下发一次，前端最晚 500ms 后
+      自然恢复；但**仍然要发一条 circuit_breaker 事件**，
+      因为前端此时倒计时还在走，靠事件才能立刻解禁按钮（见 circuit_notify）。
+    """
+    channel = await _require_channel_director(session, user, payload.channel_id)
+
+    # ---- 品种校验（`*` = 全部）----
+    target = (symbol or "").strip().upper()
+    if not target:
+        raise AppException(
+            "必须指定品种（用 * 表示全部）",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    if target != "*" and target not in SYMBOLS:
+        raise SymbolNotFoundError(f"未知品种 {symbol!r}")
+
+    scope = market_circuit.scope_of(channel.id)
+    # ★ 解锁前先记录“解了哪些”，回给前端（本来没锁的不计入）
+    locked_before = market_circuit.locked_map(scope)
+    released = market_circuit.unlock(
+        scope, None if target == "*" else [target]
+    )
+
+    # 立刻把变更写回 Redis（不等下一个 tick 的限频窗口）：
+    # 否则刚解锁就重启，锁会因为 Redis 里还是旧值而“复活”。
+    try:
+        await market_circuit.persist_scopes([scope])
+    except Exception as exc:  # noqa: BLE001 - 持久化失败不影响解锁本身
+        logger.warning("解锁后持久化失败（内存已解锁）: %s", exc)
+
+    if released:
+        await circuit_notify.publish_release(
+            released,
+            scope=scope,
+            channel_id=channel.id,
+            reason="manual_director",
+        )
+
+    await _write_director_log(
+        session,
+        director_id=user.id,
+        channel_id=channel.id,
+        action="unlock_symbol",
+        detail={
+            "symbol": target,
+            "released": released,
+            # 解锁时还剩多少秒 —— 事后能看出“确实是提前解开的”，而不是自然到期
+            "remaining_before": {s: locked_before[s] for s in released},
+        },
+        ip=get_client_ip(request),
+    )
+    await session.commit()
+
+    return DirectorUnlockResponse(
+        ok=True,
+        channel_id=channel.id,
+        symbol=target,
+        released=released,
+        remaining=market_circuit.locked_map(scope),
+    )
+
+
 @router.get(
     "/logs",
     response_model=DirectorLogsResponse,

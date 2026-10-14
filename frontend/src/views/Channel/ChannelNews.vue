@@ -69,6 +69,12 @@ function sourceLabel(source: string | null | undefined): string {
       return '系统'
     case 'pin':
       return '插针'
+    // ★ 行情熔断（2026-10-13）：后端 services/circuit_notify.py 的
+    //   CIRCUIT_NEWS_SOURCE = 'exchange'。
+    //   ⚠️ 两边必须同时改 —— 这个 switch 的 default 会把未知 source
+    //   **原样显示**，所以后端加了来源而这里没加，界面上就会出现英文 "exchange"。
+    case 'exchange':
+      return '交易所'
     default:
       return source ?? '未知'
   }
@@ -81,6 +87,9 @@ function sourceClass(source: string | null | undefined): string {
       return 'border-accent/50 text-accent'
     case 'event':
     case 'pin':
+      return 'border-warning/50 text-warning'
+    // 交易所（熔断）用**警告黄**：它是系统自动行为，且需要玩家立刻看到
+    case 'exchange':
       return 'border-warning/50 text-warning'
     default:
       return 'border-border text-text-disabled'

@@ -158,6 +158,27 @@ class ShimNode {
     else delete this.attributes.disabled
   }
 
+  /**
+   * `title`（工具提示）—— 反映到属性上。
+   *
+   * ★★ 为什么要补（本轮真实踩到，与 disabled 同一类保真度缺口）：
+   *   本桩原来**根本没有 title**（全文件 0 处）。而 Vue 在 patchProp 时
+   *   先判断 `key in el`：不在就 `setAttribute('title', ...)`。
+   *   于是 `el.title` 永远读到 undefined —— 任何「悬停提示是否说明了原因」
+   *   的断言都会**假红**（或反过来：把“提示没写上”的回归当成绿的）。
+   *   真实浏览器里 title 是一个**反映属性**（attribute ↔ property 双向同步），
+   *   所以这里两个方向都要通。
+   */
+  get title() {
+    const raw = this.attributes.title
+    return raw === undefined ? '' : String(raw)
+  }
+
+  set title(value) {
+    if (value == null || value === false) delete this.attributes.title
+    else this.attributes.title = String(value)
+  }
+
   get dataset() {
     return this._data
   }

@@ -617,6 +617,15 @@ def _strip_comments(text: str) -> str:
 
     ★ 为什么必须先剥：本轮的注释里必然写着「初始 × 10」「价格 × 10」这类
       被否定掉的旧说法，不剥的话“注释已改”也测不出来（假绿/假红都踩过）。
+
+    ★★ 2026-10-14 修了一个**潜伏缺陷**（行情熔断轮被暴露出来）：
+      旧实现对**单行块注释**（`/** 说明 */`）处理错了 ——
+      它只要看到 `/*` 就 `in_block = True`，**从不检查同一行里是否已有 `*/`**，
+      于是那一行之后的代码会被当成“还在块注释里”**一直吞到下一个 `*/` 为止**。
+      .vue 里 `/** ... */` 很常见（props 逐字段注释），
+      结果就是：后面好几行代码在检查器眼里**根本不存在** ——
+      于是“明明写了 averageOf( 却报没找到”（**假红**，而假红会让人去改没问题的产品代码）。
+      ⚠️ 这个缺陷之前一直没被发现，是因为恰好没人在被吞掉的那几行上做断言。
     """
     out: List[str] = []
     in_block = False
@@ -629,8 +638,13 @@ def _strip_comments(text: str) -> str:
                 out.append("")
                 continue
         if "/*" in line:
-            in_block = True
-            line = line.split("/*", 1)[0]
+            before, rest = line.split("/*", 1)
+            if "*/" in rest:
+                # ✅ 单行块注释（/** x */）：当场闭合，**不得进入块状态**
+                line = before + rest.split("*/", 1)[1]
+            else:
+                in_block = True
+                line = before
         idx = line.find("#")
         if idx >= 0:
             line = line[:idx]
@@ -750,8 +764,14 @@ def section_g() -> None:
     ws_types = _strip_comments(_read("frontend/src/types/ws.ts"))
     R.check("G7 WsPricesData 声明了 averages", "averages?" in ws_types)
     game_src = _strip_comments(_read("frontend/src/stores/game.ts"))
-    R.check("G7 game store 把 averages 转交给 market store",
-            "ingestTick(prices, stamp, data.averages)" in game_src)
+    # ★★ 断言写法：查“**有没有把 averages 传下去**”这个不变量，
+    #   不要求把整句写死。旧写法是 `"ingestTick(prices, stamp, data.averages)" in src`
+    #   —— 行情熔断轮在末尾多传了一个 `data.locked`，它就**假红**了。
+    #   （同族教训见 docs/09：**旧断言锁住旧实现**，改对代码时它反而变红。）
+    R.check(
+        "G7 game store 把 averages 转交给 market store",
+        "ingestTick(" in game_src and "data.averages" in game_src,
+    )
     market_src = _strip_comments(_read("frontend/src/stores/market.ts"))
     R.check("G7 market store 里空分数**不清空**旧值",
             "if (averages) {" in market_src,

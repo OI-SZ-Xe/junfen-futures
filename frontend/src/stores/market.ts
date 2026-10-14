@@ -141,6 +141,33 @@ export const useMarketStore = defineStore('market', () => {
   const liveTs = reactive<Record<string, number>>({})
 
   /**
+   * ★ 行情熔断：symbol → **解锁时刻**（epoch 毫秒）。
+   *
+   * 【为什么存“解锁时刻”而不是“剩余秒数”】
+   *   后端每帧下发的是剩余秒数（服务器算的，权威），但如果前端只存这个数，
+   *   在两次 tick 之间（最长 500ms）就需要自己递减 —— 而一旦页面被切到后台
+   *   （浏览器会节流定时器），本地递减会**落后于真实时间**，
+   *   表现为“倒计时还剩 3 分钟，但按钮已经能点了”这种自相矛盾。
+   *   存绝对时刻后，显示值每次都由 `解锁时刻 − 本地当前时间` 现算，
+   *   不需要任何定时器，也就不会漂。
+   *
+   * ⚠️ 依赖服务器与客户端时钟大体一致。系统已有 `connected.server_time_ms`
+   *    用于对齐（见 game store）；即便没对齐，每帧下发的剩余秒数也会
+   *    把显示值重新拉回正轨（见 ingestTick 里的交叉校正）。
+   */
+  const lockUntil = reactive<Record<string, number>>({})
+
+  /**
+   * ★ 熔断倒计时的“心跳”计数器（每帧 +1）。
+   *
+   * 【为什么需要它】倒计时是**现算**的（见 lockUntil 的说明），
+   *   而 computed 只会在依赖变化时重算 —— 依赖是 `lockUntil` 与 `Date.now()`，
+   *   后者不是响应式的。因此每收到一帧 tick 就动一下这个计数器，
+   *   把它纳入依赖，界面就会随之刷新（tick 500ms 一次，刷新足够及时）。
+   */
+  const lockTick = ref(0)
+
+  /**
    * 各周期的「当前未收线桶」。
    * 键 `${symbol}|${periodKey}`；只在被 activate 过（有图表请求过）的周期上维护。
    */
@@ -219,6 +246,74 @@ export const useMarketStore = defineStore('market', () => {
   function averageOf(symbol: string): number | null {
     return liveAverages[symbol] ?? null
   }
+
+  // -------------------------------------------------------------------------
+  // ★ 行情熔断（2026-10-13）
+  // -----------------------------------------------------------------
+  /**
+   * 某品种**是否处于熔断**（同步、纯本地判断，不请求后端）。
+   *
+   * ★ 这只是一个**界面提示**用的值：真正的门在**后端**（place_order 会返回
+   *   400 SYMBOL_LOCKED）。前端不能把“没收到 locked”当成“一定能下单”——
+   *   网络中断时那一帧可能还没到。两者是“提示”与“强制”的关系，不是替代。
+   */
+  function isLocked(symbol: string): boolean {
+    const until = lockUntil[symbol]
+    return typeof until === 'number' && until > Date.now()
+  }
+
+  /** 某品种**剩余锁定秒数**（向上取整）；未锁定返回 0。 */
+  function lockSecondsLeft(symbol: string): number {
+    // ★ 读 lockTick 建立响应式依赖（它每帧变），否则倒计时不会自己刷新。
+    void lockTick.value
+    const until = lockUntil[symbol]
+    if (typeof until !== 'number') return 0
+    const remainMs = until - Date.now()
+    if (remainMs <= 0) return 0
+    // 与后端 `remaining_seconds` 同一口径：向上取整，避免显示 0 却还禁用
+    return Math.ceil(remainMs / 1000)
+  }
+
+  /** 倒计时文案（如 `4:32`）。未锁定时返回空串（调用方据此隐藏）。 */
+  function lockCountdownText(symbol: string): string {
+    const total = lockSecondsLeft(symbol)
+    if (total <= 0) return ''
+    const m = Math.floor(total / 60)
+    const s = total % 60
+    return `${m}:${String(s).padStart(2, '0')}`
+  }
+
+  /**
+   * 应用后端下发的剩余秒数（把“服务器时间”换算成“本机时钟的解锁时刻”）。
+   *
+   * ★★ 为什么要这层换算（而不是直接 `Date.now() + seconds*1000` 拉倒）：
+   *   本函数的输入是**服务器算的剩余秒数**。若客户端时钟比服务器慢 3 分钟，
+   *   直接相加会让解锁时刻整体偏 3 分钟（玩家多等/早放）。
+   *   因此：只在**新的一帧明确给出更小的剩余秒数**时才整体重置，
+   *   否则保留已有值（滑动的“取更早的那个”）。
+   *   这既让时钟偏差的影响**每帧被纠正**，又不会被单帧抖动来回拉。
+   */
+  function applyLockSeconds(symbol: string, seconds: number): void {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      delete lockUntil[symbol]
+      return
+    }
+    const candidate = Date.now() + seconds * 1000
+    const existing = lockUntil[symbol]
+    if (typeof existing !== 'number' || existing > candidate) {
+      lockUntil[symbol] = candidate
+    }
+  }
+
+  /** 解除某品种的熔断（收到解除事件时调）。 */
+  function clearLock(symbol: string): void {
+    delete lockUntil[symbol]
+  }
+
+  /** 当前锁定的全部品种（供行情列表批量渲染） */
+  const lockedSymbols = computed(() =>
+    Object.keys(lockUntil).filter((symbol) => lockSecondsLeft(symbol) > 0),
+  )
 
   /** 某缓存键是否已有可用历史 */
   function hasHistory(symbol: string, apiPeriod: BackendKLinePeriod): boolean {
@@ -383,11 +478,17 @@ export const useMarketStore = defineStore('market', () => {
    * :param tsMs     这一帧的时间戳（毫秒）
    * :param averages ★ 品种代码 → 当前分数（均分/总分）。考试后会变，
    *                 界面靠它更新「均分」那一列；不传/为空则保留旧值。
+   * :param locked   ★ 品种代码 → **剩余锁定秒数**（行情熔断）。
+   *                 ⚠️ 三态语义（很容易写错，注意）：
+   *                     · undefined / null → 旧后端不下发该字段，**保留**本地值；
+   *                     · {}             → 服务端明确说“当前无锁定”→ **清空**本地值；
+   *                     · {MAT: 245}     → 应用这些锁定（其余键清掉）。
    */
   function ingestTick(
     prices: Record<string, number>,
     tsMs: number,
     averages?: Record<string, number> | null,
+    locked?: Record<string, number> | null,
   ): void {
     // ★ 先处理分数：它数量少、且与价格无关，早退不会影响下面的热路径。
     //   ⚠️ 空对象时**保留旧值**（不清空）：频道快照在引擎未就绪时会不带分数，
@@ -400,6 +501,25 @@ export const useMarketStore = defineStore('market', () => {
         }
       }
     }
+
+    // ---- 熔断状态（每帧对齐）----
+    // ★★ 为什么这里要用“整体替换 + 删除缺失键”，而不是像 averages 那样只增不减：
+    //   averages 的语义是“已知的分数”（漏一帧不能丢），而 locked 描述的是
+    //   “**当前**哪些被锁着”—— 它是**完整状态**，而不是增量。
+    //   若只增不减，解锁后那个品种会永远显示倒计时（而它早就过期了）。
+    //   ⚠️ 但只在字段**存在**时才替换（undefined 表示旧后端不下发，见类型注释）。
+    if (locked) {
+      for (const symbol of Object.keys(lockUntil)) {
+        if (!(symbol in locked)) {
+          delete lockUntil[symbol]
+        }
+      }
+      for (const symbol of Object.keys(locked)) {
+        applyLockSeconds(symbol, locked[symbol])
+      }
+    }
+    // 推进倒计时心跳（响应式依赖，见 lockTick 的说明）
+    lockTick.value += 1
 
     for (const symbol of Object.keys(prices)) {
       const price = prices[symbol]
@@ -587,6 +707,9 @@ export const useMarketStore = defineStore('market', () => {
     for (const key of Object.keys(liveTs)) delete liveTs[key]
     // ★ 分数同样要清：切频道/登出后不清的话，下一个市场源会沿用上一个的均分。
     for (const key of Object.keys(liveAverages)) delete liveAverages[key]
+    // ★ 熔断锁也要清：它属于**上一个市场源**（大厅或某个频道）。
+    //   不清的后果：从熔断着的频道切换回大厅，大厅会继续显示那个倒计时。
+    for (const key of Object.keys(lockUntil)) delete lockUntil[key]
     activeKeys.clear()
     inflight.clear()
     aggregateCache.clear()
@@ -622,14 +745,22 @@ export const useMarketStore = defineStore('market', () => {
     errors,
     lastFetchedAt,
     historyEnabled,
+    // 行情熔断（2026-10-13）
+    lockUntil,
+    lockedSymbols,
     // getters
     priceOf,
     averageOf,
     hasHistory,
     statusOf,
     cachedKeys,
+    isLocked,
+    lockSecondsLeft,
+    lockCountdownText,
     // actions
     ingestTick,
+    applyLockSeconds,
+    clearLock,
     activate,
     ensureKLine,
     reloadKLine,

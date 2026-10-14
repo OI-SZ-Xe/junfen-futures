@@ -57,6 +57,7 @@ import type {
   NewsKind,
   WsAchievementData,
   WsAnnouncementData,
+  WsCircuitBreakerData,
   WsEventData,
   WsLiquidationData,
   WsNewsData,
@@ -266,7 +267,7 @@ let clientEpoch = 0
   /**
    * 行情帧（tick 与 snapshot 共用同一处理器）。
    *
-   * :param data  {prices, event_tag, averages}
+   * :param data  {prices, event_tag, averages, locked}
    * :param tsMs  这一帧的时间戳（epoch 毫秒，取自 WS 信封）。
    *              ★ 必须是**信封上的 timestamp**而不是本地 Date.now()：
    *                本地时钟可能偏快/偏慢，用它给 K 线分桶会让最后一根
@@ -295,7 +296,9 @@ let clientEpoch = 0
     //   tick 是每 500ms 一次的热路径，显式调用比 watch 一个含 11 个键的
     //   响应式对象更便宜、也更容易看出数据流向（单向依赖：game → market）。
     // ★ 一并传分数（averages）：考试后均分/总分不会变在本地，必须由后端告知。
-    useMarketStore().ingestTick(prices, stamp, data.averages)
+    // ★ 一并传 locked（熔断剩余秒数）：熔断只在后端判定（它看的是滚动窗口），
+    //   本地无从推算，只能由后端每帧告知。
+    useMarketStore().ingestTick(prices, stamp, data.averages, data.locked)
 
     // ---- 再把这一帧转交给持仓 store：本地重算「当前价 / 浮盈亏 / 权益 / 保证金率」----
     //
@@ -319,6 +322,45 @@ let clientEpoch = 0
     //   ⚠️ 必须带 priceScopeChannelId：只有与这一路行情同域的持仓才能被重算，
     //      否则频道价会算到 Mode A 的仓上（见 priceScopeChannelId 的说明）。
     usePositionStore().applyMarketPrices(prices, priceScopeChannelId.value)
+  }
+
+  /**
+   * ★ 行情熔断：状态变更（触发 / 解除）。
+   *
+   * 为什么不能只依赖 tick 里的 `locked`（明明它每 500ms 就来一帧）：
+   *   · **触发**时，玩家可能正对着下单面板 —— 让他先看到一帧旧的可点按钮、
+   *     再变灰，体验上就是“点了没反应”；
+   *   · **解除**时（尤其导演手动提前解除），本地倒计时还在走，
+   *     不发这条事件按钮会**继续禁用**到本来的到期时间。
+   * 因此这条消息的作用是“**立即生效**”，而 tick 里的 locked 负责“对齐状态”。
+   *
+   * ⚠️ 本函数**不**直接弹 Toast：触发时的提示由后端的**熔断新闻**
+   *   （news，source='exchange'、kind='signal'）经现有信号通道展示；
+   *   这里再弹一次就会重复。
+   */
+  function handleCircuitBreaker(data: WsCircuitBreakerData): void {
+    const symbol = data?.symbol
+    if (!symbol) return
+    const market = useMarketStore()
+
+    if (data.released) {
+      // 解除：直接清掉（不必等下一帧 tick 才发现）
+      market.clearLock(symbol)
+      return
+    }
+
+    if (typeof data.locked_until === 'number' && data.locked_until > 0) {
+      // 优先用**绝对时间**（locked_until，毫秒）—— 它不会因本地时钟漂移而偏。
+      // ⚠️ 它来自服务端时钟，与本地时钟可能有偏差，因此先换算成
+      //    “本机时钟下的解锁时刻”再存（与 applyLockSeconds 同一契约）。
+      const offset = serverTimeOffsetMs.value || 0
+      const remainMs = data.locked_until - (nowMs() - offset)
+      if (remainMs > 0) {
+        market.applyLockSeconds(symbol, Math.ceil(remainMs / 1000))
+      }
+    } else if (typeof data.duration_s === 'number') {
+      market.applyLockSeconds(symbol, data.duration_s)
+    }
   }
 
   function handleEvent(data: WsEventData): void {
@@ -539,6 +581,10 @@ let clientEpoch = 0
     ws.on('player_update', (payload) => handlePlayerUpdate(payload))
     ws.on('liquidation', (payload) => handleLiquidation(payload))
     ws.on('achievement', (payload) => handleAchievement(payload))
+    // ★ 行情熔断的状态变更（触发 / 解除）。
+    //   注意：即使不处理这条消息，tick 里的 locked 字段也会在 500ms 内自动对齐；
+    //   处理它只是为了**立刻**生效（弹提示、按钮马上变灰/解禁）。
+    ws.on('circuit_breaker', (payload) => handleCircuitBreaker(payload))
 
     // connected：用服务器时间校准本地时钟偏移 + **立刻清除断线冻结标记**
     ws.on('connected', (payload) => {
@@ -788,6 +834,9 @@ let clientEpoch = 0
     setPriceScope,
     resetPrices,
     ingestPrices,
+    // ★ 行情熔断：暴露出来供测试直接调用（也便于将来 WS 之外的其他入口复用）。
+    //   ⚠️ 它同时是 `ws.on('circuit_breaker', ...)` 的处理体 —— 不要在别处再实现一遍。
+    handleCircuitBreaker,
     reset,
     shiftLiquidation,
     shiftAchievement,

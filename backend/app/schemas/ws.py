@@ -20,6 +20,10 @@
 #       trade_result     S→C  交易结果    {success, order_id, message}
 #       achievement      S→C  成就解锁    {code, name, description}
 #       price_set        S→C  导演改价    {symbol, price}
+#       ★ circuit_breaker S→C 行情熔断    {symbol, pct, locked_until, duration_s, direction, scope}
+#                                  （触发时发；解除时发 {symbol, released: true, ...}）
+#                                  ★ tick 载荷同时携带 locked: {symbol: 剩余秒数}，
+#                                    两条通道的分工见 WsMessageType.CIRCUIT_BREAKER 的注释。
 #
 # 【timestamp 的单位：epoch 毫秒】（决策 W1）
 #   ⚠️ 此处曾写作「决策 D1」—— 那是**错**的：docs/08 第六章里这条裁定的标签是 **W1**，
@@ -90,11 +94,27 @@ class WsMessageType(str, Enum):
     SUBSCRIBED = "subscribed"
     ERROR = "error"
 
+    # ---- 行情熔断（2026-10-13）----
+    # ★ 为什么既在 tick 载荷里带 `locked`、又单独发这个类型：
+    #   · tick.locked：**每帧**携带当前锁定状态（含剩余秒数）——
+    #     它是“状态同步”通道：中途连上/刷新/重连的客户端靠它拿到当前状态，
+    #     而且倒计时每 500ms 自我纠正一次（不依赖客户端本地长计时）；
+    #   · 本类型：只在**触发/解除**那一刻发一条，携带精确的 locked_until ——
+    #     前端用它做“事件级”反应（Toast、新闻横幅、按钮立刻解禁）。
+    #   只做后者的话，重连的客户端不知道当前锁没锁；
+    #   只做前者的话，触发时就只能靠 500ms 后的下一帧才发现（体验上像卡顿）。
+    CIRCUIT_BREAKER = "circuit_breaker"
+
 
 # 允许「队列满时丢弃」的消息类型。
 # 行情是可再生的：丢一帧 tick，500ms 后就又来一帧，不影响正确性；
 # 但强平通知、公告、交易结果必须送达 —— 队列满说明该客户端已经彻底跟不上，
 # 这时直接断开比悄悄丢掉关键消息更安全（前端会自动重连并补齐状态）。
+#
+# ⚠️ `circuit_breaker` **不**列入可丢弃：它是状态变更通知，
+#    丢掉一帧 tick 只是晚 500ms 知道（下一帧还有 locked），
+#    但丢掉解除通知会让前端**多禁用 5 分钟**（或触发时少一个提示）。
+#    它频率极低（只在触发/解除时发生），不值得为省流量去丢。
 DROPPABLE_TYPES: frozenset[str] = frozenset({WsMessageType.TICK.value})
 
 

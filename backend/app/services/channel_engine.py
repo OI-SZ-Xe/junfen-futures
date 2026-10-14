@@ -36,6 +36,7 @@ from app.core.redis_guard import redis_available_now, run_redis_task
 from app.models.base import ChannelMode, ChannelStatus
 from app.models.channel import Channel
 from app.services import market
+from app.services import market_circuit
 from app.services.broadcast import broadcast_market
 from app.services.engine import (
     EVENT_TYPES,
@@ -311,6 +312,9 @@ async def broadcast_prices(
         event_tag=event_tag,
         channel_id=int(channel_id),
         averages=engine.snapshot_quantities_as_float() if engine is not None else None,
+        # ★ 熔断状态（本频道自己那份）：前端据此显示倒计时与禁用开仓按钮。
+        #   ⚠️ 必须用本频道的 scope —— 用全局的会让频道页显示错品种的锁。
+        locked=market_circuit.locked_map(market_circuit.scope_of(channel_id)),
     )
     if entry is not None:
         entry.broadcast_count += 1

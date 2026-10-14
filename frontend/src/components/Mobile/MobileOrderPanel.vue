@@ -34,7 +34,7 @@ import { computed, ref, watch } from 'vue'
 
 import LeverageSlider from '@/components/OrderPanel/LeverageSlider.vue'
 import OrderTypeTabs from '@/components/OrderPanel/OrderTypeTabs.vue'
-import { useGameStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+import { useGameStore, useMarketStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
 import { formatBalance, formatMoney, formatPrice } from '@/utils/format'
 import { parseNumberInput, type NumberInputValue } from '@/utils/numberInput'
 import { computeMaxQuantity, estimateRequired, FUNDS_BUFFER } from '@/utils/orderMath'
@@ -62,6 +62,7 @@ const symbolStore = useSymbolStore()
 const positionStore = usePositionStore()
 const userStore = useUserStore()
 const gameStore = useGameStore()
+const marketStore = useMarketStore()
 
 // ===========================================================================
 // 表单状态
@@ -105,6 +106,28 @@ const leverage = ref(0)
 const orderType = ref<OrderType>('market')
 
 const submitting = computed(() => positionStore.submitting)
+
+/**
+ * ★ 行情熔断（2026-10-13）：该品种剩余锁定秒数（0 = 未锁定）。
+ *
+ * 口径与行情列表 / K 线横幅 / 桌面下单面板**共用 marketStore 的同一个函数**；
+ * 四处各算一遍必然会出现“同一秒显示 4:32 与 4:33”（docs/09 S8）。
+ */
+const lockedSeconds = computed(() => marketStore.lockSecondsLeft(symbol.value))
+/** 熔断倒计时文案（如 `4:32`） */
+const lockedText = computed(() => marketStore.lockCountdownText(symbol.value))
+
+/** 熔断中——开仓按钮的禁用开关（抽成布尔，避免模板里同一条件写 4 遍） */
+const isLocked = computed(() => lockedSeconds.value > 0)
+const openLockTitle = computed(
+  () => `熔断中，剩余 ${lockedText.value}（可平仓，不可开仓）`,
+)
+const buyTitle = computed(() =>
+  isLocked.value ? openLockTitle.value : `买入（做多）${symbolName.value}`,
+)
+const sellTitle = computed(() =>
+  isLocked.value ? openLockTitle.value : `卖出（做空）${symbolName.value}`,
+)
 
 // ===========================================================================
 // 派生
@@ -475,6 +498,20 @@ async function submit(side: OrderSide): Promise<void> {
     </div>
 
     <!-- ================= 常驻底部操作栏 ================= -->
+    <!--
+      ★★ 行情熔断提示（2026-10-13）
+      ⚠️ 手机端**同样需要**：后端在两端都拦开仓（它是一个接口），
+        只在桌面端禁用按钮，手机端就会变成“点了没反应”。
+    -->
+    <p
+      v-if="lockedSeconds > 0"
+      class="shrink-0 border-t border-warning/40 bg-warning/10 px-3 py-2 text-center text-caption text-warning"
+      data-testid="mobile-order-circuit-lock"
+      :data-locked-code="symbol"
+    >
+      ⚡ 熔断中，剩余 <span class="num-mono">{{ lockedText }}</span>（可平仓，不可开仓）
+    </p>
+
     <!-- 游客提示：先说明限制，再禁用按钮（而不是让玩家填完单才被告知） -->
     <p
       v-if="!userStore.isLoggedIn"
@@ -494,8 +531,8 @@ async function submit(side: OrderSide): Promise<void> {
       <button
         type="button"
         class="h-14 flex-1 whitespace-nowrap rounded-btn bg-down-solid text-title-md font-semibold text-white transition-opacity active:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
-        :disabled="submitting || !quantityValid"
-        :title="`卖出（做空）${symbolName}`"
+        :disabled="submitting || !quantityValid || isLocked"
+        :title="sellTitle"
         :data-tour="'mobile-btn-sell'"
         @click="submit('sell')"
       >
@@ -505,8 +542,8 @@ async function submit(side: OrderSide): Promise<void> {
       <button
         type="button"
         class="h-14 flex-1 whitespace-nowrap rounded-btn bg-up-solid text-title-md font-semibold text-white transition-opacity active:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
-        :disabled="submitting || !quantityValid"
-        :title="`买入（做多）${symbolName}`"
+        :disabled="submitting || !quantityValid || isLocked"
+        :title="buyTitle"
         data-tour="mobile-btn-buy"
         @click="submit('buy')"
       >

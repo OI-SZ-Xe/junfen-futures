@@ -63,7 +63,8 @@ from app.models.order import Order
 from app.models.position import Position
 from app.models.tick import Tick
 from app.models.user import User
-from app.services import broadcast, market
+from app.services import broadcast, market, market_circuit
+from app.services import circuit_notify
 from app.services.engine import ModeAEngine, now_ms
 from app.services.liquidation import check_liquidation
 from app.services.position import money, now_utc
@@ -161,6 +162,8 @@ class TickStats:
     redis_degraded: bool = False
     # 本 tick 行情被推送给多少个 WebSocket 连接（0 = 无人在线，属正常）
     clients_notified: int = 0
+    # ★ 本 tick **新**触发熔断的品种（已熔断的不重复计）
+    circuit_triggered: List[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -186,6 +189,7 @@ class TickStats:
             "degraded": self.degraded,
             "redis_degraded": self.redis_degraded,
             "clients_notified": self.clients_notified,
+            "circuit_triggered": list(self.circuit_triggered),
             "db_skipped": list(self.db_skipped),
             "errors": list(self.errors),
         }
@@ -242,6 +246,33 @@ async def run_tick() -> TickStats:
         logger.exception("分数同步失败（行情不受影响）: %s", exc)
         stats.errors.append("quantities")
 
+    # ---- 步骤 2.7：行情熔断（观察 + 触发）----
+    # ★★ 为什么每 tick 都要观察（而不是只在事件/插针时看）：
+    #   熔断口径是**滚动 5 分钟窗口**（Q1），而价格每 500ms 变一次 ——
+    #   只看事件的话，“慢慢磨” 15 分钟凑出 15% 跌幅这种情形永远触发不了。
+    #
+    # ★ 顺序提醒：必须在 engine.tick() 之后（拿到本帧价格）、在广播之前
+    #   （这样本帧的 tick 载荷就能带上 locked，前端不用多等一帧）。
+    #
+    # ★ 容错：用 try 包住且不影响主流程 —— 熔断出问题绝不能让行情停摆。
+    try:
+        # 惰性恢复（每进程每作用域只试一次）：重启后窗口与锁不丢。
+        # ⚠️ 放在 observe 之前：否则首个 tick 会把“从空窗口开始”这个错误状态
+        #    当成既成事实（而恢复本可以给它 5 分钟的完整窗口）。
+        await market_circuit.load_scopes_from_redis([market_circuit.GLOBAL_SCOPE])
+        triggered = market_circuit.observe(market_circuit.GLOBAL_SCOPE, prices, now=ts)
+        stats.circuit_triggered = [event.symbol for event in triggered]
+        if triggered:
+            # 广播 + 新闻 + 落库（内部逐项隔离，单个品种失败不影响其它）
+            await circuit_notify.publish_triggers(
+                triggered, lock_s=market_circuit.current_params().lock_s
+            )
+        # 尽力而为地落 Redis（带限频与降采样，不可用时静默跳过）
+        await market_circuit.persist_scopes([market_circuit.GLOBAL_SCOPE], now=ts)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("行情熔断检查失败（行情不受影响）: %s", exc)
+        stats.errors.append("circuit_breaker")
+
     # ---- 步骤 3：广播（推送给所有 WebSocket 连接）----
     # 经 services.broadcast：内部已吞掉所有异常（广播失败不能影响行情推进）。
     try:
@@ -254,6 +285,8 @@ async def run_tick() -> TickStats:
             #     前端可能中途刷新/重连，若只在变化时带，它就永远不知道当前分数；
             #     而且一个 11 键的小字典在 JSON 里的开销可以忽略（相比 prices）。
             averages=engine.snapshot_quantities_as_float(),
+            # ★ 熔断中的品种与剩余秒数（状态通道，见 broadcast_market 的 locked 说明）
+            locked=market_circuit.locked_map(market_circuit.GLOBAL_SCOPE, now=ts),
         )
         if LOG_TICK_BROADCAST:
             logger.info(
@@ -531,6 +564,33 @@ async def _match_limit_orders_job() -> tuple[int, int, int]:
                 else current >= limit_price
             )
             if not reached:
+                continue
+
+            # ---- 2.5 行情熔断（2026-10-13）：不成交、**不撤单**，继续保持 pending ----
+            #
+            # ★★ 为什么在这里拦（而不是在 services/trade.fill_limit_order 里）：
+            #   本函数的职责就是「**该不该成交**」的判断（见它自己的 docstring），
+            #   而 fill_limit_order 的契约是「要么成交、要么置 cancelled」——
+            #   在那里“不成交”会被调用方计成撤单数，行为就不是我们想要的。
+            #
+            # ★★ 为什么要拦：不拦的话，玩家可以在熔断前挂一堆限价单，
+            #   锁定期内集中成交 —— 等于熔断被静默绕过。
+            #
+            # ★★ 为什么是“保持 pending”而不是像 P4（余额不足）那样撤单：
+            #   P4 与「开仓即爆」都是**永久**不可成交的条件（钱不会凭空回来、
+            #   保证金率不会因为等待而变好），所以撤单是合理的；
+            #   而熔断**按定义就是临时的**（最多 5 分钟，而挂单有效期 3 分钟）。
+            #   玩家并没有在锁定期内做任何动作，把他们的挂单撤掉属于额外惩罚。
+            #   保持 pending 的后果也自洽：解锁后若还没过期就会正常成交，
+            #   过期则走上面第 1 步的过期分支。
+            order_scope = market_circuit.scope_of(order.channel_id)
+            if market_circuit.is_locked(order_scope, order.symbol):
+                logger.info(
+                    "限价单因行情熔断暂不成交（保持挂单）: order_id=%s %s 剩余 %ds",
+                    order.id,
+                    order.symbol,
+                    market_circuit.remaining_seconds(order_scope, order.symbol),
+                )
                 continue
 
             # ---- 3) 达价 → 尝试成交 ----

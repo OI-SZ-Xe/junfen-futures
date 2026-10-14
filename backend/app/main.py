@@ -125,6 +125,43 @@ async def _on_startup() -> None:
             raise
         logger.warning("开发环境继续运行（将使用代码内置的默认上限参数）")
 
+    # ---- 2.6 ★ 行情熔断参数 + 状态恢复（2026-10-13）----
+    # 参数与分数上限保护同理：从 .env 读入并校验，越界就让**启动失败**。
+    try:
+        from app.services.market_circuit import (
+            GLOBAL_SCOPE,
+            load_scopes_from_redis,
+            load_settings_into_circuit,
+        )
+
+        params = load_settings_into_circuit()
+        logger.info(
+            "行情熔断已启用：窗口 %ds / 阈值 %s%% / 锁定 %ds",
+            params.window_s,
+            float(params.pct) * 100,
+            params.lock_s,
+        )
+        # ★ 恢复 Mode A（全局）的窗口历史与锁 —— 否则重启后：
+        #   · 窗口空着 → 重启后头 5 分钟内的 15% 波动**熔断不了**（静默失效）；
+        #   · 之前的锁丢失 → 玩家可以立即在正在崩的科目上加仓。
+        #   ⚠️ 频道作用域**不在这里**恢复：频道引擎是按需创建（ensure_engine），
+        #      频道注册表在启动时是空的。它们由各自的 tick 任务惰性恢复
+        #      （见 tasks/channel_tick_task.py），语义一致且不用扫库。
+        #   ⚠️ 失败只警告：熔断坏了不该阻止整个服务启动（行情仍可用）。
+        if redis_ok:
+            try:
+                restored = await load_scopes_from_redis([GLOBAL_SCOPE])
+                if restored:
+                    logger.info("已从 Redis 恢复 %d 个品种的熔断窗口历史", restored)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("恢复熔断状态失败（将从空窗口开始）: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        # 参数写错属于部署错误：生产直接启动失败，避免“带着错阈值静默运行”
+        logger.exception("行情熔断参数注入失败: %s", exc)
+        if settings.is_production:
+            raise
+        logger.warning("开发环境继续运行（将使用代码内置的默认熔断参数）")
+
     # ---- 3. 把 Redis 里的最新行情刷进内存镜像 ----
     # 不做这一步的话，进程启动后的一段时间内 get_current_price 会返回「初始价」，
     # 前端会看到价格先从初始值跳变到真实值。
