@@ -23,9 +23,34 @@ from app.services import market_circuit
 from app.services.engine import now_ms
 from app.services.engine.symbols import SYMBOLS
 
-# 时间基准必须是**真实当前时间**（模块里有一部分路径读真实时钟，
-# 用固定的过去时间会让锁“一创建就过期”）。
+# 时间基准
+# ------------------------------------------------------------------
+# ⚠️ 下面的 T0 是**导入期**快照，只适合那些**显式把 now 传进去**的用例
+#    （本文件绝大多数用例都是这么写的：observe(..., now=T0) / is_locked(..., T0)），
+#    它们与真实时钟无关 → 完全确定性。
+#
+# ★★ 但**需要“锁对真实时钟仍然有效”**的用例（如下面 TestTradeGate 里那条真跑
+#    place_order 的）**不能**用 T0 —— 因为：
+#      · pytest 会先**导入（收集）全部测试模块**，再开始执行；
+#      · 于是 T0 与用例真正执行的时刻可以相差**几分钟**（全量跑时尤其明显）；
+#      · 而 market_circuit 的一部分路径（is_locked / place_order 的门）用的是**真实时钟**，
+#        锁定只有 CIRCUIT_BREAKER_LOCK_S（默认 300s）——
+#        超过 300s 就变成“锁一创建就已经过期”（这正是 T0 原来那条注释担心的事，
+#        只是当时没想到全量跑也会触发）。
+#    实测：全量跑到 72% 时正好越过 300s → “单跑绿、全量红”的偶发失败。
+#    ⇒ 这类用例请在用例内部用 `now_ms()` **现场取时**（见 fresh_now() 的说明）。
 T0 = now_ms()
+
+
+def fresh_now() -> int:
+    """取**当前**真实时间（毫秒）。
+
+    给「需要锁对真实时钟有效」的用例用：锁定 300s 内若用例已执行完，
+    place_order 内部的真实时钟判定就能看到锁。
+
+    ⚠️ 不要用它去替换上面那些**显式传 now** 的用例 —— 那些必须保持确定性。
+    """
+    return now_ms()
 
 
 @pytest.fixture(autouse=True)
@@ -258,6 +283,12 @@ class TestTradeGate:
             **User ORM 实例**；传 dict 进去只会在后面报 AttributeError。
         ⇒ 服务层用例应像 test_trade.py 那样**直接造 ORM 对象**（同一个 `session`），
           这也正是本文件其它用例的形态（纯逻辑 + 服务层）。
+
+        ★ 时间基准必须**在本用例内现场取**（见文件头 fresh_now 的说明）：
+          本用例要让锁对**真实时钟**有效，因为 `place_order` 内部的熔断门
+          （`market_circuit.is_locked`）用的是 `now_ms()`，而这个检查点**没有**
+          可注入的 now 参数。用模块级 T0 会因 导入→执行 的时间差（全量跑可达几分钟）
+          超过 300s 锁定时长而失败（实测：单跑绿、全量跑到 72% 红）。
         """
         from sqlalchemy import select
 
@@ -275,10 +306,12 @@ class TestTradeGate:
         await session.flush()
 
         price = market.get_current_price("MAT")
+        t = fresh_now()  # ★ 现场取时（见 docstring）
 
-        market_circuit.observe("global", {"MAT": price}, now=T0)
-        market_circuit.observe("global", {"MAT": price * Decimal("0.8")}, now=T0)
-        assert market_circuit.is_locked("global", "MAT")
+        market_circuit.observe("global", {"MAT": price}, now=t)
+        market_circuit.observe("global", {"MAT": price * Decimal("0.8")}, now=t)
+        # 显式传 t：与 post 出去的锁同一基准，断言不受执行耗时影响
+        assert market_circuit.is_locked("global", "MAT", t)
 
         with pytest.raises(SymbolLockedError) as excinfo:
             await place_order(session, holder, "MAT", "buy", 1, 1)
