@@ -111,9 +111,12 @@ async def broadcast_market(
     载荷按设计文档 15.3：{"prices": {symbol: price}}，附带 event_tag 便于前端标记
     「这一帧受某事件影响」。
 
-    :param channel_ids: 指定多个目标频道；None 且 channel_id 为全局 → 广播给所有连接
-    :param averages:    ★ 分数系统改造新增：当前均分/总分（键集与 prices 对齐）。
-        前端用它更新「均分」那一列 —— 考试后分数会变，不随帧下发的话
+    :param channel_ids: 指定多个目标频道；None 且 channel_id 为全局 → 广播给所有连接。
+        ★ 多目标时会**为每个频道单独构造信封**（信封里的 `channel_id` = 该频道），
+          而不是“同一个信封发给多个房间”—— 后者会让频道客户端按域过滤时把帧丢掉
+          （见函数内那段注释与 `frontend/src/utils/websocket.isMarketFrameForChannel`）。
+          即：调用本参数时，`channel_id` 参数被**忽略**（不再参与信封构造）。
+    :param averages:    ★ 分数系统改造新增：当前均分/总分（键集与 prices 对齐）。        前端用它更新「均分」那一列 —— 考试后分数会变，不随帧下发的话
         前端永远停在开局值（本轮要修的正是这个）。
         None 表示不下发该字段（兼容旧调用方与旧测试）。
     :param locked:      ★ 行情熔断新增：已熔断品种的**剩余秒数** {symbol: 秒}。
@@ -141,6 +144,37 @@ async def broadcast_market(
         else {}
     )
 
+    if channel_ids is not None:
+        # ★★ 【多目标广播：每个频道必须拿到**自己的**信封】—— 2026-10-16 修
+        #
+        # 【旧实现】把**同一个** message 交给 manager.broadcast_many()：
+        #   message 的 channel_id 是参数默认值 GLOBAL_CHANNEL_ID（0）——
+        #   于是发给频道 3 的帧，信封里写的却是「大厅」。
+        #
+        # 【为什么这是 bug（不是“只是标签不好看”）】
+        #   前端 `utils/websocket.isMarketFrameForChannel` 会按信封的 channel_id
+        #   判定“这帧是不是我这个域的”，不是就**丢弃**（fail-closed）；
+        #   而频道页自身的 expectedChannelId = 3，信封却是 0 →
+        #   **频道客户端会把每一帧都丢掉** ⇒ 多目标行情在界面上“什么都不发生”，
+        #   且服务端不报任何错（日志只会显示“入队成功 N 条”）。
+        #   这与 A262/A263 修的那个 bug 是**同一类**：受众范围与信封里的域必须一致。
+        #
+        # 【修法】按频道逐个构造信封（channel_id=目标频道），再定向发到该房间。
+        #   · 用 dict.fromkeys 去重且**保序**（避免同一频道被发两遍）；
+        #   · 一条连接只属于一个房间（manager.connect 时注册 room），
+        #     因此逐房间发送不会让同一连接收到两帧 —— 与原来 broadcast_many
+        #     的去重效果等价。
+        total = 0
+        for target in dict.fromkeys(int(c) for c in channel_ids):
+            scoped = build_message(
+                WsMessageType.TICK,
+                payload,
+                channel_id=target,
+                timestamp=ts,
+            )
+            total += await _safe_broadcast("market", manager.broadcast(target, scoped))
+        return total
+
     message = build_message(
         WsMessageType.TICK,
         payload,
@@ -148,8 +182,6 @@ async def broadcast_market(
         timestamp=ts,
     )
 
-    if channel_ids is not None:
-        return await _safe_broadcast("market", manager.broadcast_many(list(channel_ids), message))
     if channel_id == GLOBAL_CHANNEL_ID:
         # ★★ 【行情帧只发给大厅，绝不能 broadcast_all】2026-10-13 修
         #
