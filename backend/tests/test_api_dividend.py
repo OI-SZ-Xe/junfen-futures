@@ -113,7 +113,7 @@ class TestBasics:
         assert resp.status_code == 401
 
     async def test_shape(self, client, make_user):
-        """★ 返回三块：rules / mine / schedule，且字段齐全。"""
+        """★ 返回四块：rules / mine / schedule / dividend_symbols（+ offline_penalty），字段齐全。"""
         await make_user("div_basic", PASSWORD)
         headers = await _login(client, "div_basic")
 
@@ -121,7 +121,20 @@ class TestBasics:
         assert resp.status_code == 200, resp.text
         body = resp.json()
 
-        assert set(body.keys()) == {"rules", "mine", "schedule", "dividend_symbols"}
+        # ⚠️ 【2026-10-15 修正】原断言漏了 `offline_penalty`（挂机惩罚的规则文案）。
+        #    它是 `bd6254c`（分数系统那一批）加进接口的，而本文件最后一次改动
+        #    在 `176a77c` —— 比它更早，所以这条断言**在加功能时忘了同步**，
+        #    之后一直是红的（与本次并发/清理改造无关，已用 git 核对）。
+        #    前端分红面板靠它显示「离线收益 ×0.1」的提示，是刻意下发的字段。
+        assert set(body.keys()) == {
+            "rules",
+            "mine",
+            "schedule",
+            "dividend_symbols",
+            "offline_penalty",
+        }
+        # 挂机惩罚：至少要能看出“开没开”与倍数（文案由后端生成，前端只展示）
+        assert set(body["offline_penalty"].keys()) >= {"enabled", "multiplier"}
 
         assert set(body["mine"].keys()) == {
             "received_total",
