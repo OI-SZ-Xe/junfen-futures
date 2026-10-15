@@ -59,7 +59,45 @@ from scripts.seed_data import (
     seed_super_director,
 )
 
-settings = get_settings()
+# ⚠️⚠️ 【不要把 `settings = get_settings()` 写成模块级常量】（2026-10-16 修正）
+#
+# 本文件原先在模块级捕获了 `settings = get_settings()` 这个**导入期快照**，
+# 后续所有 monkeypatch 都打在这个对象上。那时它是有效的 ——
+# 因为 `get_settings()` 是 lru_cache 单例，导入期的对象与运行期拿到的**本是同一个**。
+#
+# 但只要**任何**用例调过一次 `reset_settings_cache()`，缓存就会被清空，
+# 之后第一次 `get_settings()` 会**新建另一个 Settings 实例**并被缓存下来：
+# 于是“快照”与“当前单例”变成两个不同对象，本文件的所有补丁**全部失效**，
+# 而报错信息（如“期望 fallback_director、实际 superdirector”）完全看不出
+# 与“配置缓存”有关 —— 看起来像产品丢了配置，实际是测试隔离问题。
+#
+# ★ 实测（本文件的 4 个用例就是这么挂的）：
+#     pytest tests/test_seed_data.py                      → 43 passed（单跑全绿）
+#     pytest tests/test_offline_income.py tests/test_seed_data.py → 4 failed
+#   即：触发条件是**跨文件顺序**，单跑永远发现不了。
+#
+# ★ 这个坑在项目里**早已记录**过：
+#     · docs/08 的 **A31**（“测试里能不能用 reset_settings_cache()” → 不能随便用）
+#     · tests/test_runtime_config.py 文件头（“本文件为什么不用 setenv + reset_settings_cache”）
+#   A31 里写得很清楚：一旦清缓存，seed 的用例就会失败，且报错看不出原因。
+#   本次是那个行为被**重新引入**（挂机惩罚那轮的用例，见下）。
+#   ⇒ 所以现在的做法是双保险：
+#       ① 不再使用导入期快照，一律在**使用时**取当前单例（本函数）；
+#       ② 清掉那个无意义、又 harming others 的 reset_settings_cache() 调用
+#          （在 test_offline_income.py，它写在断言**之后**，对自己没用、只污染别人）。
+#
+# ⚠️ 请**不要**把下面这个函数改回模块级常量 —— 那正是这次 4 个用例挂掉的原因。
+def live_settings():  # noqa: ANN201 - 返回 Settings 实例（此处不需精确渐进类型）
+    """取**当前**的配置单例（而非导入期快照）。
+
+    :return: `app.core.config.Settings` 的当前单例
+
+    用法：`monkeypatch.setattr(live_settings(), "FIELD", value)`。
+    `seed_data` 内部也是调 `get_settings()`，两者在同一个用例里必然返回**同一个对象**，
+    因此补丁一定可见 —— 不依赖“缓存从没被清过”这个隐含前提。
+    """
+    return get_settings()
+
 
 TEST_DIRECTOR_NAME = "seed_test_director"
 TEST_DIRECTOR_PASSWORD = "SeedTest!2026"
@@ -113,9 +151,13 @@ async def verify_session(seed_engine) -> AsyncSession:  # noqa: ANN001
 
 @pytest.fixture
 def configured_director(monkeypatch):
-    """把超管用户名/密码注入 settings（run_seed 走的是 settings）。"""
-    monkeypatch.setattr(settings, "SUPER_DIRECTOR_USERNAME", TEST_DIRECTOR_NAME)
-    monkeypatch.setattr(settings, "SUPER_DIRECTOR_PASSWORD", TEST_DIRECTOR_PASSWORD)
+    """把超管用户名/密码注入 settings（run_seed 走的是 settings）。
+
+    ⚠️ 必须用 `live_settings()`（取当前单例），不能用导入期快照 —— 理由见文件头。
+    """
+    live = live_settings()
+    monkeypatch.setattr(live, "SUPER_DIRECTOR_USERNAME", TEST_DIRECTOR_NAME)
+    monkeypatch.setattr(live, "SUPER_DIRECTOR_PASSWORD", TEST_DIRECTOR_PASSWORD)
     return TEST_DIRECTOR_NAME, TEST_DIRECTOR_PASSWORD
 
 
@@ -435,14 +477,15 @@ class TestSeedSuperDirector:
         await seed_session.commit()
         assert action == "skipped"
         assert name == ""
-        assert await fetch_user(verify_session, settings.SUPER_DIRECTOR_USERNAME) is None
+        assert await fetch_user(verify_session, live_settings().SUPER_DIRECTOR_USERNAME) is None
 
     async def test_none_username_falls_back_to_settings(
         self, seed_session, verify_session, monkeypatch
     ):
         """username=None（未提供）→ 从 settings 读取（CLI 走的路径）。"""
-        monkeypatch.setattr(settings, "SUPER_DIRECTOR_USERNAME", "fallback_director")
-        monkeypatch.setattr(settings, "SUPER_DIRECTOR_PASSWORD", "Fallback!2026")
+        live = live_settings()
+        monkeypatch.setattr(live, "SUPER_DIRECTOR_USERNAME", "fallback_director")
+        monkeypatch.setattr(live, "SUPER_DIRECTOR_PASSWORD", "Fallback!2026")
 
         action, name = await seed_super_director(seed_session, username=None)
         await seed_session.commit()
@@ -452,8 +495,9 @@ class TestSeedSuperDirector:
 
     async def test_reads_from_settings(self, seed_session, verify_session, monkeypatch):
         """不传参数时从 settings 读取用户名与密码。"""
-        monkeypatch.setattr(settings, "SUPER_DIRECTOR_USERNAME", "from_settings_director")
-        monkeypatch.setattr(settings, "SUPER_DIRECTOR_PASSWORD", "FromSettings!2026")
+        live = live_settings()
+        monkeypatch.setattr(live, "SUPER_DIRECTOR_USERNAME", "from_settings_director")
+        monkeypatch.setattr(live, "SUPER_DIRECTOR_PASSWORD", "FromSettings!2026")
 
         action, name = await seed_super_director(seed_session)
         await seed_session.commit()
@@ -646,33 +690,37 @@ class TestCli:
         """
         from scripts.seed_data import reset_guard
 
-        monkeypatch.setattr(settings, "APP_ENV", "production")
+        live = live_settings()
+        monkeypatch.setattr(live, "APP_ENV", "production")
         args = argparse.Namespace(reset=True, dry_run=False, force=False, quiet=True)
-        assert reset_guard(args, settings) == 2
+        assert reset_guard(args, live) == 2
 
     def test_production_allows_reset_with_force(self, monkeypatch):
         """加 --force 后守卫放行（返回 None）。"""
         from scripts.seed_data import reset_guard
 
-        monkeypatch.setattr(settings, "APP_ENV", "production")
+        live = live_settings()
+        monkeypatch.setattr(live, "APP_ENV", "production")
         args = argparse.Namespace(reset=True, dry_run=False, force=True, quiet=True)
-        assert reset_guard(args, settings) is None
+        assert reset_guard(args, live) is None
 
     def test_development_reset_is_allowed(self, monkeypatch):
         """开发环境不加 --force 也放行（不需要每次都敲 --force）。"""
         from scripts.seed_data import reset_guard
 
-        monkeypatch.setattr(settings, "APP_ENV", "development")
+        live = live_settings()
+        monkeypatch.setattr(live, "APP_ENV", "development")
         args = argparse.Namespace(reset=True, dry_run=False, force=False, quiet=True)
-        assert reset_guard(args, settings) is None
+        assert reset_guard(args, live) is None
 
     def test_production_without_reset_is_allowed(self, monkeypatch):
         """生产环境普通灌数据（不带 --reset）不受限制 —— 部署流程就是这步。"""
         from scripts.seed_data import reset_guard
 
-        monkeypatch.setattr(settings, "APP_ENV", "production")
+        live = live_settings()
+        monkeypatch.setattr(live, "APP_ENV", "production")
         args = argparse.Namespace(reset=False, dry_run=False, force=False, quiet=True)
-        assert reset_guard(args, settings) is None
+        assert reset_guard(args, live) is None
 
     def test_detects_missing_schema_error(self):
         """能识别「表不存在」类错误，从而给出「先跑迁移」的提示。"""

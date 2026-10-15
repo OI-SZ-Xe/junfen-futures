@@ -27,7 +27,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.core.config import get_settings, reset_settings_cache
+from app.core.config import get_settings
 from app.models.audit import AuditLog
 from app.models.base import PositionSide, PositionStatus
 from app.models.position import Position
@@ -105,8 +105,16 @@ class TestPenaltyRule:
         rule = offline_penalty_rule()
         assert rule["enabled"] is False
         assert "关闭" in rule["description"]
-        # 清理设置缓存（本项目踩过“缓存让配置看起来不生效”的坑）
-        reset_settings_cache()
+        # ★★ 【2026-10-16 修正】这里原来有一句 `reset_settings_cache()`，**已删除**。
+        #
+        # 为什么删（它直接造成 test_seed_data 的 4 个用例失败）：
+        #   · 它写在**断言之后** —— 对本用例的结果没有任何影响（改不了已发生的断言）；
+        #   · 而它把**全局配置缓存**清掉了，于是之后任何一次 `get_settings()`
+        #     都会新建另一个 Settings 实例；test_seed_data 用的是导入期快照，
+        #     补丁从此全部失效（报错是“期望 fallback_director、实际 superdirector”）。
+        #   · 实测：单跑本文件 17 passed；一旦把它排在 test_seed_data 之前就 4 failed。
+        # ⇒ 这正好是 **docs/08 A31** 裁定过的那件事：“测试里不能随便用 reset_settings_cache()”。
+        # 本用例需要「改配置」时只要 monkeypatch 单例属性即可（monkeypatch 会在收尾自动还原）。
         assert config_module is not None
 
     def test_apply_factor_quantizes_like_money(self):
