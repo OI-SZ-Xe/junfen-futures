@@ -58,6 +58,7 @@ declare module 'vue' {
     RooftopScreen: typeof import('./src/components/Rooftop/RooftopScreen.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    ScriptPanel: typeof import('./src/components/Director/ScriptPanel.vue')['default']
     SensitiveActionDialog: typeof import('./src/components/Director/SensitiveActionDialog.vue')['default']
     SettlementList: typeof import('./src/components/Settlement/SettlementList.vue')['default']
     SignalModal: typeof import('./src/components/Signal/SignalModal.vue')['default']
