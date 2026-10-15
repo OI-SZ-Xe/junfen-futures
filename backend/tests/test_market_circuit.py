@@ -241,22 +241,39 @@ class TestTradeGate:
         assert ErrorCode.SYMBOL_LOCKED == "SYMBOL_LOCKED"
         assert SymbolLockedError.status_code == 400
 
-    async def test_place_order_blocked_when_locked(self, session, make_user) -> None:
+    async def test_place_order_blocked_when_locked(self, session) -> None:
         """★ 熔断中开仓被拒（业务层真跑一次 place_order）。
 
         ⚠️ 必须是 `async def`：本项目的 pytest 用 pytest-asyncio，
-           `session` / `make_user` 都是异步夹具；漏了 async 会因为
-           “夹具是 async generator”而报错（而这里内部还要 await place_order）。
+           `session` 是异步夹具；漏了 async 会因为“夹具是 async generator”而报错
+           （而这里内部还要 await place_order）。
+
+        ★★ 【2026-10-16 修正】不再用 `make_user` 造人 —— 那是 **API 注册** 夹具。
+        它有两个不兼容的地方（旧写法 `await make_user(balance="1000000")` 直接报
+        `unexpected keyword argument 'balance'`）：
+          · 它的签名是 `(username, password=...)`，**不接受 balance** ——
+            而且注册接口本身也不接受余额（初始资金由配置决定），
+            想“注册出一个有指定余额的账号”本来就做不到；
+          · 它返回的是 **(用户信息 dict, headers)**，而 `place_order` 需要的是
+            **User ORM 实例**；传 dict 进去只会在后面报 AttributeError。
+        ⇒ 服务层用例应像 test_trade.py 那样**直接造 ORM 对象**（同一个 `session`），
+          这也正是本文件其它用例的形态（纯逻辑 + 服务层）。
         """
         from sqlalchemy import select
 
+        from app.models.base import UserRole
         from app.models.user import User
         from app.services import market
         from app.services.engine.symbols import get_initial
         from app.services.trade import place_order
 
         market.set_prices_local({code: get_initial(code) for code in SYMBOLS})
-        user = await make_user(balance="1000000")
+
+        # 直接建 ORM 用户（与 test_trade.py 的 user 夹具同一做法）
+        holder = User(username="circuit_gate", role=UserRole.PLAYER, balance=Decimal("1000000"))
+        session.add(holder)
+        await session.flush()
+
         price = market.get_current_price("MAT")
 
         market_circuit.observe("global", {"MAT": price}, now=T0)
@@ -264,7 +281,7 @@ class TestTradeGate:
         assert market_circuit.is_locked("global", "MAT")
 
         with pytest.raises(SymbolLockedError) as excinfo:
-            await place_order(session, user, "MAT", "buy", 1, 1)
+            await place_order(session, holder, "MAT", "buy", 1, 1)
         assert excinfo.value.code == ErrorCode.SYMBOL_LOCKED
         assert excinfo.value.status_code == 400
 
