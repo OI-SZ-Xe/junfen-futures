@@ -1,5 +1,5 @@
 # 文件路径: backend/app/tasks/__init__.py
-# 用途: 后台任务包出口 —— 集中导出 7 类任务、调度器接口与统计对象，
+# 用途: 后台任务包出口 —— 集中导出 8 类任务、调度器接口与统计对象，
 #       让外部只需 `from app.tasks import ...` 而不必关心内部文件布局。
 #
 # 任务一览
@@ -11,6 +11,7 @@
 #   loan_task.run_loan_task()           30s    贷款计息（逾期扫描按小时节流）
 #   health_task.run_health_probe()      30s    依赖恢复探针（熔断开启时主动探测 DB/Redis）
 #   ws.manager.sweep_offline_presence   15s    在线状态巡检（断线冻结资金 / 重连解冻）
+#   cleanup_task.run_tick_cleanup()     3600s  ticks 表保留策略（删过期行情，防库爆）
 #
 # 降级保护
 # ------------------------------------------------------------------
@@ -26,6 +27,13 @@
 from __future__ import annotations
 
 from app.tasks.channel_tick_task import ChannelTickStats, reset_channel_tick_state, run_channel_tick
+from app.tasks.cleanup_task import (
+    CleanupStats,
+    count_expired_ticks,
+    reset_cleanup_counters,
+    run_tick_cleanup,
+    total_deleted_since_start,
+)
 from app.tasks.dividend_task import (
     CLASS_INTERVAL_S,
     PE_INTERVAL_S,
@@ -46,9 +54,11 @@ from app.tasks.loan_task import (
     run_overdue_check,
 )
 from app.tasks.scheduler import (
+    CLEANUP_INTERVAL_S,
     DIVIDEND_CHECK_INTERVAL_S,
     EVENT_CHECK_INTERVAL_S,
     JOB_CHANNEL_TICK,
+    JOB_CLEANUP,
     JOB_DIVIDEND,
     JOB_EVENT,
     JOB_HEALTH,
@@ -86,6 +96,7 @@ __all__ = [
     "reset_scheduler",
     "JOB_TICK",
     "JOB_CHANNEL_TICK",
+    "JOB_CLEANUP",
     "JOB_EVENT",
     "JOB_DIVIDEND",
     "JOB_LOAN",
@@ -95,6 +106,7 @@ __all__ = [
     "DIVIDEND_CHECK_INTERVAL_S",
     "LOAN_TICK_INTERVAL_S",
     "PRESENCE_SWEEP_INTERVAL_S",
+    "CLEANUP_INTERVAL_S",
     # ---- 恢复探针任务 ----
     "run_health_probe",
     "HealthProbeStats",
@@ -130,4 +142,10 @@ __all__ = [
     "LoanInterestSummary",
     "reset_loan_state",
     "OVERDUE_CHECK_INTERVAL_S",
+    # ---- ticks 表清理任务 ----
+    "run_tick_cleanup",
+    "CleanupStats",
+    "count_expired_ticks",
+    "total_deleted_since_start",
+    "reset_cleanup_counters",
 ]

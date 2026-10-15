@@ -56,6 +56,7 @@ from app.models.order import Order  # noqa: E402
 from app.models.position import Position  # noqa: E402
 from app.models.rooftop import RooftopRecord  # noqa: E402
 from app.models.settlement import Settlement  # noqa: E402
+from app.models.tick import Tick  # noqa: E402
 from app.models.trade import Trade  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.services.position import clear_price_cache  # noqa: E402
@@ -97,6 +98,10 @@ SQLITE_TABLES = [
     News.__table__,
     # 导演申请与审批历史（api/admin.py 的申请 / 审批 / 列表接口都要读它）
     DirectorApplication.__table__,
+    # ★ 行情 tick 历史（ticks）——「ticks 表保留策略」新增的清理任务要用它。
+    #   这张表**只写不读**（K 线走 Redis，见 tasks/cleanup_task.py 的说明），
+    #   但清理任务（DELETE + COUNT）必须能建表才能测。
+    Tick.__table__,
 ]
 
 

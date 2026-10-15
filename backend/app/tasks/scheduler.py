@@ -3,13 +3,15 @@
 #
 # 设计说明
 # ------------------------------------------------------------------
-# 【6 个任务与节奏】
+# 【8 个任务与节奏】
 #   tick      每 TICK_INTERVAL_MS（默认 500ms） 推进行情 + 撮合 + 爆仓巡检 + WebSocket 广播
 #   event     每 60 秒                           检查小测/月考/期末/适应性/黑天鹅 + 广播事件与新闻
 #   dividend  每 5 分钟                          班级与体育分红（体育每两轮一次）
 #   loan      每 30 秒                           贷款计息（逾期扫描按小时节流）
 #   health    每 30 秒                           依赖恢复探针（熔断开启时主动探测 DB/Redis）
 #   presence  每 15 秒                           在线状态巡检（断线冻结资金 / 重连解冻）
+#   channel_tick 每 TICK_INTERVAL_MS（频道版）      推进 Mode B / C 频道行情（每频道一个引擎）
+#   cleanup   每 TICK_CLEANUP_INTERVAL_S（1 小时）  ticks 表保留策略（删过期行情）
 #
 # 【单实例 + 合并 + 宽限】（job_defaults）
 #   max_instances=1    上一轮没跑完就不开新的一轮，避免 500ms 任务自我堆叠
@@ -62,11 +64,13 @@ __all__ = [
     "JOB_HEALTH",
     "JOB_PRESENCE",
     "JOB_CHANNEL_TICK",
+    "JOB_CLEANUP",
     "EVENT_CHECK_INTERVAL_S",
     "DIVIDEND_CHECK_INTERVAL_S",
     "LOAN_TICK_INTERVAL_S",
     "HEALTH_PROBE_INTERVAL_S",
     "PRESENCE_SWEEP_INTERVAL_S",
+    "CLEANUP_INTERVAL_S",
     "get_scheduler",
     "register_jobs",
     "start_scheduler",
@@ -91,6 +95,11 @@ JOB_PRESENCE: str = "presence"
 # 且它只遍历内存注册表（无 DB / Redis 往返），成本极低。
 JOB_CHANNEL_TICK: str = "channel_tick"
 
+# ticks 表保留策略（删过期行情，防数据库无上限增长）。
+# ★ 它跑得**很稀疏**（默认 1 小时一次），与 500ms 的 tick 完全不在一个量级：
+#   保留 48h 时，每小时只需删掉约一个小时的 7900 行 —— 开销可忽略。
+JOB_CLEANUP: str = "cleanup"
+
 # tick 间隔直接来自配置（TICK_INTERVAL_MS = 500）
 TICK_INTERVAL_MS: int = settings.TICK_INTERVAL_MS
 
@@ -112,6 +121,9 @@ HEALTH_PROBE_INTERVAL_S: int = settings.HEALTH_PROBE_INTERVAL_S
 # 在线状态巡检：断线超过 WS_OFFLINE_FREEZE_S 的用户将被冻结资金（设计文档 11.6），
 # 重新上线的用户会被解冻。扫描很快（只查「本进程见过的用户」），故 15 秒一次。
 PRESENCE_SWEEP_INTERVAL_S: int = settings.WS_PRESENCE_SWEEP_INTERVAL_S
+
+# ticks 表清理间隔（秒）：来自配置 TICK_CLEANUP_INTERVAL_S（默认 3600 = 1 小时）。
+CLEANUP_INTERVAL_S: int = settings.TICK_CLEANUP_INTERVAL_S
 
 
 # ===========================================================================
@@ -245,11 +257,22 @@ async def _job_channel_tick() -> Any:
     return await run_job_guarded(JOB_CHANNEL_TICK, run_channel_tick)
 
 
+async def _job_cleanup() -> Any:
+    """ticks 表保留策略：删掉超过保留期的行情 tick。
+
+    惰性导入（与其他 DB 类任务同一做法）：cleanup_task 会 import models，
+    放到模块级会让「只想要调度器」的场景也被迫加载整套 ORM。
+    """
+    from app.tasks.cleanup_task import run_tick_cleanup
+
+    return await run_job_guarded(JOB_CLEANUP, run_tick_cleanup)
+
+
 # ===========================================================================
 # 任务注册
 # ===========================================================================
 def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOScheduler:
-    """把 7 个任务注册到调度器（可重复调用，replace_existing=True）。
+    """把 8 个任务注册到调度器（可重复调用，replace_existing=True）。
 
     :return: 完成注册的调度器
     """
@@ -323,10 +346,28 @@ def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOSchedu
         replace_existing=True,
     )
 
+    # ticks 表保留策略：删过期行情（默认 1 小时一次）。
+    #
+    # ★ 宽限给了 10 分钟（而不是其它任务的几十秒）：
+    #   本任务允许「晚一点跑」，但**不该被跳过** —— 每跳过一次就少清一轮。
+    #   它没有实时性要求（保留期是 48 小时量级），宽容一点更安全。
+    target.add_job(
+        _job_cleanup,
+        trigger=IntervalTrigger(seconds=CLEANUP_INTERVAL_S),
+        id=JOB_CLEANUP,
+        name=f"ticks 表清理（{CLEANUP_INTERVAL_S}s）",
+        misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+    # 用**实际注册数**而不是写死的数字：
+    #   写死的话，以后加/删任务时这句日志会静默说谎（说 7 个而其实有 8 个），
+    #   而它正是排查“任务到底挂上没有”时第一眼看的东西。
+    job_count = len(target.get_jobs())
     logger.info(
         "已注册 %d 个后台任务：tick %dms / channel_tick %dms / event %ds / "
-        "dividend %ds / loan %ds / health %ds / presence %ds",
-        7,
+        "dividend %ds / loan %ds / health %ds / presence %ds / cleanup %ds",
+        job_count,
         TICK_INTERVAL_MS,
         TICK_INTERVAL_MS,
         EVENT_CHECK_INTERVAL_S,
@@ -334,6 +375,7 @@ def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOSchedu
         LOAN_TICK_INTERVAL_S,
         HEALTH_PROBE_INTERVAL_S,
         PRESENCE_SWEEP_INTERVAL_S,
+        CLEANUP_INTERVAL_S,
     )
     return target
 
