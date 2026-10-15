@@ -1111,7 +1111,7 @@ class TestLiquidation:
 
 
 class TestAfterLiquidationDecision:
-    """验证目标：设计文档 9.2 的三选一判定树逐条正确。"""
+    """验证目标：三选一判定树逐条正确（**2026-10-15 口径已修正**）。"""
 
     def test_labels_complete(self):
         """三种去向的按钮文案与需求一致。"""
@@ -1125,15 +1125,18 @@ class TestAfterLiquidationDecision:
         "assets,debt,expected,desc",
         [
             ("0", None, "buji", "归零且无欠款 → 布吉"),
-            ("-5000", None, "buji", "负数且无欠款 → 布吉"),
+            # ★★ 2026-10-15 修正：穿仓（资产<0）无欠款也是上天台。
+            #    旧表这里写的是 buji —— 那正是本次修的 bug。
+            ("-5000", None, "rooftop", "★ 负数（穿仓）且无欠款 → 上天台"),
             ("100", None, "stay", "有资产且无欠款 → 留在实验"),
             ("1000", "1000", "buji", "还完正好归零 → 布吉"),
             ("2000", "1000", "stay", "还完还有剩余 → 留在实验"),
             ("500", "1000", "rooftop", "还不上 → 上天台"),
+            ("-5000", "1000", "rooftop", "穿仓且有欠款 → 上天台"),
         ],
     )
     async def test_decision_tree(self, session, user, assets, debt, expected, desc):
-        """6 条判定分支（对应设计文档 9.2 伪代码的每个出口）。"""
+        """判定树的每个出口（含穿仓优先那一支）。"""
         user.balance = Decimal(assets)
         if debt is not None:
             session.add(

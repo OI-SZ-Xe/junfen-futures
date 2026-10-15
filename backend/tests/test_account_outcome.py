@@ -60,10 +60,14 @@ async def borrow(client, headers, amount: str) -> None:
 class TestDecideOutcomeCode:
     """`decide_outcome_code(total_assets, total_debt)` 的逐条边界。
 
-    判定树（设计文档 9.2）：
-        无欠款:   assets ≤ 0 → buji ; assets > 0 → stay
-        有欠款:   assets ≥ debt → 还完归零 ? buji : stay
-                  assets < debt → rooftop
+    判定树（**2026-10-15 用户拍板**）：
+        1) assets < 0        → rooftop（★★ 穿仓优先，不看欠款）
+        2) 无欠款:  assets == 0 → buji ; assets > 0 → stay
+        3) 有欠款:  assets ≥ debt → 还完归零 ? buji : stay
+                    assets < debt → rooftop
+
+    ⚠️ 本类里的 `test_no_debt_negative_assets_is_rooftop` 以前断言的是 **buji**
+       （旧口径把“资产<0”也归入布吉），已于 2026-10-15 随 bug 修复翻转。
     """
 
     def test_no_debt_zero_assets_is_buji(self):
@@ -71,10 +75,18 @@ class TestDecideOutcomeCode:
 
         assert decide_outcome_code(Decimal("0"), Decimal("0")) == "buji"
 
-    def test_no_debt_negative_assets_is_buji(self):
+    def test_no_debt_negative_assets_is_rooftop(self):
+        """★★ 穿仓（资产 < 0）且无欠款 → **上天台**。
+
+        这是 2026-10-15 修的那个 bug 的**回归用例**：
+          旧实现写的是 `return "buji" if total_assets <= 0 else "stay"`，
+          把「资产＝0」与「资产＜0」混成一个条件，于是穿仓被判成布吉。
+          现场：总资产 -2,440,000,000,000.00、总欠款 0.00 → 系统说「离开鹏城实验」。
+        ⚠️ 写成 `<= 0` 就会立刻变红 —— 这正是它存在的意义。
+        """
         from app.services.liquidation import decide_outcome_code
 
-        assert decide_outcome_code(Decimal("-1"), Decimal("0")) == "buji"
+        assert decide_outcome_code(Decimal("-1"), Decimal("0")) == "rooftop"
 
     def test_no_debt_positive_assets_is_stay(self):
         from app.services.liquidation import decide_outcome_code
@@ -111,6 +123,58 @@ class TestDecideOutcomeCode:
 
         assert decide_outcome_code(Decimal("0"), Decimal("1")) == "rooftop"
 
+    # -------------------------------------------------------------------
+    # ★ 2026-10-15 按用户给的 8 条边界逐条补齐（正是这个 bug 的完整回归面）
+    # -------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        "assets,debt,expected,desc",
+        [
+            ("-1", "0", "rooftop", "★ 资产<0、欠款=0 → 上天台（本次 bug 场景）"),
+            ("-1", "100", "rooftop", "资产<0、欠款>0 → 上天台"),
+            ("0", "0", "buji", "资产=0、欠款=0 → 布吉"),
+            ("0", "1", "rooftop", "资产=0、欠款>0 → 上天台"),
+            ("100", "0", "stay", "资产>0、欠款=0 → 留在实验"),
+            ("100", "100", "buji", "资产=欠款>0 → 布吉（正好还清）"),
+            ("200", "100", "stay", "资产>欠款>0 → 留在实验"),
+            ("50", "100", "rooftop", "资产<欠款 → 上天台"),
+            # 额外：穿仓的极端值（截图里那种 -2.44e12）
+            ("-2440000000000", "0", "rooftop", "★ 截图场景：巨额穿仓 + 无欠款 → 上天台"),
+        ],
+    )
+    def test_outcome_boundary_table(self, assets, debt, expected, desc):
+        from app.services.liquidation import decide_outcome_code
+
+        assert decide_outcome_code(Decimal(assets), Decimal(debt)) == expected, desc
+
+    def test_negative_assets_ignores_debt(self):
+        """★ 穿仓与欠款**无关**：有无欠款都应上天台。
+
+        为什么值得单独一条：新口径把“穿仓”放在第一支、不看欠款 ——
+        若将来有人把它合进“有欠款”那一支，这条会立刻变红。
+        """
+        from app.services.liquidation import decide_outcome_code
+
+        for debt in ("0", "1", "100000", "999999999"):
+            assert decide_outcome_code(Decimal("-0.01"), Decimal(debt)) == "rooftop", debt
+
+    def test_rooftop_iff_insolvent_invariant(self):
+        """★ 不变量：`code == "rooftop"` 与 `assets < debt` **恒等价**。
+
+        这条守护的是 `handle_after_liquidation` 里的 `is_insolvent=total_assets < total_debt`：
+        若两者不等价，就会出现「判了上天台、但 is_insolvent=false」这种自相矛盾的响应，
+        而前端弹窗要靠 is_insolvent 决定是否展示天台叙事。
+        """
+        from app.services.liquidation import decide_outcome_code
+
+        cases = [
+            ("-1", "0"), ("-1", "100"), ("0", "0"), ("0", "1"),
+            ("100", "0"), ("100", "100"), ("200", "100"), ("50", "100"),
+        ]
+        for assets, debt in cases:
+            a, d = Decimal(assets), Decimal(debt)
+            code = decide_outcome_code(a, d)
+            assert (code == "rooftop") == (a < d), f"assets={a} debt={d} code={code}"
+
     def test_all_codes_are_known(self):
         """返回值必须落在三个已知 code 里（防止新增分支时漏改文案表）。"""
         from app.services.liquidation import AFTER_LIQUIDATION_LABELS, decide_outcome_code
@@ -118,7 +182,9 @@ class TestDecideOutcomeCode:
         for assets, debt in [
             ("0", "0"),
             ("100", "0"),
+            ("-100", "0"),  # ★ 新增：穿仓支也要落在这三个 code 里
             ("100", "200"),
+            ("100", "100"),
         ]:
             code = decide_outcome_code(Decimal(assets), Decimal(debt))
             assert code in AFTER_LIQUIDATION_LABELS, code
@@ -160,24 +226,23 @@ class TestOutcomePreviewEndpoint:
         assert body["code"] == "buji"
         assert body["net_after_repay"] == pytest.approx(0)
 
-    async def test_negative_balance_without_debt_is_buji(self, client, session, make_user):
-        """★ 余额为负**且无欠款** → buji（不是 rooftop）。
+    async def test_negative_balance_without_debt_is_rooftop(self, client, session, make_user):
+        """★★ 余额为负（穿仓）**且无欠款** → rooftop（**不是 buji**）。
 
-        这条钉住的是**决策 #3** 的裁定结果：
-          · 设计文档 8.3（强平）写「balance < 0 → 上天台」
-          · 设计文档 9.2（爆仓后处理）要求「欠款 > 资产」才算上天台
-          两者在「余额为负且无欠款」时结论不同，已确认**以 9.2 为准**。
-        见 services/liquidation.py 文件头【冲突裁决总原则】。
-
-        ⚠️ 该用例刻意反直觉：直觉会认为「余额是负的 = 资不抵债 = 上天台」，
-           而真实规则是「还不上才上天台」，没欠款就无从谈还不上。
+        ⚠️ 本用例于 2026-10-15 **翻转**（旧断言是 buji）：
+          旧口径把「资产<0」与「资产=0」混为一个条件（`assets <= 0`），
+          于是穿仓被判成“归零出局” —— 现场症状就是本次的 bug：
+            总资产 -2,440,000,000,000.00、总欠款 0.00 → 系统说「离开鹏城实验」。
+          用户拍板的口径：布吉 = 资产**归零**且无欠款；穿仓（资产<0）= 上天台。
+        ★ 不需要借款：穿仓本身就意味着“还不上”（负数 < 任何非负欠款）。
         """
         _, headers = await make_user("outcome_neg_nodebt")
         await set_balance(session, "outcome_neg_nodebt", "-5000")
 
         body = (await client.get(ENDPOINT_OUTCOME, headers=headers)).json()
-        assert body["code"] == "buji", body
+        assert body["code"] == "rooftop", body
         assert body["total_debt"] == pytest.approx(0)
+        assert body["is_insolvent"] is True
 
     async def test_insolvent_with_debt_is_rooftop(self, client, session, make_user):
         """★ 余额 < 欠款（真的还不上）→ 上天台。
@@ -185,7 +250,8 @@ class TestOutcomePreviewEndpoint:
         构造方式：借 20 万（余额 → 30 万，欠款 20 万），
         再把余额压到 10 万 → 资产 10 万 < 欠款 20 万 → 还不清 → rooftop。
 
-        ⚠️ 必须带欠款：光把余额改成负数只会得到 buji（见上一条用例）。
+        ⚠️ 不要与上一条混淆：上一条是「资产<0（穿仓）」→ 也是 rooftop，
+           但**理由不同**（穿仓无需欠款）。这条是「资产为正但不够还」。
         """
         _, headers = await make_user("outcome_roof")
         await borrow(client, headers, "200000")
@@ -286,8 +352,9 @@ class TestResetResponseOutcome:
           · 错误实现（判定挪到重置后）：读到「10 万 + 欠款已免」→ stay
         两种实现都不会报错，只有这条断言能把它们区分开。
 
-        ⚠️ 为什么要先借款：无欠款时把余额改成负数只会得到 buji
-           （决策 #3：还不上才上天台，而没欠款就无从谈还不上）。
+        ⚠️ 为什么要先借款：这里模拟的是「有欠款且还不完」这一支；
+           注意“穿仓（资产<0）”本身就已足以判 rooftop（2026-10-15 起），
+           本用例用“资产为正但小于欠款”把它与那一支**刻意区分开**。
         """
         _, headers = await make_user("outcome_pre")
         await borrow(client, headers, "200000")
