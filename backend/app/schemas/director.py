@@ -53,6 +53,15 @@ __all__ = [
     "DirectorLogsResponse",
     "DirectorUnlockRequest",
     "DirectorUnlockResponse",
+    "DirectorScriptSaveRequest",
+    "DirectorScriptSaveResponse",
+    "DirectorScriptListResponse",
+    "DirectorScriptOut",
+    "DirectorScriptRunRequest",
+    "DirectorScriptRunResponse",
+    "DirectorScriptStatusResponse",
+    "DirectorScriptDeleteRequest",
+    "DirectorScriptDeleteResponse",
 ]
 
 # 事件类型白名单（设计文档 7.3：小测 / 月考 / 期末 / 适应性考试 / 黑天鹅）
@@ -421,3 +430,123 @@ class DirectorUnlockResponse(OrmModel):
         default_factory=dict,
         description="解除后该频道仍锁着的品种 → 剩余秒数（前端据此刷新界面）",
     )
+
+
+# ===========================================================================
+# 剧本库（一键加载剧情，2026-10-15）
+# ===========================================================================
+# ★ 为什么请求体里用 `List[Dict[str, Any]]` 而不是给每种动作建一个 Pydantic 子模型：
+#   这里存在**两份**校验，且分工明确：
+#     · 本层的 Field 只负责“形状便宜的那部分”（非空、长度上限）；
+#     · 真正的动作语义校验（品种存在吗？事件类型在白名单里吗？delay 超限吗？）
+#       在 `services/director_script.normalize_steps` ——
+#       它与**执行器**同一份实现，是唯一真源。
+#   若在 schema 层再写一套「哪些动作合法」的规则，就会出现两套口径：
+#   保存时按 schema 放行、执行时被服务层拒绝（或反过来），而后者是**运行时**才炸。
+#   ⇒ 宁可少一层“好看的类型”，也不要两份规则。
+class DirectorScriptSaveRequest(_ChannelScoped):
+    """POST /api/director/script/save 请求体（新增或覆盖同名剧本）。"""
+
+    name: str = Field(min_length=1, max_length=40, description="剧本名（同名则覆盖）")
+    description: str = Field(default="", max_length=200, description="用一句话说明这段剧情")
+    steps: List[Dict[str, Any]] = Field(
+        min_length=1,
+        description=(
+            "步骤数组。每步：{delay_s, action, ...}\n"
+            "· set_price:        {symbol, value}\n"
+            "· trigger_event:    {event_type, symbols(可 null), magnitude(可 null)}\n"
+            "· broadcast_news:   {content, source?, kind?}\n"
+            "· force_liquidate:  {username（auto = 自动选亏损最大者）}"
+        ),
+    )
+
+
+class DirectorScriptDeleteRequest(_ChannelScoped):
+    """DELETE /api/director/script/{name} 的请求体。
+
+    ★ 为什么 DELETE 也要 body：channel_id 是本项目导演接口的统一约定
+      （见 schemas/director.py 文件头）——只写路径参数会逼前端去拼 query，
+      而本项目只有 /prices 与 /logs 用 query。
+      ⚠️ 与本项目 A231 同一取舍：后端直连时 DELETE body 可用；
+         上 CDN 前要评估反代是否透传 DELETE body。
+    """
+
+
+class DirectorScriptOut(OrmModel):
+    """一个剧本（列表与保存响应共用，避免两处各写一份字段）。"""
+
+    name: str
+    description: str = ""
+    steps: List[Dict[str, Any]] = Field(default_factory=list)
+    step_count: int = Field(default=0, description="步数（前端列表直接显示，免去自己数）")
+    total_delay_s: float = Field(default=0.0, description="总等待秒数（提示剧本长度）")
+    created_at: Optional[int] = Field(default=None, description="首次创建时间（epoch 毫秒）")
+    updated_at: Optional[int] = Field(default=None, description="最后修改时间（epoch 毫秒）")
+
+
+class DirectorScriptSaveResponse(OrmModel):
+    """保存结果。"""
+
+    ok: bool = True
+    channel_id: int
+    script: DirectorScriptOut
+    message: str = Field(default="已保存")
+
+
+class DirectorScriptListResponse(OrmModel):
+    """剧本列表。"""
+
+    ok: bool = True
+    channel_id: int
+    scripts: List[DirectorScriptOut] = Field(default_factory=list)
+    count: int = Field(default=0)
+
+
+class DirectorScriptRunRequest(_ChannelScoped):
+    """POST /api/director/script/run 请求体。"""
+
+    script_name: str = Field(min_length=1, max_length=40, description="要运行的剧本名")
+
+
+class DirectorScriptRunResponse(OrmModel):
+    """启动结果（**注意：这是“已启动”，不是“已跑完”**）。"""
+
+    ok: bool = True
+    channel_id: int
+    script_name: str
+    status: str = Field(
+        default="running",
+        description="running（已启动）；进度用 GET /script/status 查",
+    )
+    total_steps: int = Field(default=0)
+    message: str = Field(default="")
+
+
+class DirectorScriptStatusResponse(OrmModel):
+    """运行进度（前端轮询它画进度条 / 决定中止按钮是否可点）。
+
+    ★ 为什么单独一个接口而不是让 /run 一直挂着：剧本里有几十秒的等待，
+      同步等会把 HTTP 请求挂死（网关超时 + 界面卡住），而且无法中止。
+    """
+
+    ok: bool = True
+    channel_id: int
+    running: bool = Field(description="此刻是否有剧本在跑")
+    state: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "进度快照：{script_name, status, total_steps, done_steps, "
+            "current_step, current_action, results, error}"
+            "；从未跑过时为 null"
+        ),
+    )
+
+
+class DirectorScriptDeleteResponse(OrmModel):
+    """删除结果。"""
+
+    ok: bool = True
+    channel_id: int
+    name: str
+    deleted: bool = Field(description="是否真的删掉了（剧本本来不存在时为 false，**不是错误**）")
+    remaining: int = Field(default=0, description="删除后剩余的剧本数")

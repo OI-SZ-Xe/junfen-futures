@@ -48,20 +48,29 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import {
+  abortDirectorScript,
   adjustPlayerBalance,
   announceToChannel,
+  deleteDirectorScript,
   describeDirectorError,
   getDirectorLogs,
   getDirectorPrices,
+  getDirectorScripts,
+  getDirectorScriptStatus,
   isPasswordFailure,
   kickPlayer,
   liquidatePlayer,
   pinDirectorPrice,
+  runDirectorScript,
+  saveDirectorScript,
   setDirectorPrice,
   switchChannelStatus,
   triggerDirectorEvent,
   type DirectorEventType,
   type DirectorLogEntry,
+  type DirectorScript,
+  type DirectorScriptRunState,
+  type DirectorScriptStep,
   type DirectorStatusAction,
   type DirectorSymbolPrice,
 } from '@/api/director'
@@ -465,6 +474,133 @@ export const useDirectorStore = defineStore('director', () => {
     return runAction(() => kickPlayer(id, userId, 'director_kick', closePositions))
   }
 
+  // =========================================================================
+  // 剧本库（一键加载剧情，2026-10-15）
+  // =========================================================================
+  /** 该频道已保存的剧本 */
+  const scripts = ref<DirectorScript[]>([])
+  /** 当前剧本的运行进度（null = 从未跑过） */
+  const scriptRun = ref<DirectorScriptRunState | null>(null)
+  /** 正在跑剧本的频道 ID（用于“跑完就停轮询”） */
+  const scriptRunChannelId = ref<number | null>(null)
+
+  /** 是否正在跑（驱动进度条与“中止”按钮的可用性） */
+  const scriptRunning = computed(() => scriptRun.value?.status === 'running')
+
+  /**
+   * 进度百分比（0~100）。
+   *
+   * ★ 用 `done_steps / total_steps`，**不要**用 current_step ——
+   *   current_step 是“正在执行的那一步”，在它完成前把它算成“已完成”
+   *   会让进度条先跑到 100% 再停一下（看起来像卡住）。
+   *   后端两个字段都给，就是为了让前端能选对那个。
+   */
+  const scriptProgress = computed(() => {
+    const state = scriptRun.value
+    if (!state || state.total_steps <= 0) return 0
+    return Math.min(100, Math.round((state.done_steps / state.total_steps) * 100))
+  })
+
+  /** 拉剧本列表 */
+  async function fetchScripts(): Promise<void> {
+    const id = channel.value?.id
+    if (!id) return
+    try {
+      const data = await getDirectorScripts(id)
+      scripts.value = data.scripts
+    } catch (error) {
+      lastError.value = describeDirectorError(error)
+    }
+  }
+
+  /** 保存剧本（同名覆盖） */
+  async function saveScript(
+    name: string,
+    description: string,
+    steps: DirectorScriptStep[],
+  ) {
+    const id = channel.value?.id
+    if (!id) return null
+    const result = await runAction(() => saveDirectorScript(id, name, description, steps), false)
+    if (result) await fetchScripts()
+    return result
+  }
+
+  /** 删除剧本 */
+  async function removeScript(name: string) {
+    const id = channel.value?.id
+    if (!id) return null
+    const result = await runAction(() => deleteDirectorScript(id, name), false)
+    if (result) await fetchScripts()
+    return result
+  }
+
+  /**
+   * 运行剧本。
+   *
+   * ★ 返回的是“**已启动**”，不是“已跑完”——
+   *   进度由 `pollScriptStatus()` 轮询（剧本里有几十秒的等待）。
+   */
+  async function runScript(name: string) {
+    const id = channel.value?.id
+    if (!id) return null
+    const result = await runAction(() => runDirectorScript(id, name), false)
+    if (result) {
+      scriptRunChannelId.value = id
+      await pollScriptStatus() // 立刻拿一次，界面无需等第一个轮询周期
+    }
+    return result
+  }
+
+  /** 中止剧本 */
+  async function abortScript() {
+    const id = channel.value?.id
+    if (!id) return null
+    try {
+      const data = await abortDirectorScript(id)
+      scriptRun.value = data.state
+      return data
+    } catch (error) {
+      lastError.value = describeDirectorError(error)
+      return null
+    }
+  }
+
+  /**
+   * 拉一次进度。
+   *
+   * ★★ 【为什么用 `scriptRunChannelId` 当**唯一**的开关（而不是回退到 channel.id）】
+   *   第一版写的是 `scriptRunChannelId.value ?? channel.value?.id` —— 看似“更健壮”，
+   *   实际上是个**真缺陷**：跑完之后 `scriptRunChannelId` 被置空，
+   *   但下一次 poll 又会用 `channel.id` 回退，于是「已经停了」的轮询
+   *   被重新叫起来。表现就是：控制台开着就永远每 2 秒请求一次。
+   *   （由 test-director-script 的 B7 当场拦住。）
+   *   ⇒ 现在：没开启轮询就直接返回；
+   *     “进入页面时先查一次”由组件显式调 `setScriptPolling(true)` 实现。
+   */
+  async function pollScriptStatus(): Promise<void> {
+    const id = scriptRunChannelId.value
+    if (!id) return
+    try {
+      const data = await getDirectorScriptStatus(id)
+      scriptRun.value = data.state
+      if (!data.running) scriptRunChannelId.value = null
+    } catch (error) {
+      // 轮询失败不弹错（可能是临时断网）—— 但要把轮询停掉，避免持续报错刷屏
+      scriptRunChannelId.value = null
+      lastError.value = describeDirectorError(error)
+    }
+  }
+
+  /**
+   * 启停剧本进度轮询（由组件在挂载/卸载时调用）。
+   *
+   * :param active true = 开启（并立即可以 poll）；false = 关掉，之后 poll 直接返回
+   */
+  function setScriptPolling(active: boolean): void {
+    scriptRunChannelId.value = active ? channel.value?.id ?? null : null
+  }
+
   /** 清空（离开控制台 / 登出时调用） */
   function reset(): void {
     channel.value = null
@@ -478,6 +614,10 @@ export const useDirectorStore = defineStore('director', () => {
     broadcastCount.value = 0
     onlineCount.value = 0
     lastError.value = null
+    // 剧本也清掉（否则换频道后会看到上一场频道的剧本）
+    scripts.value = []
+    scriptRun.value = null
+    scriptRunChannelId.value = null
     // ★ 密码窗口也一并清掉：换账号后不该继承上一个人的「已验证」状态
     lockSensitive()
   }
@@ -537,6 +677,18 @@ export const useDirectorStore = defineStore('director', () => {
     liquidate,
     adjustBalance,
     kick,
+    // 剧本库（一键加载剧情）
+    scripts,
+    scriptRun,
+    scriptRunning,
+    scriptProgress,
+    fetchScripts,
+    saveScript,
+    removeScript,
+    runScript,
+    abortScript,
+    pollScriptStatus,
+    setScriptPolling,
     reset,
     // 轮询常量（供组件建定时器）
     PLAYERS_POLL_MS,

@@ -116,6 +116,10 @@ const STEPS = [
     label: '挂机惩罚（离线收益 ×0.1：规则下发 + 面板展示 + 不写死数字）',
   },
   {
+    script: 'test:director-script',
+    label: '导演剧本库（一键加载剧情）',
+  },
+  {
     script: 'test:broadcast-scope',
     label: '行情帧不跨域（插针后价格来回跳）',
   },

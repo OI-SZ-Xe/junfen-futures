@@ -110,6 +110,32 @@ class Channel(IdMixin, CreatedAtMixin, Base):
         comment="导演脚本时间轴（JSON）",
     )
 
+    # ★★ 【剧本库】可复用的「一键剧本」（2026-10-15，拍摄效率）。
+    #
+    #   结构（一个数组，支持同一频道存多个剧本）：
+    #     {"version": 1,
+    #      "items": [{"name": "朋友爆仓转学", "description": "...",
+    #                 "steps": [{"delay_s": 0, "action": "set_price",
+    #                            "symbol": "MAT", "value": 6.5}, ...]}, ...]}
+    #   实际读写全部经 `services/director_script.py`（口径只在一处）。
+    #
+    # ⚠️⚠️ 与上面 `script` 列的关系（**请先读完再动手**）
+    #   两列名字很像，但用途不同，**不是同一个量的两套口径**：
+    #     · `script`  —— 设计文档 12.6 的「**单条**时间轴」占位列，
+    #                    从建库起就**没有任何读写方**（全仓零引用，只出现在
+    #                    模型/迁移/文档里）。它是“预留但未实现”的遗留物。
+    #     · `scripts` —— 本列，**剧本库**（多个具名剧本，可反复运行）。
+    #   本条注释就是为了防止将来有人看到两列而随手合并/删除：
+    #     要清理 `script`，请**另开一条裁定**（会动 DDL 与 docs/02），
+    #     不要在实现脚本功能时“顺手”改掉它 —— 那会让回滚变得不可能。
+    #
+    # ⚠️ 同样是 JSONB：改内容必须整体重新赋值（`channel.scripts = {...}`）。
+    scripts: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="可复用剧本库（多个具名剧本，JSON 数组）",
+    )
+
     ended_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime,
         nullable=True,

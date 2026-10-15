@@ -377,6 +377,186 @@ export function kickPlayer(
 }
 
 // ===========================================================================
+// 剧本库（一键加载剧情，2026-10-15）
+// =========================================================================
+/**
+ * 一个剧本步骤。
+ *
+ * ⚠️ 用宽松类型而不是四种动作的可辨识联合：
+ *   动作白名单由**后端**（`services/director_script.SCRIPT_ACTIONS`）唯一确定，
+ *   前端在 TS 里再写一份就会变成「同一个规则两套口径」——
+ *   后端加了动作，前端仍拒绝提交（或反过来）。
+ *   因此这里只描述“公共字段”，具体参数由编辑器交代清楚。
+ */
+export interface DirectorScriptStep {
+  delay_s: number
+  action: 'set_price' | 'trigger_event' | 'broadcast_news' | 'force_liquidate'
+  // set_price
+  symbol?: string
+  value?: number | string
+  // trigger_event
+  event_type?: string
+  symbols?: string[] | null
+  magnitude?: number | null
+  // broadcast_news
+  content?: string
+  // force_liquidate
+  username?: string
+}
+
+/** 一个剧本 */
+export interface DirectorScript {
+  name: string
+  description: string
+  steps: DirectorScriptStep[]
+  step_count: number
+  total_delay_s: number
+  created_at: number | null
+  updated_at: number | null
+}
+
+export interface DirectorScriptList {
+  ok: boolean
+  channel_id: number
+  scripts: DirectorScript[]
+  count: number
+}
+
+export interface DirectorScriptSaveResult {
+  ok: boolean
+  channel_id: number
+  script: DirectorScript
+  message: string
+}
+
+export interface DirectorScriptRunResult {
+  ok: boolean
+  channel_id: number
+  script_name: string
+  status: string
+  total_steps: number
+  message: string
+}
+
+/** 一步的执行结果 */
+export interface DirectorScriptStepResult {
+  step: number
+  action: string
+  ok: boolean
+  detail: unknown
+}
+
+/** 运行进度快照 */
+export interface DirectorScriptRunState {
+  channel_id: number
+  script_name: string
+  status: 'running' | 'finished' | 'aborted' | 'failed'
+  total_steps: number
+  done_steps: number
+  current_step: number
+  current_action: string | null
+  started_at: number
+  finished_at: number
+  error: string | null
+  results: DirectorScriptStepResult[]
+}
+
+export interface DirectorScriptStatus {
+  ok: boolean
+  channel_id: number
+  running: boolean
+  state: DirectorScriptRunState | null
+}
+
+export interface DirectorScriptDeleteResult {
+  ok: boolean
+  channel_id: number
+  name: string
+  deleted: boolean
+  remaining: number
+}
+
+/** 剧本列表（不带执行状态） */
+export function getDirectorScripts(channelId: number): Promise<DirectorScriptList> {
+  // ⚠️ `request.get(url, params)` 的第二参是**查询参数**（不是 options）——
+  //    写成 `{ params: {...} }` 会变成 `?params[...]`，后端收不到 channel_id。
+  return request.get<DirectorScriptList>('/director/script/list', {
+    channel_id: channelId,
+  })
+}
+
+/** 保存剧本（同名覆盖） */
+export function saveDirectorScript(
+  channelId: number,
+  name: string,
+  description: string,
+  steps: DirectorScriptStep[],
+): Promise<DirectorScriptSaveResult> {
+  return request.post<DirectorScriptSaveResult>('/director/script/save', {
+    channel_id: channelId,
+    name,
+    description,
+    steps,
+  })
+}
+
+/**
+ * 运行剧本（**立即返回**，不是跑完才返回）。
+ *
+ * ★ 进度要用 `getDirectorScriptStatus()` 轮询 ——
+ *   剧本里有 delay_s（几十秒量级），同步等会把请求挂死。
+ */
+export function runDirectorScript(
+  channelId: number,
+  scriptName: string,
+): Promise<DirectorScriptRunResult> {
+  return request.post<DirectorScriptRunResult>('/director/script/run', {
+    channel_id: channelId,
+    script_name: scriptName,
+  })
+}
+
+/** 运行进度 */
+export function getDirectorScriptStatus(channelId: number): Promise<DirectorScriptStatus> {
+  return request.get<DirectorScriptStatus>('/director/script/status', {
+    channel_id: channelId,
+  })
+}
+
+/**
+ * 中止剧本。
+ *
+ * ★ 协作式中止：执行器在每步之间检查标记，最迟 0.5 秒生效；
+ *   **已经执行过的步骤不会回滚**。
+ */
+export function abortDirectorScript(channelId: number): Promise<DirectorScriptStatus> {
+  return request.post<DirectorScriptStatus>('/director/script/abort', {
+    channel_id: channelId,
+  })
+}
+
+/**
+ * 删除剧本。
+ *
+ * ⚠️ `channel_id` 在**请求体**里（与其它导演接口同一约定）；
+ *   名字在路径里。名字不存在时返回 `deleted: false` 而**不是**报错。
+ */
+export function deleteDirectorScript(
+  channelId: number,
+  name: string,
+): Promise<DirectorScriptDeleteResult> {
+  // ⚠️ `request.delete(url, params, options)` 的**第二参是查询参数**，
+  //    要带请求体必须走第三参 `options.data`（与 api/admin.ts 的 deleteUser 同一写法）。
+  //    若把 body 写在第二参，尖号会把它当成 query → 后端拿不到 channel_id。
+  // ★ `_silent`：错误在面板内联显示，不额外弹全局 toast。
+  return request.delete<DirectorScriptDeleteResult>(
+    `/director/script/${encodeURIComponent(name)}`,
+    undefined,
+    { data: { channel_id: channelId }, _silent: true },
+  )
+}
+
+// ===========================================================================
 // 错误文案
 // ===========================================================================
 /**
@@ -479,6 +659,13 @@ export const directorApi = {
   announceToChannel,
   switchChannelStatus,
   kickPlayer,
+  // 剧本库（一键加载剧情）
+  getDirectorScripts,
+  saveDirectorScript,
+  runDirectorScript,
+  getDirectorScriptStatus,
+  abortDirectorScript,
+  deleteDirectorScript,
   describeDirectorError,
   isPasswordFailure,
 }

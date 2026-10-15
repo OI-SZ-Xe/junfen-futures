@@ -456,6 +456,22 @@ class ShimNode {
     return child
   }
 
+  /**
+   * `Element.remove()` —— 把自身从父节点上摘下。
+   *
+   * ★★ 【2026-10-15 补】这是桩的一个**保真度缺口**：
+   *   真实 DOM 的 Element 有 `remove()`，而本桩只有 `removeChild()`。
+   *   缺它的后果很典型：测试里写 `host.remove()` 会在**清理阶段**报
+   *   “remove is not a function”，看起来像被测代码出错，
+   *   实际上是被测代码根本没错、只是拆除步骤用了标准 API。
+   *   （同族问题：以前缺 `disabled` 语义、缺 `click()` ——
+   *     都是“桩比真 DOM 少一块”，而不是产品缺陷。）
+   *   ⚠️ 纯新增方法，不影响任何已有断言。
+   */
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this)
+  }
+
   replaceChild(newChild, oldChild) {
     const index = this.childNodes.indexOf(oldChild)
     if (index < 0) return oldChild

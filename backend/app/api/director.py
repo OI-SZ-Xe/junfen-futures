@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -88,8 +89,17 @@ from app.schemas.director import (
     DirectorSymbolPrice,
     DirectorUnlockRequest,
     DirectorUnlockResponse,
+    DirectorScriptDeleteRequest,
+    DirectorScriptDeleteResponse,
+    DirectorScriptListResponse,
+    DirectorScriptOut,
+    DirectorScriptRunRequest,
+    DirectorScriptRunResponse,
+    DirectorScriptSaveRequest,
+    DirectorScriptSaveResponse,
+    DirectorScriptStatusResponse,
 )
-from app.services import channel_engine, circuit_notify, market_circuit
+from app.services import channel_engine, circuit_notify, director_script, market_circuit
 from app.services.achievement import (
     EVENT_BALANCE,
     EVENT_DIRECTOR_LIQUIDATE,
@@ -97,6 +107,7 @@ from app.services.achievement import (
     safe_check_achievements,
 )
 from app.services.announcement import publish_announcement
+from app.core.database import session_scope
 # ★ 品种表：解锁端点要校验品种代码是否存在（`*` 除外）。
 #   直接从引擎包取，保证与引擎认识的品种集合**同源**（自己再写一份列表必然会漂）。
 from app.services.engine.symbols import SYMBOLS
@@ -115,7 +126,7 @@ from app.services.engine import (
     random_magnitude,
 )
 from app.services.liquidation import liquidate, sort_by_loss_desc
-from app.services.position import close_position, money
+from app.services.position import close_position, money, unrealized_pnl
 from app.services.wallet import (
     add_balance as add_wallet_balance,
     ensure_channel_account,
@@ -817,6 +828,172 @@ async def _check_pin_liquidations(session: DbSession, channel_id: int, symbols: 
 # ===========================================================================
 # 4. 强平指定账户
 # ===========================================================================
+# ===========================================================================
+# 强平核心（**导演端点与「一键剧本」共用同一份实现**）
+# ===========================================================================
+@dataclass
+class ForceLiquidationOutcome:
+    """一次强平的结果（HTTP 无关，便于被端点与剧本复用）。"""
+
+    channel_id: int
+    user_id: int
+    closed_count: int
+    total_pnl: Decimal
+    balance_after: Decimal
+    action_code: Optional[str] = None
+    action_label: Optional[str] = None
+
+
+async def apply_force_liquidation(
+    session: DbSession,
+    *,
+    channel: Channel,
+    target: User,
+    positions: Sequence[Position],
+    operator_id: int,
+    reason: str,
+    ip: Optional[str] = None,
+) -> ForceLiquidationOutcome:
+    """把「强平某个玩家在本频道的持仓」这件事完整做完。
+
+    包含：强平 → 写导演日志 → 成就判定 → **commit** → 广播强平与余额。
+
+    ★★ 为什么抽成函数（而不是让「一键剧本」再实现一遍）
+      「一键剧本」的 force_liquidate 步骤与导演点按钮要做的事**完全一样**。
+      若在剧本里再写一遍，就会出现两套实现 —— docs/09 S8 那类问题：
+      以后改了强平口径（手续费口径、去向、广播字段），
+      只有一条路径跟上，而另一条**不报错、只是行为不同**。
+      抽取后：端点与剧本**逐字调同一个函数**，口径不可能漂。
+
+    ★ 顺序不能变（先强平 → 再写日志 → 最后判成就）：
+      成就「被导演强平 N 次」是按 director_logs 里的 closed_count 统计的，
+      不先平仓就拿不到 closed_count，空强平会被误计。
+
+    ★ force=True 与 channel_id 都必传 —— 两个都是真实缺陷的修复：
+      · 漏 channel_id → 用大厅余额算频道持仓的保证金率，钱还会进大厅钱包；
+      · 漏 force     → 人工强平被“逐笔门槛”门控，健康的账号会“平 0 笔”却返回 200。
+    """
+    # ---- 1. 先跑强平（若有持仓）----
+    if positions:
+        result = await liquidate(
+            session,
+            target,
+            positions,
+            channel_id=channel.id,
+            force=True,
+        )
+        closed_count = len(result.closed)
+        total_pnl = money(result.total_pnl)
+        action_code = result.action.code if result.action else None
+        action_label = result.action.label if result.action else None
+    else:
+        result = None
+        closed_count = 0
+        total_pnl = money(0)
+        action_code = None
+        action_label = None
+
+    # ---- 2. 写导演日志（含 user_id 与 closed_count，供成就计数）----
+    await _write_director_log(
+        session,
+        director_id=operator_id,
+        channel_id=channel.id,
+        action="liquidate",
+        detail={
+            "user_id": target.id,
+            "username": target.username,
+            "reason": reason,
+            "position_count": len(positions),
+            "closed_count": closed_count,
+            "total_pnl": float(total_pnl),
+        },
+        ip=ip,
+    )
+
+    # ---- 3. 成就判定（被导演强平 3 次 / 10 次）----
+    #    计数器由 achievement.build_context 从 director_logs 自动统计 —— 上面已写日志。
+    #    只在实际平了仓时才判：空操作不该让人拿到「导演亲儿子」。
+    if closed_count > 0:
+        # ★ 余额用**频道钱包**（不是 target.balance = users.balance）：
+        #   本路径平的是频道持仓，成就条件里的“资产”应当是玩家在本频道的处境。
+        await safe_check_achievements(
+            session,
+            target,
+            EVENT_DIRECTOR_LIQUIDATE,
+            {
+                "balance": await _channel_wallet_balance(session, target, channel.id),
+                "pnl": total_pnl,
+                "channel_id": channel.id,
+            },
+        )
+
+    await session.commit()
+
+    # -------------------------------------------------------------------
+    # 广播（commit 之后读最终余额）
+    # -------------------------------------------------------------------
+    # ★★ 强平后的余额 = **频道钱包**的余额（不是 target.balance = 大厅的钱）。
+    #   本路径平的是本频道的仓、钱也从频道钱包出，因此
+    #   响应体 / 导演日志 / 给玩家的 player_update 三处的“余额”都必须是它。
+    wallet_balance = await _channel_wallet_balance(session, target, channel.id)
+
+    if result is not None:
+        try:
+            await broadcast_liquidation(
+                target.id,
+                # ★ 净额（含开仓 + 平仓两份手续费，A140）：三条强平路径口径一致。
+                total_loss=money(result.total_pnl - result.total_fee - result.total_open_fee),
+                reason=reason,
+                # ★ 钱包域写进信封：强平弹窗只出现在对应页面上。
+                channel_id=channel.id,
+                detail={
+                    "closed_count": closed_count,
+                    "channel_id": channel.id,
+                    "balance_after": float(result.balance_after),
+                    "pnl": float(money(result.total_pnl)),
+                    "fee": float(money(result.total_fee)),
+                    "open_fee": float(money(result.total_open_fee)),
+                    "net_pnl": float(
+                        money(result.total_pnl - result.total_fee - result.total_open_fee)
+                    ),
+                    "action": result.action.as_dict() if result.action else None,
+                    "by_director": True,
+                    "action_code": result.action.code if result.action else None,
+                    "action_label": result.action.label if result.action else None,
+                    "is_insolvent": bool(result.is_insolvent),
+                },
+            )
+            # ★ 推送的是**频道钱包**的余额；域由载荷里的 channel_id 表达。
+            await notify_player_update(
+                target.id,
+                balance=wallet_balance,
+                extra={"channel_id": channel.id},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("强平广播失败（忽略）: %s", exc)
+
+    logger.warning(
+        "强平执行 operator=%s target=%s（频道 %s）：平仓 %d 笔，盈亏 %s，余额 %s，去向 %s",
+        operator_id,
+        target.id,
+        channel.id,
+        closed_count,
+        total_pnl,
+        wallet_balance,
+        action_code,
+    )
+
+    return ForceLiquidationOutcome(
+        channel_id=channel.id,
+        user_id=target.id,
+        closed_count=closed_count,
+        total_pnl=total_pnl,
+        balance_after=money(wallet_balance),
+        action_code=action_code,
+        action_label=action_label,
+    )
+
+
 @router.post(
     "/liquidate",
     response_model=DirectorLiquidateResponse,
@@ -843,174 +1020,28 @@ async def force_liquidate(
     target = await _get_user_or_404(session, payload.user_id)
     positions = await _channel_positions(session, channel.id, payload.user_id)
 
-    # ---- 1. 先跑强平（若有持仓）----
-    # ★ 顺序说明：**先强平、再写日志、最后判成就**。
-    #   原因：成就「被导演强平 N 次」是按 director_logs 统计的，
-    #   而统计会过滤掉「closed_count = 0 的空操作」。
-    #   若不先平仓就拿不到 closed_count，空强平会被误计。
-    if positions:
-        # ★★ 必传 `channel_id` 与 `force=True`（两个都是真实缺陷的修复）：
-        #   · channel_id —— 强平要平的是**本频道**的仓，钱也必须从**频道钱包**出。
-        #     旧实现漏传 → `liquidate()` 默认 channel_id=None（Mode A）→
-        #     用**大厅**的余额去算频道持仓的保证金率，并把平仓的钱加回大厅钱包。
-        #     （不报错，只是钱进了另一个钱包 —— 最难排查的一类。）
-        #   · force=True —— 导演强平是**人工**动作，契约是“强制平掉”，
-        #     不该被“逐笔门槛”门控（A145 改制后漏了这一条：健康的账号会平 0 笔）。
-        result = await liquidate(
-            session,
-            target,
-            positions,
-            channel_id=channel.id,
-            force=True,
-        )
-        closed_count = len(result.closed)
-        total_pnl = money(result.total_pnl)
-        action_code = result.action.code if result.action else None
-        action_label = result.action.label if result.action else None
-    else:
-        result = None
-        closed_count = 0
-        total_pnl = money(0)
-        action_code = None
-        action_label = None
-
-    # ---- 2. 写导演日志（含 user_id 与 closed_count，供成就计数）----
-    await _write_director_log(
+    # ★ 强平的全部编排（强平 → 日志 → 成就 → commit → 广播）都在
+    #   apply_force_liquidation 里 —— 与「一键剧本」的 force_liquidate 步骤
+    #   **逐字调同一个函数**，因此两条路径的口径不可能漂（见该函数 docstring）。
+    outcome = await apply_force_liquidation(
         session,
-        director_id=user.id,
-        channel_id=channel.id,
-        action="liquidate",
-        detail={
-            "user_id": target.id,
-            "username": target.username,
-            "reason": payload.reason,
-            "position_count": len(positions),
-            "closed_count": closed_count,
-            "total_pnl": float(total_pnl),
-        },
+        channel=channel,
+        target=target,
+        positions=positions,
+        operator_id=user.id,
+        reason=payload.reason,
         ip=get_client_ip(request),
-    )
-
-    # ---- 3. 成就判定（被导演强平 3 次 / 10 次）----
-    #    计数器由 achievement.build_context 从 director_logs 自动统计 —— 上面已写日志。
-    #    只在实际平了仓时才判：空操作不该让人拿到「导演亲儿子」。
-    if closed_count > 0:
-        # ★ 余额用**频道钱包**（不是 target.balance = users.balance）：
-        #   本路径平的是频道持仓，成就条件里的“资产”应当是玩家在本频道的处境；
-        #   拿大厅余额去判会得到一个合法但与本次操作无关的数
-        #   （与 list_players / leave_channel 等处已修正的同类问题同一口径）。
-        await safe_check_achievements(
-            session,
-            target,
-            EVENT_DIRECTOR_LIQUIDATE,
-            {
-                "balance": await _channel_wallet_balance(session, target, channel.id),
-                "pnl": total_pnl,
-                "channel_id": channel.id,
-            },
-        )
-
-    await session.commit()
-
-    # ---------------------------------------------------------------
-    # 广播与响应
-    # ---------------------------------------------------------------
-    # ★★ 强平后的余额 = **频道钱包**的余额（不是 `target.balance` = 大厅的钱）。
-    #
-    #   本端点平的是**本频道**的仓、钱也从频道钱包出，因此：
-    #   响应体 / 导演日志 / 给玩家的 player_update 三处的“余额”
-    #   都必须是 `channel_accounts.balance`。
-    #   旧实现全用 `target.balance` → 玩家看到的“强平后余额”是个没动过的 10 万
-    #   （本轮测试实测：钱包 100012.9915，接口却返回 100000）。
-    #   这是与 list_players / leave_channel 等处**同一类**的“余额不属本域”问题。
-    #
-    #   ⚠️ 位置说明：放在 `commit()` 之后是为了读到**已落库**的最终值
-    #      （`liquidate()` 只 flush，commit 才是真正的结算点）。
-    wallet_balance = await _channel_wallet_balance(session, target, channel.id)
-
-    if result is None:
-        # 没有持仓：不广播强平（没发生强平），直接返回
-        return DirectorLiquidateResponse(
-            ok=True,
-            channel_id=channel.id,
-            user_id=target.id,
-            closed_count=0,
-            total_pnl=money(0),
-            balance_after=money(wallet_balance),
-            action_code=None,
-            action_label=None,
-            unlocked=[],
-        )
-
-    try:
-        await broadcast_liquidation(
-            target.id,
-            # ★ 净额（含开仓 + 平仓两份手续费，A140）：三条强平路径
-            #   （巡检 / 插针 / 导演强平）口径必须一致。
-            #   ⚠️ 导演强平是**现场最常用的一条**（弹窗标题显示“导演强平”）。
-            total_loss=money(
-                result.total_pnl - result.total_fee - result.total_open_fee
-            ),
-            reason=payload.reason,
-            # ★★ 钱包域写进信封（与巡检/插针两条路径同一约定）：
-            #   强平弹窗要只出现在**对应的页面**上。
-            channel_id=channel.id,
-            detail={
-                "closed_count": closed_count,
-                # ★ 载荷里也带一份（前端可能只读 payload 不读信封）
-                "channel_id": channel.id,
-                # ★ 强平后的余额（结算后的值）。前端弹窗用它显示「强平后余额」。
-                #   ⚠️ 以前这一格只在巡检路径给，导演强平时前端拿不到 ——
-                #   现场看到的就是“强平后余额”显示不出来。
-                "balance_after": float(result.balance_after),
-                # ---- 盈亏拆分 ----
-                "pnl": float(money(result.total_pnl)),
-                "fee": float(money(result.total_fee)),
-                "open_fee": float(money(result.total_open_fee)),
-                "net_pnl": float(
-                    money(
-                        result.total_pnl - result.total_fee - result.total_open_fee
-                    )
-                ),
-                "action": result.action.as_dict() if result.action else None,
-                "by_director": True,
-                # 同 insert_pin：扁平字段供前端直接使用（见那里的说明）
-                "action_code": result.action.code if result.action else None,
-                "action_label": result.action.label if result.action else None,
-                "is_insolvent": bool(result.is_insolvent),
-            },
-        )
-        # ★ 推送的是**频道钱包**的余额（前端在频道页用它刷新余额）
-        #   `notify_player_update` 没有 channel_id 参数（不要臆造）——
-        #   域由载荷里的 `channel_id` 表达，前端按它决定写哪个钱包。
-        await notify_player_update(
-            target.id,
-            balance=wallet_balance,
-            extra={"channel_id": channel.id},
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("强平广播失败（忽略）: %s", exc)
-
-    logger.warning(
-        "导演 %s 强平玩家 %s（频道 %s）：平仓 %d 笔，盈亏 %s，余额 %s，去向 %s",
-        user.id,
-        target.id,
-        channel.id,
-        closed_count,
-        total_pnl,
-        wallet_balance,
-        action_code,
     )
 
     return DirectorLiquidateResponse(
         ok=True,
-        channel_id=channel.id,
-        user_id=target.id,
-        closed_count=closed_count,
-        total_pnl=total_pnl,
-        balance_after=money(wallet_balance),
-        action_code=action_code,
-        action_label=action_label,
+        channel_id=outcome.channel_id,
+        user_id=outcome.user_id,
+        closed_count=outcome.closed_count,
+        total_pnl=outcome.total_pnl,
+        balance_after=outcome.balance_after,
+        action_code=outcome.action_code,
+        action_label=outcome.action_label,
         unlocked=[],
     )
 
@@ -1664,6 +1695,471 @@ async def list_logs(
         ],
         total=len(rows),
     )
+
+
+# ===========================================================================
+# 剧本库（一键加载剧情，2026-10-15）
+# ===========================================================================
+# 设计要点（为什么要做成「后台任务 + 轮询进度」）
+# ------------------------------------------------------------------
+#   · 剧本里有 delay_s（几十秒量级）。**同步等在请求里**会把 HTTP 挂死
+#     （网关超时 + 界面卡住），而且没有任何办法中止 —— 拍摄时最怕这个。
+#   · 因此 run 只负责启动，进度与中止各有一个接口：
+#       GET  /script/status  → 进度（前端轮询画进度条）
+#       POST /script/abort   → 中止（每一步之间检查标记）
+#   · 动作实现**不在服务层**：`services/director_script.py` 只做存储/校验/时序，
+#     动作由这里注入（见 _build_script_handlers）——
+#     这样「导演点按钮」与「剧本自动跑」逐字调同一批服务函数，
+#     不会出现两套口径（强平那一处已抽成 apply_force_liquidation 共享）。
+def _script_out(entry: Dict[str, Any]) -> DirectorScriptOut:
+    """把库里的剧本条目转成响应模型（步数与总时长在**这里**算，只算一次）。"""
+    steps = entry.get("steps") or []
+    return DirectorScriptOut(
+        name=str(entry.get("name") or ""),
+        description=str(entry.get("description") or ""),
+        steps=steps,
+        step_count=len(steps),
+        total_delay_s=float(sum(float(s.get("delay_s") or 0) for s in steps)),
+        created_at=entry.get("created_at"),
+        updated_at=entry.get("updated_at"),
+    )
+
+
+async def _resolve_script_target(session: DbSession, channel: Channel, username: str) -> User:
+    """按剧本里的 username 找到被强平的玩家。
+
+    :param username: 精确用户名；`"auto"` = **自动选本频道浮亏最大的玩家**
+    :raises AppException: 找不到人 / 频道里没有可强平的人
+
+    ★ 为什么要有 auto：
+      预置剧本不能写死某个玩家的账号（那是**环境相关**的：本地叫 friend，
+      Railway 上叫别的）。auto 让剧本“指向那个亏得最惨的人”，
+      在任何环境都能复现「朋友爆仓」的剧情。
+
+    ★ auto 的判据是**浮亏最大**（不是余额最少）：
+      余额最少的人可能没有持仓（拿什么爆仓？）；浮亏最大的人才是
+      “剧情上正在被套住”的那个人。
+    """
+    if username != "auto":
+        target = (
+            await session.execute(select(User).where(User.username == username))
+        ).scalars().first()
+        if target is None:
+            raise AppException(
+                f"找不到玩家 {username!r}（剧本里的用户名写错了？）",
+                code=ErrorCode.USER_NOT_FOUND,
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"username": username},
+            )
+        return target
+
+    # ---- auto：统计本频道每个玩家的浮亏，取最亏的那个 ----
+    #   用 JOIN 限定“本频道的成员”，避免把频道外的人算进来。
+    rows = (
+        await session.execute(
+            select(Position)
+            .join(
+                ChannelMember,
+                (ChannelMember.user_id == Position.user_id)
+                & (ChannelMember.channel_id == channel.id),
+            )
+            .where(
+                Position.channel_id == channel.id,
+                Position.status == PositionStatus.OPEN,
+            )
+        )
+    ).scalars().all()
+
+    if not rows:
+        raise AppException(
+            "频道内没有可强平的持仓（auto 需要一个有持仓的玩家）",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"channel_id": channel.id},
+        )
+
+    loss_by_user: Dict[int, Decimal] = {}
+    for position in rows:
+        # ★ 用持仓所属域的价格算浮亏（position.channel_id）——
+        #   频道仓必须用频道价，拿大厅价会算出一个与本次剧情无关的数。
+        loss_by_user[position.user_id] = loss_by_user.get(position.user_id, Decimal("0")) + money(
+            unrealized_pnl(position)
+        )
+
+    # 最亏 = 浮亏最小（负数最小）。若所有人都在赚，则取“赚得最少”的那个 ——
+    # 仍然确定性、可复现（剧本要求的是可复现，而不是“必须亏”）。
+    target_id = min(loss_by_user, key=lambda uid: loss_by_user[uid])
+    target = await session.get(User, target_id)
+    if target is None:  # pragma: no cover - 外键保证用户存在
+        raise AppException(
+            "自动选中的玩家已不存在",
+            code=ErrorCode.USER_NOT_FOUND,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"user_id": target_id},
+        )
+    return target
+
+
+def _build_script_handlers(
+    *, channel_id: int, operator_id: int
+) -> Dict[str, "director_script.ActionHandler"]:
+    """构造「动作 → 实现」表（这里注入，服务层不 import api —— 见其文件头）。
+
+    ⚠️ 每个 handler 都自己重新取一次 channel 与会话内对象：
+       剧本可能跑几十秒，期间频道状态可能变了（被结束、引擎被重置）。
+       用启动那一刻的快照会让后面的步骤作用在“已经不存在的东西”上。
+    """
+
+    async def _h_set_price(session: DbSession, index: int, step: Dict[str, Any]) -> Dict[str, Any]:
+        channel = await _require_channel_by_id(session, channel_id)
+        await channel_engine.ensure_engine(session, channel)
+        symbol = str(step["symbol"])
+        value = step["value"]
+        await channel_engine.set_price(channel.id, symbol, value)
+        engine = channel_engine.get_engine(channel.id)
+        new_price = engine.prices[symbol] if engine else money(value)
+        delivered = await channel_engine.broadcast_prices(channel.id, {symbol: new_price})
+        await broadcast_price_set_safe(channel.id, symbol, new_price)
+        await _write_director_log(
+            session,
+            director_id=operator_id,
+            channel_id=channel.id,
+            action="set_price",
+            detail={
+                "symbol": symbol,
+                "new": float(new_price),
+                # ★ 标明来源：复盘时能分清“这一针是导演手点的还是剧本跑的”
+                "via_script": step.get("_script_name"),
+                "step": index,
+            },
+            ip=None,
+        )
+        return {"symbol": symbol, "price": float(new_price), "delivered": delivered}
+
+    async def _h_trigger_event(
+        session: DbSession, index: int, step: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        channel = await _require_channel_by_id(session, channel_id)
+        await channel_engine.ensure_engine(session, channel)
+        engine = channel_engine.get_engine(channel.id)
+        symbols = step.get("symbols") or (list(engine.prices.keys()) if engine else [])
+        magnitude = step.get("magnitude")
+        event_type = str(step["event_type"])
+
+        await channel_engine.trigger_event(channel.id, event_type, symbols, magnitude)
+
+        ts = now_ms()
+        actual = Decimal(str(magnitude)) if magnitude is not None else None
+        label = EVENT_LABELS.get(event_type, event_type)
+        description = f"{label}：影响 {len(symbols)} 个品种"
+
+        delivered_events = await broadcast_event(
+            event_type=event_type,
+            symbols=list(symbols),
+            magnitude=actual,
+            description=description,
+            ts=ts,
+            channel_id=channel.id,
+        )
+
+        directions = {symbol: 1 for symbol in symbols}
+        last_dirs = getattr(engine, "last_event_directions", None) or {}
+        if last_dirs:
+            directions = {symbol: last_dirs.get(symbol, 1) for symbol in symbols}
+        news_items = generate_news(
+            symbols=list(symbols), event_type=event_type, directions=directions, ts=ts
+        )
+        delivered_news = await broadcast_news(news_items, ts=ts, channel_id=channel.id)
+        for item in news_items:
+            session.add(
+                News(
+                    channel_id=channel.id,
+                    content=str(item.get("content", "")),
+                    symbol=item.get("symbol"),
+                    source=item.get("source"),
+                    kind=str(item.get("kind") or NEWS_KIND_SIGNAL),
+                    ts=ts,
+                )
+            )
+        await session.flush()
+        await _write_director_log(
+            session,
+            director_id=operator_id,
+            channel_id=channel.id,
+            action="trigger_event",
+            detail={
+                "event_type": event_type,
+                "label": label,
+                "symbols": list(symbols),
+                "magnitude": float(magnitude) if magnitude is not None else None,
+                "news_count": len(news_items),
+                "via_script": step.get("_script_name"),
+                "step": index,
+            },
+            ip=None,
+        )
+        return {
+            "event_type": event_type,
+            "symbols": list(symbols),
+            "delivered_events": delivered_events,
+            "delivered_news": delivered_news,
+        }
+
+    async def _h_broadcast_news(
+        session: DbSession, index: int, step: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        channel = await _require_channel_by_id(session, channel_id)
+        # ★ 复用公告服务：它同时做「广播 + 落库」，且只 flush 不 commit
+        #   （提交由本 handler 结束时的 session_scope 负责）。
+        delivered, ts = await publish_announcement(
+            session, channel_id=channel.id, content=str(step["content"])
+        )
+        await _write_director_log(
+            session,
+            director_id=operator_id,
+            channel_id=channel.id,
+            action="announce",
+            detail={"content": str(step["content"]), "via_script": step.get("_script_name")},
+            ip=None,
+        )
+        return {"content": str(step["content"]), "delivered": delivered, "ts": ts}
+
+    async def _h_force_liquidate(
+        session: DbSession, index: int, step: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        channel = await _require_channel_by_id(session, channel_id)
+        target = await _resolve_script_target(session, channel, str(step["username"]))
+        positions = await _channel_positions(session, channel.id, target.id)
+        # ★★ 与导演强平端点**逐字同一个函数**（见 apply_force_liquidation 的说明）：
+        #    强平口径（force=True、channel_id、手续费净额、广播字段）只有一处实现。
+        outcome = await apply_force_liquidation(
+            session,
+            channel=channel,
+            target=target,
+            positions=positions,
+            operator_id=operator_id,
+            reason="script",
+            ip=None,
+        )
+        return {
+            "user_id": outcome.user_id,
+            "username": target.username,
+            "closed_count": outcome.closed_count,
+            "total_pnl": float(outcome.total_pnl),
+            "balance_after": float(outcome.balance_after),
+        }
+
+    return {
+        "set_price": _h_set_price,
+        "trigger_event": _h_trigger_event,
+        "broadcast_news": _h_broadcast_news,
+        "force_liquidate": _h_force_liquidate,
+    }
+
+
+async def _require_channel_by_id(session: DbSession, channel_id: int) -> Channel:
+    """按 id 取频道（不存在就 404）。
+
+    ⚠️ 与 `_require_channel_director` 的区别：本函数**不校验导演身份** ——
+      剧本 handler 是在后台任务里跑的，那里没有 HTTP 用户上下文。
+      权限在**启动剧本时**已经校验过一次（run 端点的 `_require_channel_director`）；
+      这里再校验会拿不到东西（无人可校验），而且频道租约可能早就结束了。
+      ⇒ 因此这里只保证“频道的存在性”。
+    """
+    channel = await session.get(Channel, int(channel_id))
+    if channel is None:
+        raise ChannelNotFoundError(f"频道 {channel_id} 不存在", detail={"channel_id": channel_id})
+    return channel
+
+
+@router.post(
+    "/script/save",
+    response_model=DirectorScriptSaveResponse,
+    summary="保存剧本（新增或覆盖同名）",
+    description=(
+        "把一个「剧情步骤序列」存进频道，之后可一键运行。同名剧本**覆盖**。\n\n"
+        "动作白名单：`set_price` / `trigger_event` / `broadcast_news` / `force_liquidate`。\n"
+        "每步都带 `delay_s`（本步执行前等待多少秒）。\n\n"
+        "★ 校验在服务层统一做（品种/事件类型/幅度上限/总时长上限），"
+        "保存时就校验 —— 否则脏剧本会在**拍摄现场**才炸。"
+    ),
+)
+async def save_script(
+    payload: DirectorScriptSaveRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptSaveResponse:
+    """保存剧本。"""
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    entry = director_script.save_script(
+        channel,
+        name=payload.name,
+        description=payload.description,
+        steps=payload.steps,
+    )
+    await session.commit()
+    return DirectorScriptSaveResponse(
+        ok=True,
+        channel_id=channel.id,
+        script=_script_out(entry),
+        message="已保存（同名剧本已覆盖）",
+    )
+
+
+@router.get(
+    "/script/list",
+    response_model=DirectorScriptListResponse,
+    summary="剧本列表",
+    description="返回该频道已保存的全部剧本（按名字升序）。不带步骤的执行状态。",
+)
+async def list_scripts(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptListResponse:
+    """列出剧本。"""
+    channel = await _require_channel_director(session, user, channel_id)
+    items = director_script.list_scripts(channel)
+    return DirectorScriptListResponse(
+        ok=True,
+        channel_id=channel.id,
+        scripts=[_script_out(item) for item in items],
+        count=len(items),
+    )
+
+
+@router.post(
+    "/script/run",
+    response_model=DirectorScriptRunResponse,
+    summary="运行剧本（后台执行）",
+    description=(
+        "按步骤顺序执行剧本，**立即返回**（不阻塞请求）。\n\n"
+        "· 进度用 `GET /api/director/script/status?channel_id=X` 轮询；\n"
+        "· 中止用 `POST /api/director/script/abort`；\n"
+        "· 同一步失败**不会**中断整段剧情（失败记进结果，照常跑后面的）；\n"
+        "· 同一频道同时只允许一个剧本在跑。"
+    ),
+)
+async def run_script(
+    payload: DirectorScriptRunRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptRunResponse:
+    """启动剧本（后台任务）。"""
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    entry = director_script.get_script(channel, payload.script_name)
+    if entry is None:
+        raise AppException(
+            f"剧本 {payload.script_name!r} 不存在",
+            code=ErrorCode.VALIDATION_ERROR,
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"channel_id": channel.id, "script_name": payload.script_name},
+        )
+
+    # ★ 把剧本名写进每一步的副本（不改库里的值）：写导演日志时能标明来源。
+    #   `dict(step)` 浅拷贝即可 —— 下面只加一个字符串键，不改嵌套结构。
+    steps = [dict(step, _script_name=entry.get("name")) for step in (entry.get("steps") or [])]
+    script_copy = {**entry, "steps": steps}
+
+    handlers = _build_script_handlers(channel_id=channel.id, operator_id=user.id)
+    state = director_script.start_script_run(
+        channel.id,
+        script_copy,
+        handlers=handlers,
+        session_factory=session_scope,
+    )
+    return DirectorScriptRunResponse(
+        ok=True,
+        channel_id=channel.id,
+        script_name=state.script_name,
+        status=state.status,
+        total_steps=state.total_steps,
+        message=f"已启动，共 {state.total_steps} 步（用 /script/status 查看进度）",
+    )
+
+
+@router.get(
+    "/script/status",
+    response_model=DirectorScriptStatusResponse,
+    summary="剧本运行进度",
+    description="返回当前剧本的执行进度（未跑过时 `running=false` 且 `state=null`）。",
+)
+async def script_status(
+    channel_id: int,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptStatusResponse:
+    """查询进度。"""
+    channel = await _require_channel_director(session, user, channel_id)
+    state = director_script.get_run_state(channel.id)
+    return DirectorScriptStatusResponse(
+        ok=True,
+        channel_id=channel.id,
+        running=bool(state is not None and state.is_running),
+        state=state.as_payload() if state is not None else None,
+    )
+
+
+@router.post(
+    "/script/abort",
+    response_model=DirectorScriptStatusResponse,
+    summary="中止正在运行的剧本",
+    description=(
+        "请求中止当前剧本。\n\n"
+        "★ 中止是**协作式**的：执行器在每一步之间检查标记，"
+        "因此最迟在当前步的等待结束（≤0.5 秒）时生效；"
+        "**已经执行过的步骤不会回滚**（剧本是逐步施加，不是事务）。"
+    ),
+)
+async def abort_script(
+    payload: DirectorScriptDeleteRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptStatusResponse:
+    """中止剧本。"""
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    state = director_script.get_run_state(channel.id)
+    if state is not None and state.is_running:
+        state.abort_requested = True
+        logger.info("导演 %s 请求中止剧本 channel=%s script=%s", user.id, channel.id, state.script_name)
+    return DirectorScriptStatusResponse(
+        ok=True,
+        channel_id=channel.id,
+        running=bool(state is not None and state.is_running),
+        state=state.as_payload() if state is not None else None,
+    )
+
+
+@router.delete(
+    "/script/{name}",
+    response_model=DirectorScriptDeleteResponse,
+    summary="删除剧本",
+    description=(
+        "删除指定名字的剧本。\n\n"
+        "★ 名字不存在时返回 `deleted: false` 而**不是错误**："
+        "删除是幂等的（两个标签页同时删同一个剧本是正常操作）。\n"
+        "★ `channel_id` 在**请求体**里（与本项目其它导演接口同一约定）。"
+    ),
+)
+async def delete_script(
+    name: str,
+    payload: DirectorScriptDeleteRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> DirectorScriptDeleteResponse:
+    """删除剧本。"""
+    channel = await _require_channel_director(session, user, payload.channel_id)
+    deleted = director_script.delete_script(channel, name)
+    await session.commit()
+    remaining = len(director_script.list_scripts(channel))
+    return DirectorScriptDeleteResponse(
+        ok=True,
+        channel_id=channel.id,
+        name=name,
+        deleted=deleted,
+        remaining=remaining,
+    )
+
 
 
 __all__ = ["router"]

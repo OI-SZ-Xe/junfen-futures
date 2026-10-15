@@ -133,7 +133,20 @@ export const request = {
     run('PUT', path, data, options?.params),
   patch: (path: string, data?: unknown, options?: { params?: unknown }) =>
     run('PATCH', path, data, options?.params),
-  delete: (path: string, params?: unknown) => run('DELETE', path, undefined, params),
+  /**
+   * DELETE：第二参是查询参数，**第三参 options 里可以带 data**。
+   *
+   * ★★ 【2026-10-15 修】原实现只接两个参数，于是 `options.data` 被丢掉了一
+   *   而真实现（`utils/request.ts` 的 `request.delete`）是
+   *   `requestData({ method: 'DELETE', url, params, ...options })` ——
+   *   会把 `options.data` 展开进 axios 配置，**请求体是真的会发出去的**。
+   *   后果：`deleteDirectorScript` 在测试里看起来“没带 body”（假失败），
+   *   而一旦有人为了“让测试变绿”把 body 改到第二参，**真实请求就会把它当 query** ——
+   *   那才是真的错。所以这里修的是**替身与真接口的不一致**，不是产品代码。
+   *   （与 `test-stub-websocket.ts` 影子模块漂移是同一类问题。）
+   */
+  delete: (path: string, params?: unknown, options?: { data?: unknown; params?: unknown }) =>
+    run('DELETE', path, options?.data, options?.params ?? params),
   raw: () => {
     throw new Error('测试的假 HTTP 层未实现 request.raw')
   },

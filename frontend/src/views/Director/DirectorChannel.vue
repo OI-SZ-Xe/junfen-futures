@@ -49,6 +49,7 @@ import EventTrigger from '@/components/Director/EventTrigger.vue'
 import OperationPanel from '@/components/Director/OperationPanel.vue'
 import PlayerTable from '@/components/Director/PlayerTable.vue'
 import PriceControl from '@/components/Director/PriceControl.vue'
+import ScriptPanel from '@/components/Director/ScriptPanel.vue'
 import SensitiveActionDialog, {
   type SensitiveMode,
 } from '@/components/Director/SensitiveActionDialog.vue'
@@ -384,6 +385,11 @@ const endedHint = computed(() => directorStore.status === 'ended')
 
           <!-- 3. 事件触发 -->
           <EventTrigger />
+
+          <!-- 3.5 剧本库（一键加载剧情，拍摄效率） -->
+          <!--   ★ 放在左栏最下：它是“开拍前一次性”的操作，
+                 而改价/插针/事件是拍摄中反复点的 —— 顺序按使用频率排。 -->
+          <ScriptPanel />
         </section>
 
         <!-- ============ 右栏：玩家 + 操作 + 日志 ============ -->
