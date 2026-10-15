@@ -413,6 +413,18 @@ async def borrow(
         )
 
     # ---- 3. 同时只能有一笔未还清 ----
+    #
+    # ★★ 【并发 2026-10-14】在这条**读库判断**之前先锁钱包行。
+    #   为什么必须锁在前（而不是放在后面的“余额到账”处）：
+    #   本函数保护的是一条**业务不变量** —— “同一时刻最多一笔未还清贷款”。
+    #   它靠“查一下有没有”实现：两个标签页同时点借款时，两边都查到“没有”
+    #   → 都放行 → **两笔贷款都建成了**（每笔都在 20 万上限内，单看都不算超）。
+    #   扣款本身不会错（是入账），错的是这个判断。
+    #   所以锁必须在**第一次读库之前**取得 —— 放在扣款处就等于没锁。
+    #   （这一点我第一版写错过：注释写“保护未还贷款判断”、代码却放在扣款处。）
+    from app.services.wallet import lock_wallet_row  # 延迟导入：避免与 position 循环
+
+    await lock_wallet_row(session, user, channel_id)
     existing = await get_active_loan(session, user.id)
     if existing is not None:
         raise LoanAlreadyActiveError(
@@ -449,6 +461,11 @@ async def borrow(
     #   保留显式 channel_id=channel_id 而不直接写 user.balance，
     #   是为了让“借款只能落在大厅钱包”这件事在代码里看得见；
     #   将来若真要给频道加贷款，改的就是这一处（而它现在会拒）。
+    #
+    # ★★ 【并发 2026-10-14】本函数是**入账**（不会超扣）。
+    #   锁已在第 3 步（“未还贷款”判断）之前取得 ——
+    #   那里才是真正的竞态点（“同时最多一笔”是业务不变量，靠查库实现）。
+    #   这里直接入账即可：add_balance 已是单条原子 UPDATE，不会丢更新。
     from app.services.wallet import add_balance  # 延迟导入：避免与 position 循环
 
     new_balance = await add_balance(session, user, wanted, channel_id=channel_id)
@@ -539,6 +556,16 @@ async def repay(
     wanted = _coerce_amount(amount, field_name="还款金额")
     now = now_utc()
 
+    # ★★ 【并发 2026-10-14】先锁钱包行，再读贷款。
+    #   为什么必须在**读贷款**之前（而不只是扣款前）：
+    #   下游的“先还本金后还利息”是根据 `loan.remaining / loan.interest` 算的。
+    #   两个标签页同时还款时，两边都读到 remaining=1000，各自都减 1000 ——
+    #   结果本金被减了两次（−1000），而钱只还了一笔。
+    #   ⇒ 锁必须覆盖「读贷款 → 算分配 → 写贷款 → 扣款」这整段。
+    from app.services.wallet import lock_wallet_row  # 延迟导入：避免与 position 循环
+
+    await lock_wallet_row(session, user, channel_id)
+
     # ---- 1. 必须有未结清贷款 ----
     loan = await get_active_loan(session, user.id)
     if loan is None:
@@ -560,7 +587,15 @@ async def repay(
     # ---- 4. 余额校验（还款的钱来自账户余额）----
     # ★ 走 wallet（channel_id 已保证为 None，即大厅钱包）；
     #   下面所有需要余额的地方都用 new_balance，不再读 user.balance。
-    from app.services.wallet import add_balance, get_balance  # 延迟导入：避免与 position 循环
+    #
+    # ★★ 【并发 2026-10-14】两道防护（与 trade.place_order 同一套）：
+    #   · 行锁（已在函数开头取得）：让第二个请求等到第一个提交；
+    #   · `deduct_balance`：把 `balance >= wanted` 写进 UPDATE 的 WHERE ——
+    #     **不依赖行锁**，所以 SQLite（无行锁）上也成立。
+    #   只靠读—判—扣的话，两个并发还款会各自读到同一份余额、都判“够”、
+    #   都扣 → 余额被扣成负数。
+    from app.services.wallet import deduct_balance, get_balance
+    from app.services.wallet import InsufficientWalletBalanceError
 
     balance = await get_balance(session, user, channel_id)
     if balance < wanted:
@@ -581,7 +616,18 @@ async def repay(
 
     loan.remaining = money(loan.remaining - paid_principal)
     loan.interest = money(loan.interest - paid_interest)
-    new_balance = await add_balance(session, user, -wanted, channel_id=channel_id)
+    # ★★ 条件扣款（见第 4 步说明）：从“校验通过”到这里之间，
+    #   钱可能已被一个并发请求用掉 —— 那样影响 0 行，必须**当场报错并整体回滚**，
+    #   不能让“贷款已还、钱却不够”这种不一致落到库里。
+    try:
+        new_balance = await deduct_balance(session, user, wanted, channel_id=channel_id)
+    except InsufficientWalletBalanceError as exc:
+        available_now = (exc.detail or {}).get("available")
+        raise InsufficientBalanceError(
+            f"余额不足（并发扣款），当前余额 {available_now}，需要 {wanted}",
+            required=float(wanted),
+            available=float(available_now or 0),
+        ) from exc
 
     # ---- 6. 本金归零 → 利息冻结 + 结清 ----
     is_cleared = loan.remaining <= 0

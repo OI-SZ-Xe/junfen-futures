@@ -541,6 +541,19 @@ async def place_order(
     #       Mode A 的纯资金只看大厅的仓与大厅的钱；
     #       频道的纯资金只看该频道的仓与频道钱包里的钱。
     #       混用不会报错 —— 只会用别人的钱去算你的杠杆上限。
+    #
+    # ★★ 【并发 2026-10-14】先锁钱包行，再读余额。
+    #   为什么必须锁：下面第 5 步（杠杆档位）与第 8 步（够不够）都是
+    #   「基于读到的余额做判断」。两个标签页同时下单时，
+    #     两个事务都读到 10 万 → 都算出可用 100 倍 → 都判定钱够 → 都开仓。
+    #   最终余额只够一个仓，但**两个仓都已经建好了**（各自都没超档、也没超扣）。
+    #   锁住后第二个请求会等到第一个提交，再拿**已扣完**的余额重算。
+    #   ⚠️ 锁必须在**任何余额改动之前**（lock_wallet_row 会刷新身份映射）。
+    #   ⚠️ 开发/测试用 SQLite，而它**不支持行锁**（SQLAlchemy 静默忽略）——
+    #      那种环境里靠的是最后一步 `deduct_balance` 的条件 UPDATE。
+    from app.services.wallet import lock_wallet_row  # 延迟导入：与 _resolve_balance 同一理由
+
+    await lock_wallet_row(session, user, channel_id)
     positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
     balance = await _resolve_balance(session, user, channel_id)
     pure_capital = await get_pure_capital(
@@ -678,9 +691,27 @@ async def place_order(
     #   channel_id=None → 扣 users.balance（Mode A 行为与改制前完全一致）；
     #   数字 → 扣 channel_accounts.balance，大厅的钱一行不动。
     #   ⚠️ 用返回值 `balance`，不要再去读 user.balance（频道域下那是大厅的钱）
-    from app.services.wallet import add_balance  # 延迟导入：避免与 position 循环
+    #
+    # ★★ 【并发 2026-10-14】用 `deduct_balance` 而不是 `add_balance(-required)`：
+    #   第 8 步的「余额够不够」是**读出来判的**，从读到扣之间存在窗口；
+    #   两个并发请求可以都通过第 8 步，然后都扣 → 余额被扣两次。
+    #   `deduct_balance` 把条件写进 UPDATE 的 WHERE（`balance >= required`），
+    #   由数据库在行锁内部求值 —— 影响 0 行就意味着“这期间钱被用掉了”。
+    #   ★ 这是本流程**真正拦住超扣**的那一步（不依赖行锁，SQLite/PG 都成立）。
+    from app.services.wallet import deduct_balance, InsufficientWalletBalanceError
 
-    balance = await add_balance(session, user, -required, channel_id=channel_id)
+    try:
+        balance = await deduct_balance(session, user, required, channel_id=channel_id)
+    except InsufficientWalletBalanceError as exc:
+        # 到了这里说明：第 8 步校验通过后、扣款前，钱被并发请求用掉了。
+        # 对外必须报**同一个** InsufficientMarginError（前端的错误文案/错误码不变），
+        # 否则前端会看到一个陌生的错误码而不知怎么处理。
+        available_now = (exc.detail or {}).get("available")
+        raise InsufficientMarginError(
+            f"保证金不足：需要 {required}，当前余额 {available_now}（并发扣款）",
+            required=float(required),
+            available=float(available_now or 0),
+        ) from exc
 
     # 建仓：方向 buy→long / sell→short（设计文档 8.1）
     position = Position(
@@ -1055,8 +1086,15 @@ async def fill_limit_order(
     # ★ 用**本单所属域**的钱包（order.channel_id）：
     #   限价单的 channel_id 在挂单时就写好了，成交时不能改 ——
     #   否则会出现“在大厅挂的单用频道的钱成交”这种串账。
-    from app.services.wallet import add_balance, get_balance  # 延迟导入：避免循环
+    #
+    # ★★ 【并发 2026-10-14】先锁钱包行：撮合环循环会对**同一个用户的多个挂单**
+    #   连续调用本函数，而每一笔都要「读余额 → 判够不够 → 扣」。
+    #   不锁的话，两笔挂单可能各自看到同一份余额、各自判定够 ——
+    #   于是两笔都成交、余额被扣两次（超扣）。
+    from app.services.wallet import deduct_balance, get_balance, lock_wallet_row
+    from app.services.wallet import InsufficientWalletBalanceError
 
+    await lock_wallet_row(session, user, order.channel_id)
     balance = await get_balance(session, user, order.channel_id)
     margin = compute_margin(exec_price, order.quantity, order.leverage)
     fee = compute_fee(exec_price, order.quantity)
@@ -1130,7 +1168,26 @@ async def fill_limit_order(
 
     # ---- 5. 扣款：保证金 + 手续费（开仓收一次）----
     # ★ 走钱包抽象层（本单所属域）；用返回值而非 user.balance（频道域下后者是大厅的钱）
-    await add_balance(session, user, -required, channel_id=order.channel_id)
+    #
+    # ★★ 【并发 2026-10-14】条件扣款（与 place_order 同一机制）：
+    #   第 3 步的“够不够”是读出来判的；从读到扣之间，另一个并发成交
+    #   （两个标签页、或同一人的两张挂单）可能把钱用掉。
+    #   条件写进 WHERE 后，影响 0 行 = 钱不够了 → 按 P4 同型处理：撤单、不扣款。
+    #   ★ 为什么这里**不能抛异常**：本函数由 tick 撮合循环批量调用，
+    #     抛异常会中断整批撮合（P4 的先例也是“撤单”而非“报错”）。
+    try:
+        await deduct_balance(session, user, required, channel_id=order.channel_id)
+    except InsufficientWalletBalanceError:
+        order.status = OrderStatus.CANCELLED
+        order.cancelled_at = now_utc()
+        await session.flush()
+        logger.warning(
+            "限价单因「并发扣款后余额不足」被撤: order_id=%s user_id=%s 需要 %s",
+            order.id,
+            user.id,
+            required,
+        )
+        return None
 
     # ---- 6. 建仓 ----
     # ★ 与 place_order 逐项一致（包括锁定的维持保证金率）——

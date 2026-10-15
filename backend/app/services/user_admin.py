@@ -262,7 +262,13 @@ async def adjust_global_balance(
     """
     # 延迟导入：services.wallet 会 import api 层的依赖链，
     # 顶层导入会形成 service ↔ service 的循环（钱包也依赖 position 的 money）。
-    from app.services.wallet import add_balance, get_balance, set_balance
+    from app.services.wallet import add_balance, get_balance, lock_wallet_row, set_balance
+
+    # ★★ 【并发 2026-10-14】先锁再读：本函数的返回值是 `(before, after)`，
+    #   而 before 是**读出来**的。不锁的话，玩家正在下单/平仓时，
+    #   审计日志里的 before/after 会与真实变化脱节（差一笔）。
+    #   对超管操作而言这是对账凭据，不能含糊。
+    await lock_wallet_row(session, target, None)
 
     before = await get_balance(session, target, None)
 

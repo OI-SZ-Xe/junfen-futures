@@ -283,6 +283,18 @@ async def liquidate(
     if positions is None:
         positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
 
+    # ★★ 【并发 2026-10-14】先锁钱包行。
+    #   爆仓平仓本质是**入账**（释放保证金，可能为负），但强平要反复读余额：
+    #     · ratio_before / 逐笔判定都要用当前余额；
+    #     · 每平一笔都重算保证金率（循环里多次读）。
+    #   而同一个用户可能同时在下单（另一个标签页）—— 不锁的话，
+    #   强平过程中余额会在脚下变，导致“按旧余额算出该平、按新余额本不该平”，
+    #   或结算单里的 balance_after 与玩家看到的对不上。
+    #   ⚠️ 锁必须在**任何余额读/写之前**（lock_wallet_row 会刷新身份映射）。
+    from app.services.wallet import lock_wallet_row
+
+    await lock_wallet_row(session, user, channel_id)
+
     # ★ 本域余额：下面所有 ratio / 快照 / 结果里的 balance_after 都靠它
     balance = await _resolve_wallet_balance(session, user, channel_id)
 

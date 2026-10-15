@@ -838,6 +838,18 @@ async def close_position(
     if not position.is_open:
         raise PositionNotFoundError("持仓已平仓，无法重复平仓")
 
+    # ---- 1.5 ★★ 【并发 2026-10-14】锁钱包行（必须在任何余额读写之前）----
+    #   平仓本身是**入账**（不会超扣），但不锁会有两个问题：
+    #     ① 并发入账若还是 Python 的读—算—写，会丢一笔
+    #        （现已改成单条原子 UPDATE，详见 wallet.add_balance）；
+    #     ② 结算单里的 `balance_after` 与风险快照可能读到一个**过期**的余额
+    #        （两个标签页：一个下单、一个平仓）—— 不报错，只是数字对不上，
+    #        而结算单是玩家对账的依据，不能含糊。
+    #   锁的粒度是「这个用户 + 这个钱包域」，不影响其他玩家。
+    from app.services.wallet import lock_wallet_row
+
+    await lock_wallet_row(session, user, position.channel_id)
+
     # ---- 2. 规范化平仓数量 ----
     qty = position.quantity if quantity is None else to_decimal(quantity)
     qty = money(qty)

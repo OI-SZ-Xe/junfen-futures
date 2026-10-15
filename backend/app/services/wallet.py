@@ -34,6 +34,16 @@
 #      事务边界由调用方（API / 定时任务）掌握。否则「爆仓强平」这类多步操作
 #      会出现“平了仓却没记结算”的中间态。
 #
+#   4) ★★【并发】「读余额 → 判断够不够 → 扣款」这三步**必须**用
+#      `deduct_balance`（或先 `lock_wallet_row`），不能自己读一下再 `add_balance`。
+#      原因：两个标签页同时下单时，两个事务会读到**同一个旧余额**，
+#      各自判定“够”，然后都扣 —— 余额被扣两次（超扣）。
+#      详见 `deduct_balance` / `lock_wallet_row` 的说明。
+#      · `add_balance` 已改为**原子算术**（单条 UPDATE），不再丢更新；
+#      · `deduct_balance` = 原子 + 守卫（`balance >= 金额` 写进 WHERE）；
+#      · `lock_wallet_row` = 再做一层行锁，让**判断所依赖的其它数据**
+#        （杠杆档位、纯资金）也不会基于旧余额算出来。
+#
 # ★★ 本模块**不做**的事（刻意的边界）
 # ------------------------------------------------------------------
 #   · 不做权限校验（谁能操作这个钱包是 API 层的事）
@@ -64,6 +74,8 @@ __all__ = [
     "get_balance",
     "set_balance",
     "add_balance",
+    "deduct_balance",
+    "lock_wallet_row",
     "ensure_channel_account",
     "InsufficientWalletBalanceError",
 ]
@@ -211,7 +223,7 @@ async def add_balance(
     """增减余额（`amount` 可为负 = 扣款）。
 
     :return: **该钱包**的新余额
-    :raises AppException: 频道钱包不存在
+    :raises AppException: 频道钱包不存在 / 用户行不存在（数据不一致）
 
     ★★ 为什么一定要返回新余额：
       频道域下 `user.balance` 是 Mode A 的钱 —— 写完之后去读它，
@@ -220,13 +232,139 @@ async def add_balance(
 
     ⚠️ 本函数**不阻止**余额变负：爆仓时亏损可能超过保证金，
        这正是「资不抵债 / 上天台」的触发路径（见 services/liquidation）。
-       想要求“不得为负”的调用方，请在调用前自己校验余额。
+       想要求“不得为负”的调用方请改用 `deduct_balance`（带守卫的扣款）。
+
+    ★★ 【并发安全 2026-10-14】本条是**真正的修复**，请先读完再改：
+      旧实现是 `user.balance = money(user.balance + delta)` ——
+      在 Python 里做「读—算—写」。两个标签页/两台设备同时下单时：
+        两个事务都读到 100000 → 都算成 95000 → 都写 95000
+        ⇒ **其中一笔扣款凭空消失**（经典 lost update）。
+      现在改成**一条原子 UPDATE**：`SET balance = balance + :delta`，
+      算术交给数据库做 —— 两个并发事务会被行锁串行化，两笔都算得进。
+      这不止修复「扣款丢失」，也修复了**加钱丢失**
+      （分红 / 平仓回款 / 贷款入账同为读—算—写，同样会丢）。
+
+    ★ 为何不依赖 `SELECT ... FOR UPDATE` 就以为安全：
+      行锁需要调用方**先锁再读**，而本函数可能被任何地方调用。
+      把「原子性」做进这一层，调用方就不用记这件事。
+      （`lock_wallet_row` 仍然有用 —— 它保证「读余额 → 校验 → 扣款」
+        这整段序列在 PG 上被串行化，见那里的说明。）
     """
     delta = money(amount)
+    result = await _apply_delta(session, user, delta, channel_id, guard=None)
+    if result is None:  # pragma: no cover - 只可能是行已被删除（数据不一致）
+        raise AppException(
+            "钱包行不存在，无法入账（数据不一致）",
+            code=ErrorCode.INTERNAL_ERROR,
+            status_code=500,
+            detail={"user_id": user.id, "channel_id": channel_id},
+        )
+    return result
+
+
+async def deduct_balance(
+    session: AsyncSession,
+    user: User,
+    amount: Decimal,
+    channel_id: Optional[int] = None,
+) -> Decimal:
+    """**带守卫的原子扣款**：余额不足则**一分钱也不扣**并报错。
+
+    :param amount: 要扣的金额（**必须为正**；负数请调 `add_balance`）
+    :return: 扣款后的新余额
+
+    :raises ValueError: `amount` 不是正数（编程错误，早报早好）
+    :raises InsufficientWalletBalanceError: 余额不足（或行不存在）
+
+    ★★ 它修的是什么（与 `add_balance` 的分工）
+      `place_order` / `repay` 这类流程是「**读余额 → 判断够不够 → 扣款**」：
+        两个并发请求都读到 100000 → 都需要 60000 → 都判定“够”
+        → 都扣 60000 → 余额 **-20000**（超扣！）。
+      即使把写改成原子算术，也拦不住这个：两个事务各自看到的是**同一个旧余额**。
+      正确做法是把「够不够」变成**扣款语句自己的条件**：
+        `UPDATE ... SET balance = balance - :amt WHERE id = ? AND balance >= :amt`
+      这条语句的 WHERE 由数据库在**行锁内部**求值：
+        · PostgreSQL（READ COMMITTED）下，后到的事务会等前者提交，
+          然后**重新求值** WHERE（EvalPlanQual）→ 看到已扣的新余额 → 影响 0 行；
+        · SQLite 下写入本就串行，同理。
+      于是「行数 = 0」就直接意味着“钱不够”，不再有竞态窗口。
+
+    ★ 为何它也解决 SQLite 下 `FOR UPDATE` 失效的问题：
+      SQLite **不支持** `SELECT ... FOR UPDATE`（SQLAlchemy 会静默去掉它，不报错），
+      所以行锁在开发/测试环境是**不生效**的。而条件扣款不依赖任何锁特性 ——
+      它是本修复里**唯一一种在两种数据库上都成立**的机制，也是测试真正验证到的机制。
+    """
+    value = money(amount)
+    if value <= 0:
+        raise ValueError(f"deduct_balance 的金额必须为正，收到 {value}（需要加钱请用 add_balance）")
+
+    result = await _apply_delta(session, user, -value, channel_id, guard=value)
+    if result is None:
+        # 两种可能：余额不足（正常业务分支）或行不存在（数据不一致）。
+        # 把**当前余额**一并报出来 —— 否则排查时只能猜“到底差多少”。
+        current = await get_balance(session, user, channel_id)
+        raise InsufficientWalletBalanceError(
+            f"余额不足：需要 {value}，当前 {current}",
+            channel_id=channel_id,
+            available=float(current),
+            required=float(value),
+        )
+    return result
+
+
+async def _apply_delta(
+    session: AsyncSession,
+    user: User,
+    delta: Decimal,
+    channel_id: Optional[int],
+    *,
+    guard: Optional[Decimal],
+) -> Optional[Decimal]:
+    """**原子**增减余额的内部实现（单条 UPDATE），返回新余额。
+
+    :param delta: 变动量（可负）
+    :param guard: 非 None 时要求 `balance >= guard` 才执行（不够则返回 None）
+    :return: 新余额；`None` = 守卫不满足或钱包行不存在
+
+    ★ 为何要把「这条 UPDATE 的算术」而不是「Python 里的加减」交给数据库：
+      并发下 Python 的读—算—写会互相覆盖（见 `add_balance` 的说明）。
+
+    ★ 为何更新后还要一条 SELECT：
+      要返回“新余额”，而 UPDATE 本身不告诉我们结果值。
+      在同一个事务里紧跟一条 SELECT 能读到本次写入后的值（读自己的写）。
+      （不用 `RETURNING` 是为了兼容 SQLite —— 它需要 3.35+ 才支持，
+       而 aiosqlite 自带的版本不受本项目控制。）
+
+    ★ 为何要把读回来的值写回 ORM 对象：
+      `synchronize_session=False` 下 SQLAlchemy 不会自动同步身份映射里的对象，
+      而调用方（API 层）后续会调 `get_balance()`，Mode A 分支返回的正是
+      `user.balance` —— 不同步的话它会返回**扣款前**的旧值，
+      接口响应里的 `balance_after` 就变成错的了（静默、且看起来很正常）。
+    """
+    # 保证待插入的钱包行已经落到事务里（否则 UPDATE 影响 0 行 ——
+    # 而 autoflush=False，SQLAlchemy 不会自己替我们 flush）。
+    await session.flush()
+
+    from sqlalchemy import update
 
     if channel_id is None:
-        user.balance = money(money(user.balance) + delta)
-        return money(user.balance)
+        stmt = (
+            update(User)
+            .where(User.id == user.id)
+            .values(balance=User.balance + delta)
+            .execution_options(synchronize_session=False)
+        )
+        if guard is not None:
+            stmt = stmt.where(User.balance >= guard)
+        result = await session.execute(stmt)
+        if not _rowcount_ok(result.rowcount):
+            return None
+        new_value = (
+            await session.execute(select(User.balance).where(User.id == user.id))
+        ).scalar_one()
+        # 同步身份映射（见上方第 3 条说明）
+        user.balance = money(new_value)
+        return money(new_value)
 
     account = await get_channel_account(session, user.id, channel_id)
     if account is None:
@@ -236,8 +374,130 @@ async def add_balance(
             status_code=409,
             detail={"channel_id": channel_id, "user_id": user.id},
         )
-    account.balance = money(money(account.balance) + delta)
-    return money(account.balance)
+    stmt = (
+        update(ChannelAccount)
+        .where(ChannelAccount.id == account.id)
+        .values(balance=ChannelAccount.balance + delta)
+        .execution_options(synchronize_session=False)
+    )
+    if guard is not None:
+        stmt = stmt.where(ChannelAccount.balance >= guard)
+    result = await session.execute(stmt)
+    if not _rowcount_ok(result.rowcount):
+        return None
+    new_value = (
+        await session.execute(
+            select(ChannelAccount.balance).where(ChannelAccount.id == account.id)
+        )
+    ).scalar_one()
+    account.balance = money(new_value)
+    return money(new_value)
+
+
+def _rowcount_ok(rowcount: Optional[int]) -> bool:
+    """判断一条 UPDATE 是否**确实影响了一行**。
+
+    ⚠️ 某些驱动会返回 `None` 或 `-1`（“未知”）。那种情况下不能当成 0，
+       也不能盲目当成 1：
+         · 对**扣款**（带守卫）而言，当成 1 = 可能超扣 → 必须**当成失败**；
+         · 对**入账**而言，当成 0 = 把钱吞了 → 也会报错。
+       两边都取“失败”是唯一安全的方向（宁可拒绝交易，不可静默算错钱）。
+      本项目实际用到的 asyncpg 与 aiosqlite 都会给出真实行数，
+      这里只是不让“驱动差异”变成一个静默的错账。
+    """
+    return rowcount is not None and int(rowcount) > 0
+
+
+# ===========================================================================
+# 并发安全：行锁（SELECT ... FOR UPDATE）
+# ===========================================================================
+async def lock_wallet_row(
+    session: AsyncSession,
+    user: User,
+    channel_id: Optional[int] = None,
+) -> None:
+    """锁住「用户行 +（频道域下的）钱包行」，把整段“读—校验—写”串行化。
+
+    :param channel_id: None = 只锁 users 行（Mode A）；数字 = 再锁该频道钱包行
+
+    ★★ 为什么不靠 `deduct_balance` 的守卫就够了：
+      守卫能保证「不会超扣」，但**拦不住用旧余额做的判断**。例如：
+        · 杠杆档位上限是由**纯资金**决定的（services/trade.get_pure_capital）——
+          两个并发请求都按“余额 10 万”算出可用 100 倍，各自开仓；
+          最终余额只够一个仓，但**两个仓都已经建好了**（都在档位允许范围内）；
+        · “开仓即爆”预检用的也是那一刻的余额。
+      行锁让这些判断在同一时刻只有一个人在做，第二个请求拿到的是**已更新**的余额。
+
+    ★★ 锁的顺序是固定的：**先 users，再 channel_accounts**。
+      固定顺序是为了避免死锁（Two-Phase Locking 下，不同顺序加锁必然存在环形等待）。
+      本函数是唯一入口，所以调用方不会各自发明顺序。
+      同一用户的所有资金操作因此变成**串行**的 —— 对“两个标签页”正是想要的效果。
+
+    ⚠️ **SQLite 上它是空操作**（不是不生效、是它本来就不支持行锁）：
+       SQLAlchemy 的 SQLite 方言对 `with_for_update()` **静默忽略**，不报错。
+       所以：
+         · 开发/测试环境里，“不超扣”靠的是 `deduct_balance` 的条件 UPDATE；
+         · 生产（PostgreSQL）上两层都在。
+       不要写“用 SQLite 测过并发就一定没问题” —— 那两者能验证到的东西不同。
+
+    ⚠️ 必须在**本流程第一次改余额之前**调用：
+       它会用数据库里的当前值刷新身份映射（populate_existing），
+       若之前已有未 flush 的余额改动，会被覆盖掉。
+
+    ★★ 【为什么要先 `flush()` 再锁】—— 这里踩过一次，写下来避免重踩：
+      第一版的实现直接 `select(...).with_for_update().execution_options(
+      populate_existing=True)`，而 `populate_existing` 会把对象属性
+      **从数据库重新赋值**。问题在于 `autoflush=False`（本项目刻意设的），
+      SELECT 之前**不会**自动 flush —— 于是会话里“已改但未落库”的余额
+      会被数据库里的旧值**静默盖掉**。
+      实测后果：三个 `test_trade.py` 用例变红（它们直接写 `user.balance = 10`
+      然后跑下单，期待“余额不足”），而下单却拿到了 100000 —— 看起来像业务逻辑坏了，
+      实际是“锁把调用方的意图洗掉了”。
+      修法：锁之前先 `flush()`，让待改的余额落到事务里，
+      这样 `populate_existing` 读到的就是**调用方刚写的值**（同一事务内可见自己的写）。
+      这比“去改测试”正确 —— 那是把实现的尖角藏起来。
+    """
+    # ★ 先把待处理的写入落库（见上方说明；autoflush=False 不会替我们做）
+    await session.flush()
+
+    # ---- 1. users 行 ----
+    stmt = (
+        select(User)
+        .where(User.id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    locked = (await session.execute(stmt)).scalars().first()
+    if locked is None:  # pragma: no cover - 用户不可能不存在
+        raise AppException(
+            "用户行不存在（数据不一致）",
+            code=ErrorCode.INTERNAL_ERROR,
+            status_code=500,
+            detail={"user_id": user.id},
+        )
+    # ★ 把权威值同步回调用方持有的对象：
+    #   生产路径里 `locked is user`（同一请求会话），但在测试或跨会话调用时
+    #   可能是两个不同实例 —— 不同步的话调用方读到的还是旧余额。
+    if locked is not user:
+        user.balance = money(locked.balance)
+
+    # ---- 2. 频道钱包行（按固定顺序，见上方说明）----
+    if channel_id is None:
+        return
+
+    account_stmt = (
+        select(ChannelAccount)
+        .where(
+            ChannelAccount.user_id == user.id,
+            ChannelAccount.channel_id == int(channel_id),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    await session.execute(account_stmt)
+    # 钱包不存在**不在这里报错**：错误语义由调用方决定
+    # （`get_balance` / `_apply_delta` 都会给出 CHANNEL_ACCOUNT_NOT_FOUND，
+    #   那里拿得到 user_id/channel_id，报得更清楚）。
 
 
 # ===========================================================================
