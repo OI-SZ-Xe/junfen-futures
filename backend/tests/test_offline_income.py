@@ -179,8 +179,33 @@ async def _balance_of(session, user_id: int) -> Decimal:
     return money(user.balance)
 
 
-async def _make_holder(session, *, username: str, quantity: str = "10", entry: str = "5") -> User:
+async def _make_holder(
+    session, *, username: str, quantity: str = "10", price: str = "50"
+) -> User:
     """造一个「持有班级现货」的玩家（分红只发给持有者）。
+
+    ★★ 【2026-10-16 修正】入参 `entry` 改成 `price`，并**显式钉住当前价**。
+
+    为什么必须改（这是一次真实的全量 pytest 失败，7 条都挂在这里）：
+      旧版本传的是 `entry="5"`，注释写着「市值 = 价格(CLS1 初始价 5) × 10 = 50」——
+      **但 CLS1（素养班）的初始价一直是 50.00，不是 5**（见 engine/symbols.py，
+      自最初提交起就是 50/25/10，从未改过）。
+      而分红用的是 `dividend.position_market_value()` → **当前价**（不是成本价）：
+        市值 = 50 × 10 = 500，5% → **25.0**
+      因此旧期望值 2.5 比真实结果小 10 倍，7 条用例全部失败。
+
+      ★ 为什么会漏这么久：本文件的用例是在「挂机惩罚」那一轮**只写没跑**
+        （项目约定不跑 pytest）。同轮写的独立验证脚本也有同一个硬编码假设，
+        当时被发现并改成了「按规则推导」，**而 pytest 文件没同步改** ——
+        同一个错误假设在两处、只修了一处。这正是 docs/09 那类「两套东西同一份口径」问题。
+
+    ★ 为什么要**显式设置当前价**（而不是继续用初始价）：
+      · 断言值与品种表解耦 —— 将来若调整素养班初始价，本文件不会跟着红
+        （本文件要测的是「离线打折」，不是「初始价是多少」）；
+      · 走生产路径注入（`position.set_current_price`，与 test_trade.py 同一做法），
+        不是手改内部字典；
+      · `entry_price` 与当前价取同一个值 → 浮盈为 0 →
+        资金池里「持有者」不产生盈亏，让恒等式用例**只**考验分红与打折这条路径。
 
     ⚠️ 关于「测试造数据必须走生产路径」（docs/09 附录 A 的 A6）：
       本文件断言的是**分红这一条路径**的入账金额与恒等式，
@@ -189,6 +214,12 @@ async def _make_holder(session, *, username: str, quantity: str = "10", entry: s
       断言用的是**余额变化量**（而不是绝对值），
       所以不会因为「这里没有模拟开仓的保证金记账」而得出假结论。
     """
+    # ★ 生产路径注入当前价（不要手改 position 内部字典）
+    from app.services.position import set_current_price
+
+    unit_price = Decimal(price)
+    set_current_price("CLS1", unit_price)
+
     user = User(username=username, password_hash="x", balance=Decimal("100000"))
     session.add(user)
     await session.flush()
@@ -198,7 +229,7 @@ async def _make_holder(session, *, username: str, quantity: str = "10", entry: s
             symbol="CLS1",          # 素养班：5% / 5 分钟
             side=PositionSide.LONG,  # 分红只发给多头（现货持有）
             quantity=Decimal(quantity),
-            entry_price=Decimal(entry),
+            entry_price=unit_price,  # 与当前价一致 → 浮盈为 0（见上方说明）
             leverage=1,
             margin=Decimal("50"),
             status=PositionStatus.OPEN,
@@ -206,6 +237,17 @@ async def _make_holder(session, *, username: str, quantity: str = "10", entry: s
     )
     await session.flush()
     return user
+
+
+#: 本文件里所有金额期望值的**推导基准**（写在一处，避免散落的魔法数字）：
+#:
+#:   CLS1 当前价 50 × 10 手 = 市值 500
+#:   素养班比例 5%          → 理论分红 **25.00**
+#:   离线 ×0.1              → 实发 **2.50**，少发 **22.50**
+#:   注入 0.5 倍            → **12.50**
+DIVIDEND_FULL = Decimal("25.0000")
+DIVIDEND_OFFLINE = Decimal("2.5000")
+DIVIDEND_FORGONE = Decimal("22.5000")
 
 
 class TestDividendDiscountedForOffline:
@@ -222,10 +264,10 @@ class TestDividendDiscountedForOffline:
         result = await distribute_dividend(session, scope="class", now=1_700_000_000_000)
         after = await _balance_of(session, user.id)
 
-        # 市值 = 价格(CLS1 初始价 5) × 10 手 = 50；5% → 2.5
-        assert result.recipients[user.id] == Decimal("2.5000")
+        # 市值 = 当前价(CLS1 = 50) × 10 手 = 500；素养班 5% → 25.0
+        assert result.recipients[user.id] == DIVIDEND_FULL
         assert result.offline_discounts == {}, "在线不该有折扣"
-        assert after - before == Decimal("2.5000"), "在线必须全额到账"
+        assert after - before == DIVIDEND_FULL, "在线必须全额到账"
 
     async def test_offline_player_gets_one_tenth(self, session):
         """离线玩家分红 ×0.1 —— 需求第 2 条。"""
@@ -238,12 +280,12 @@ class TestDividendDiscountedForOffline:
         result = await distribute_dividend(session, scope="class", now=1_700_000_000_000)
         after = await _balance_of(session, user.id)
 
-        # 理论 2.5 → 实发 0.25，少发 2.25
-        assert result.recipients[user.id] == Decimal("0.2500"), "离线必须只发十分之一"
-        assert result.offline_discounts[user.id] == Decimal("2.2500"), "少发额必须被记录"
-        assert result.offline_forgone_total == Decimal("2.2500")
-        assert after - before == Decimal("0.2500"), "实际入账的也必须是十分之一"
-        assert result.total_dividend == Decimal("0.2500"), "总额同步变小（资金池要跟着平）"
+        # 理论 25.0 → 实发 2.5，少发 22.5
+        assert result.recipients[user.id] == DIVIDEND_OFFLINE, "离线必须只发十分之一"
+        assert result.offline_discounts[user.id] == DIVIDEND_FORGONE, "少发额必须被记录"
+        assert result.offline_forgone_total == DIVIDEND_FORGONE
+        assert after - before == DIVIDEND_OFFLINE, "实际入账的也必须是十分之一"
+        assert result.total_dividend == DIVIDEND_OFFLINE, "总额同步变小（资金池要跟着平）"
 
     async def test_boundary_just_disconnected_still_full(self, session):
         """★ 边界：分红那一刻**刚断线**（< 60 秒）→ 仍算在线 → 全额。
@@ -257,7 +299,7 @@ class TestDividendDiscountedForOffline:
         from app.services.dividend import distribute_dividend
 
         result = await distribute_dividend(session, scope="class", now=1_700_000_000_000)
-        assert result.recipients[user.id] == Decimal("2.5000")
+        assert result.recipients[user.id] == DIVIDEND_FULL
         assert result.offline_discounts == {}
 
     async def test_boundary_reconnect_restores_full(self, session):
@@ -268,11 +310,11 @@ class TestDividendDiscountedForOffline:
 
         _mark_offline(user.id, 300)
         first = await distribute_dividend(session, scope="class", now=1_700_000_000_000)
-        assert first.recipients[user.id] == Decimal("0.2500")
+        assert first.recipients[user.id] == DIVIDEND_OFFLINE
 
         _mark_online(user.id)  # 重新连上
         second = await distribute_dividend(session, scope="class", now=1_700_000_300_000)
-        assert second.recipients[user.id] == Decimal("2.5000"), "重连后必须恢复全额"
+        assert second.recipients[user.id] == DIVIDEND_FULL, "重连后必须恢复全额"
 
     async def test_pool_identity_holds_after_discount(self, session):
         """★★ 打折后资金池恒等式仍成立（需求之外的回归保护）。
@@ -314,7 +356,7 @@ class TestDividendDiscountedForOffline:
         )
         # 亏损者**不该**被按打折前的金额扣钱
         assert money(plan.deducted_total) <= money(result.total_dividend)
-        assert result.total_dividend == Decimal("0.2500")
+        assert result.total_dividend == DIVIDEND_OFFLINE
 
         # ★★ 恒等式 B：Σ扣款 + 系统补 == **Σ实际打给每个人的钱**。
         #   ⚠️ 为什么 A（上面那条）不够：若把打折写在「算出 total 之后」，
@@ -351,11 +393,11 @@ class TestDividendDiscountedForOffline:
         )
         assert rows, "真实派息必须写审计日志"
         detail = rows[-1].detail
-        assert detail["received"] == pytest.approx(0.25), "received 必须是**实发**金额"
+        assert detail["received"] == pytest.approx(2.5), "received 必须是**实发**金额"
         assert detail["offline_discounted"] is True
-        assert detail["offline_forgone"] == pytest.approx(2.25)
-        # 对账公式：实发 + 少发 == 理论应收
-        assert detail["received"] + detail["offline_forgone"] == pytest.approx(2.5)
+        assert detail["offline_forgone"] == pytest.approx(22.5)
+        # 对账公式：实发 + 少发 == 理论应收（25.0）
+        assert detail["received"] + detail["offline_forgone"] == pytest.approx(25.0)
 
     async def test_injected_factor_also_works(self, session):
         """★ 打折逻辑与在线状态**解耦**：注入 factor 也能生效（便于将来换数据源）。"""
@@ -370,5 +412,5 @@ class TestDividendDiscountedForOffline:
             now=1_700_000_000_000,
             factor_for=lambda _uid: Decimal("0.5"),
         )
-        assert result.recipients[user.id] == Decimal("1.2500"), "2.5 × 0.5"
-        assert result.offline_discounts[user.id] == Decimal("1.2500")
+        assert result.recipients[user.id] == Decimal("12.5000"), "25.0 × 0.5"
+        assert result.offline_discounts[user.id] == Decimal("12.5000")
