@@ -4298,3 +4298,73 @@ No matching export in "scripts/test-stub-websocket.ts" for import "isMarketFrame
 
 ★ 另有一个**非空过守卫（E0）**：必须先把 K 线实时桶建起来，
 否则「没有桶」会让 E1/E2 空过 —— 第一版就是这样假绿的。
+
+
+---
+
+## 四十九、导演剧本库（一键加载剧情，2026-10-15）
+
+### 它是什么
+
+把「一串导演动作 + 每步等待」存成**具名剧本**，拍摄时一键复现同一段剧情
+（例如「朋友爆仓转学」）。存在 `channels.scripts`（JSONB），
+可存多个，支持保存 / 运行 / 进度 / 中止 / 删除。
+
+### ★★ 四个必须知道的行为契约
+
+| 契约 | 为什么 |
+|:--|:--|
+| **`run` 返回的是“已启动”，不是“已跑完”** | 剧本里有 `delay_s`（几十秒量级），后端用后台任务执行。把“已启动”显示成“已完成”是静默失效 |
+| **进度用 `done_steps / total_steps`，不是 `current_step`** | `current_step` 是“正在执行的那一步”，在它完成前算成已完成 → 进度条先到 100% 再卡一下 |
+| **中止是协作式的** | 执行器在每步之间检查标记（最迟 0.5 秒生效）；**已执行过的步骤不会回滚** |
+| **同一频道同时只允许一个剧本在跑** | 两个剧本交织出来的结果无法解释，拍摄时也复现不出来 |
+
+### ★ 轮询的开关只有一个（这里踩过一次）
+
+`stores/director.ts` 用 `scriptRunChannelId` 当作**唯一**的轮询开关：
+
+- `setScriptPolling(true)` → 开启（组件 `onMounted` 调）；
+- `pollScriptStatus()` → `scriptRunChannelId` 为空就**直接返回**；
+- 响应里 `running=false` → 立刻把它置空（停止轮询）。
+
+⚠️ **第一版写的是 `scriptRunChannelId.value ?? channel.value?.id`** —— 看似“更健壮”，
+实际上是个真缺陷：跑完之后被置空，但下一次 poll 又用 `channel.id` 回退，
+于是「已经停了」的轮询被重新叫起来，**控制台一开着就永远每 2 秒请求一次**。
+由 `test-director-script` 的 B7 当场拦住。
+
+### ★★ API 封装的参数位置（本模块最容易写错的地方）
+
+```ts
+request.get(url, params)              // 第 2 参 = 查询参数
+request.post(url, data)               // 第 2 参 = 请求体
+request.delete(url, params, options)  // 第 2 参是**查询参数**！请求体在 options.data
+```
+
+⇒ `deleteDirectorScript` / `deleteUser` 的 `channel_id` 必须走**第三参** `{ data: {...} }`。
+写在第二参会**静默变成 `?channel_id=`**，后端拿不到 body。
+
+### 动作白名单由**后端**唯一确定
+
+前端 `DirectorScriptStep` 用宽松类型（只描述公共字段），**不在 TS 里再写一份动作规则**：
+
+- 后端 `services/director_script.SCRIPT_ACTIONS` 是白名单唯一真源；
+- 参数语义（品种是否存在、事件类型、幅度上限、总时长上限）也在后端校验，
+  **保存时**就校验 —— 否则脏剧本会在拍摄现场才炸；
+- 前端只做“值不值得发给后端”的粗判断（是不是 JSON、是不是数组、有没有 `action`）。
+
+弹窗里给了**四个动作的模板按钮**（点一下追加一个步骤），导演不必记字段名。
+
+### 组件落点
+
+`components/Director/ScriptPanel.vue`，挂在 `views/Director/DirectorChannel.vue` 的左栏最下。
+
+⚠️ `views/Director/DirectorScript.vue` 是 **0 字节空壳**（与 `DirectorEvents.vue` /
+`DirectorPlayers.vue` / `DirectorLogin.vue` 等 6 个同类文件一样，都**未路由**）——
+导演控制台的真实形态是「单页 `DirectorChannel.vue` + `components/Director/*` 组合」，
+所以新功能应该做成组件而不是恢复那些空壳页面。见 `docs/09` S2 一族。
+
+### 测试
+
+`npm run test:director-script`（45 项）：A 段 API 契约（含上面那个参数位置的钉住）、
+B 段 store 进度与停机、C 段真实组件 DOM（列表 / 进度条 / 中止 / 失败步骤显红 / 弹窗模板）、
+D 段接线（`DirectorChannel.vue` 真的挂上了）。
