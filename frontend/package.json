@@ -42,7 +42,8 @@
     "test:ui-prefs": "node scripts/run-test-ui-prefs.mjs",
     "test:admin-user-ops": "node scripts/run-test-admin-user-ops.mjs",
     "test:market-circuit": "node scripts/run-test-market-circuit.mjs",
-    "check:runner-cleanup": "node scripts/check-runner-cleanup.mjs"
+    "check:runner-cleanup": "node scripts/check-runner-cleanup.mjs",
+    "test:broadcast-scope": "node scripts/run-test-broadcast-scope.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

@@ -17,7 +17,21 @@
  *
  * ⚠️ 这是**测试替身**，不是产品代码；产品仍用 utils/websocket.ts。
  *    真实 WS 行为由 `npm run test:ws`（专门的测试）覆盖。
+ *
+ * ★★ 【必读】本文件是 `@/utils/websocket` 的**影子模块**，必须与真模块的
+ *   `export` 面**保持同步**——否则凡是“导入真模块的其他导出 + 同时把连接换成
+ *   空实现”的测试会在**构建期**直接报：
+ *     `No matching export in "scripts/test-stub-websocket.ts" for import "xxx"`
+ *   （2026-10-13 真实发生：真模块新增了 `isMarketFrameForChannel`，
+ *     而 stores/game.ts 与 stores/channel.ts 都 import 了它 → mobile-p1 等测试全红）。
+ *   好在它**报的是构建错误而非静默失效**（docs/09 的“静默失效”反面样本）：
+ *   一旦有人给真模块加导出，相关测试会立刻红，而不是默默放过。
  */
+
+// ★ 再导出真实现（本函数是**纯判定**，与“建连接”无关，替身没有必要重写它）。
+//   ⚠️ 用**相对路径**：esbuild 的 alias 只作用于 `@/utils/websocket` 这个说明符，
+//      相对路径会解析到真文件，不会被本替身自己替换（否则成自引用死循环）。
+export { isMarketFrameForChannel } from '../src/utils/websocket'
 
 /** 连接状态（与产品同名字面量，避免调用方 switch 落到未知分支） */
 export type WsState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'stalled' | 'closed' | 'failed'

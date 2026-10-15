@@ -116,6 +116,10 @@ const STEPS = [
     label: '挂机惩罚（离线收益 ×0.1：规则下发 + 面板展示 + 不写死数字）',
   },
   {
+    script: 'test:broadcast-scope',
+    label: '行情帧不跨域（插针后价格来回跳）',
+  },
+  {
     script: 'test:market-circuit',
     label: '行情熔断（锁定三态 + 倒计时 + 列表/K线/下单面板三处 UI + 平仓不受影响）',
   },

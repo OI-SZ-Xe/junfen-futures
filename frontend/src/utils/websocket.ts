@@ -126,6 +126,42 @@ const DEFAULT_BASE_RETRY_DELAY_MS = 1_000
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000
 
 /**
+ * 行情帧是否属于**指定频道**（防“两套行情互相覆盖”）。
+ *
+ * ★★ 为什么需要它（这是一个真实缺陷留下的疤，2026-10-13）
+ *
+ *   现象：玩家在频道里，导演插针后界面上的价格在**插针价与 Mode A 椅定价之间来回跳**
+ *        （如 6.48 ↔ 8.10，每 500ms 交替），K 线变成锯齿，持仓浮盈亏剧烈抖动。
+ *
+ *   根因：服务端曾把 `channel_id = 0` 的大厅行情帧 `broadcast_all` 给**所有房间**，
+ *        而前端把 tick **一律**写进同一个 `prices` 表 —— 于是一条频道连接收到两套价。
+ *        后端已同步修掉（`services/broadcast.broadcast_market` 改为只发 room 0），
+ *        但**前端也必须守住自己这一层**：
+ *          · 服务端可能因将来改动重新引入同类广播（如又加一个 broadcast_all）；
+ *          · 一个“静默写进错误的表”的帧，比报错难查得多。
+ *
+ *   ★ 这是**客户端与连接自身频道的一致性检查**，与 `stores/channel.ts`
+ *     处理 `player_update` 时“用闭包里的 channelId 而不是 payload.channel_id”同一条纪律：
+ *     一条连接只认它自己的那个域。
+ *
+ * :param message           WS 信封（取 `channel_id`）
+ * :param expectedChannelId  本连接所属频道（大厅 = GLOBAL_CHANNEL_ID = 0）
+ * :return true = 属于本域（应该应用）；false = 别域的帧（丢弃）
+ *
+ * ⚠️ `channel_id` 缺失/非数字时**放行（fail-open）**：
+ *    老后端/未来新端点可能不带该字段 —— 那种情况下丢帧会让行情彻底不动，
+ *    比“可能多应用一帧”严重得多。宁可多画一帧，不可白屏。
+ */
+export function isMarketFrameForChannel(
+  message: { channel_id?: number } | null | undefined,
+  expectedChannelId: number,
+): boolean {
+  const cid = message?.channel_id
+  if (typeof cid !== 'number' || !Number.isFinite(cid)) return true
+  return cid === expectedChannelId
+}
+
+/**
  * 解析 WebSocket 基础地址（含 /ws 前缀）。
  *
  * 优先级：

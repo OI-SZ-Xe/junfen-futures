@@ -52,7 +52,7 @@ import { useMarketStore } from '@/stores/market'
 import { kindOrDefault } from '@/types/ws'
 import { useSignalStore } from '@/stores/signal'
 import { useUserStore } from '@/stores/user'
-import { WSClient, type WsState } from '@/utils/websocket'
+import { isMarketFrameForChannel, WSClient, type WsState } from '@/utils/websocket'
 import { nowMs } from '@/utils/format'
 // isApiError / ERROR_CODES：用于识别「你已在该频道内」这一种加入失败
 import { isApiError, ERROR_CODES } from '@/utils/request'
@@ -447,8 +447,23 @@ export const useChannelStore = defineStore('channel', () => {
     // ⚠️ 不写 `payload as WsPricesData` 这类断言：ws.on 的泛型会把 payload
     //    自动收窄（见 utils/websocket 的 WsHandler）。
     //    tick 处理器要用**第二个参数**（消息信封）才能拿到服务端时间戳。
-    ws.on('snapshot', (payload, message) => gameStore.ingestPrices(payload, message.timestamp))
-    ws.on('tick', (payload, message) => gameStore.ingestPrices(payload, message.timestamp))
+    // ★★ 必须按信封的 channel_id 过滤（真实缺陷的修复，2026-10-13）
+    //   服务端曾把**大厅**行情帧广播给所有房间，于是本连接每 500ms 交替收到
+    //   “频道价”与“大厅价”，而两者都写进同一个 gameStore.prices →
+    //   界面价格来回跳（6.48 ↔ 8.10）、K 线变锯齿、持仓浮盈亏剧烈抖动。
+    //   后端已改为只发 room 0，但这里也要守住 —— 一条连接只认自己的域
+    //   （与本文件处理 player_update 时“用闭包里的 channelId”同一条纪律）。
+    const acceptMarketFrame = (message: { channel_id?: number }): boolean =>
+      isMarketFrameForChannel(message, channelId)
+
+    ws.on('snapshot', (payload, message) => {
+      if (!acceptMarketFrame(message)) return
+      gameStore.ingestPrices(payload, message.timestamp)
+    })
+    ws.on('tick', (payload, message) => {
+      if (!acceptMarketFrame(message)) return
+      gameStore.ingestPrices(payload, message.timestamp)
+    })
 
     // ---- 事件 / 公告 / 新闻：写本 store 的状态 ----
     ws.on('event', (payload: WsEventData) => {

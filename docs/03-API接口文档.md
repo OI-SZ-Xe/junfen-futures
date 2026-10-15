@@ -173,6 +173,7 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 且该路径**必须显式 `session.commit()`**（`ws_db()` 只在异常时回滚、从不提交）；<br>· 依据：`docs/08` A223 |
 | 17 | ★ **用户销毁类接口是「硬删 + 显式级联」，且删除的后果可枚举** | `DELETE /api/admin/users/{id}`（单删）与 `POST /api/admin/users/bulk-delete`（批量）：<br>· **会删**：`positions` / `orders` / `trades` / `settlements` / `loans` / `channel_accounts` / `channel_members` / `user_achievements`（DDL 里写 `ON DELETE CASCADE` 的全部）；<br>· **会保留**：`channels`（只把 `director_id` 置空）、`director_logs` / `director_applications`（`SET NULL`，历史不可篡改）、**`audit_logs`（无外键，删用户也不会动它）**；<br>· ⚠️ **不靠数据库的 CASCADE 自动发生**：开发/测试环境是 SQLite，而 SQLite 默认 `PRAGMA foreign_keys = OFF`（本仓库没有任何地方打开它），所以服务层会**按 metadata 里的外键规则显式执行**同样的删除/置空。在 PostgreSQL 上这些语句幂等无害；<br>· ⚠️ **`confirm_username` 走请求体**（DELETE 也带 body，本项目后端直连，可接受；上 CDN 前要评估反代是否透传 DELETE body）；`force=true` 走**查询参数**；<br>· 响应里的 `purged` 用 key 区分两种效果：`"positions": 3`（真删 3 行）vs `"channels(director_id->NULL)": 1`（**没删行**，只置空）；<br>· 依据：`docs/08` A231/A232 |
 | 18 | ★ **`POST /api/admin/users/{id}/balance` 的三种 mode 不可合并** | `set`（设为）/ `add`（加）/ `subtract`（减），`amount` **非负**（`set` 允许 0 = 清零；`add`/`subtract` 的 0 会 422）。<br>· `subtract` **可以扣成负数**（= 资不抵债，合法状态；钱包层刻意允许）；<br>· ⚠️ **只改大厅钱包 `users.balance`**，不碰 `channel_accounts`；响应里的 `channel_balances` 把那些钱列出来（不说的话会被误以为“没改成功”）；<br>· 错误码：密码错 → **403 `INVALID_PASSWORD`**（不是 FORBIDDEN —— 前端要聚焦密码框，而不是当成无权限）；<br>· 依据：`docs/08` A233 |
+| 23 | ★★ **WebSocket 广播是「按域」的：行情/熔断帧只发给同一个域** | 2026-10-13 修复（`docs/08` A260~A264）。<br>· **行情帧（`tick` / `snapshot`）与 `circuit_breaker`**：`channel_id = 0` 的只发给**大厅连接**（room 0），`channel_id = N` 的只发给**频道 N**；<br>  ⚠️ 修复前用的是 `manager.broadcast_all()`（发给**所有房间**），导致**频道玩家同时收到两套价** → 界面价格每 500ms 在插针价与大厅椅定价之间来回跳（实测 6.48 ↔ 8.10）、K 线变锯齿、持仓浮盈亏抽动；<br>· ★★ **客户端必须按信封的 `channel_id` 判定**（一条连接只认自己的域）——后端已修，前端仍保留这层防御；缺字段时**放行（fail-open）**，丢帧比多画一帧严重得多；<br>· ⚠️ **`news` / `event` 仍为 `broadcast_all`**（本轮刻意不改）：`channel_id=0` 的全局新闻/事件仍会发到频道连接，前端频道新闻流也确实在收（“该不该这样”是另一个待定的设计问题）。<br>· 依据：`docs/08` A262 / A263 |
 | 19 | ★ **批量删除有单次上限（可配置）** | `POST /api/admin/users/bulk-delete`：<br>· 上限来自 **`settings.BULK_DELETE_MAX`**（默认 **200**），前端**不写死**，由响应字段 `limit` 下发；<br>· **预览不受限**（只读），但会回 `exceeds_limit` —— 界面据此在按下删除**之前**就提醒；<br>· 真删超限 → **400 `BULK_DELETE_LIMIT_EXCEEDED`**，detail 带 `matched` / `limit`，文案是「**请缩小前缀范围**」；<br>· 边界是 **`>` 而不是 `>=`**：命中数**恰好等于**上限时允许删除；<br>· 检查顺序：先前缀非空 → 预览分支 → 密码 → **命中超管（403）** → **上限（400）** → 真删。<br>  ⚠️ “命中超管”在“上限”之前：先报**真因**（碰到超管比“范围太大”具体，否则使用者会反复试前缀而搞不明白）；<br>  ⚠️ 两者都在**密码校验之后**：否则无密码者可拿本接口探测“这个前缀命中了多少人”。<br>· 依据：`docs/08` A236 |
 
 ---
@@ -200,6 +201,12 @@ for path, ops in sorted(app.openapi()['paths'].items()):
 > ⚠️ **验证路由是否真的挂上**：用 `app.openapi()['paths']` 检查，
 > **不要**靠 `app.routes` 递归 —— FastAPI ≥0.130 的 `_IncludedRouter` 是惰性包含，
 > 递归展开会丢掉 `/api` 前缀，让人误以为「路由没挂上」（`docs/08` 记录过这个坑）。
+
+- [ ] ★★ 若新增了 **WS 消息字段或改了广播受众**，确认**受众是按域的**
+  —— 用 `manager.broadcast_all()` 发**行情/锁状态**这类“属于某个市场的数据”是错的：
+  会把大厅的帧送进频道连接，而前端两个行情域共用一张 `prices` 表（`docs/09` S21）。
+  验证方式：在服务端拿一条频道连接，看它到底收到了哪些 `channel_id` 的帧
+  （`backend/scripts/verify_broadcast_scope.py` 就是这个探针）。
 
 ---
 

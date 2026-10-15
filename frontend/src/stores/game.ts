@@ -40,8 +40,10 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 
-import { WSClient, type WsState } from '@/utils/websocket'
+import { isMarketFrameForChannel, WSClient, type WsState } from '@/utils/websocket'
 import { EVENT_HIGHLIGHT_MS } from '@/utils/constants'
+// 大厅（Mode A）的频道 id —— 本 store 的连接就是 /ws/game（room 0）
+import { GLOBAL_CHANNEL_ID } from '@/types/model'
 import { nowMs } from '@/utils/format'
 // 判断「现在是否应该以匿名身份连接」——需要读令牌（可能不存在）
 import { getAccessToken } from '@/utils/storage'
@@ -573,8 +575,16 @@ let clientEpoch = 0
     //   ws.on(type, handler) 的泛型会让 payload 自动收窄成对应类型的载荷
     //   （见 utils/websocket 的 WsHandler 定义），手写断言属于冗余噪声。
     // 注意 tick 处理器要用**第二个参数**（消息信封），才能拿到服务端时间戳。
-    ws.on('snapshot', (payload, message) => handlePrices(payload, message.timestamp))
-    ws.on('tick', (payload, message) => handlePrices(payload, message.timestamp))
+    ws.on('snapshot', (payload, message) => {
+      // ★ 只认本连接所属的域（大厅 = 0）：别域的行情帧一律丢弃，
+      //   否则会被写进同一个 prices 表 → 与频道价每 500ms 交替（见 isMarketFrameForChannel 的说明）。
+      if (!isMarketFrameForChannel(message, GLOBAL_CHANNEL_ID)) return
+      handlePrices(payload, message.timestamp)
+    })
+    ws.on('tick', (payload, message) => {
+      if (!isMarketFrameForChannel(message, GLOBAL_CHANNEL_ID)) return
+      handlePrices(payload, message.timestamp)
+    })
     ws.on('event', (payload) => handleEvent(payload))
     ws.on('news', (payload) => handleNews(payload))
     ws.on('announcement', (payload) => handleAnnouncement(payload))

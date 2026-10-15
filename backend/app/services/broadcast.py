@@ -13,7 +13,8 @@
 #     · 所有广播函数都**永不抛异常**：推送失败绝不能影响行情推进或爆仓巡检。
 #
 # 【广播范围规则】
-#   Mode A（全局沙盒）：行情/事件/新闻 → broadcast_all（所有连接都该看到）
+#   Mode A（全局沙盒）：行情/事件/新闻 → 大厅连接（room 0）
+#   ⚠️ **行情帧（tick）绝不能 broadcast_all** —— 见下面 broadcast_market 的说明。
 #   频道（Mode B/C）  ：行情/事件/公告 → 只发该频道
 #   强平通知          ：只发给**当事玩家**（send_to_user），别人的爆仓不该打扰你
 #   但注意：Mode A 的玩家没有频道，所以强平/成交回报都用「发给该用户所有连接」。
@@ -150,7 +151,24 @@ async def broadcast_market(
     if channel_ids is not None:
         return await _safe_broadcast("market", manager.broadcast_many(list(channel_ids), message))
     if channel_id == GLOBAL_CHANNEL_ID:
-        return await _safe_broadcast("market", manager.broadcast_all(message))
+        # ★★ 【行情帧只发给大厅，绝不能 broadcast_all】2026-10-13 修
+        #
+        # 【现象】玩家在频道里，导演插针后界面上的价格在**插针价与 Mode A 锚定价之间来回跳**。
+        # 【根因】`build_message(..., channel_id=0)` 的行情帧被 broadcast_all 发给了
+        #   **所有房间**的连接 —— 包括正在看频道的玩家。而前端两个 store 把 tick
+        #   一律写进**同一个** `prices` 表（不按信封的 channel_id 过滤），
+        #   于是频道连接每 500ms 交替收到两套价（实测频道 6.48 / 大厅 8.10）。
+        # 【为何不是前端的锅】`stores/channel.ts` 的设计写得明明白白：
+        #   “同一时刻只能有一个行情源拥有者”（进频道时断掉 /ws/game）。
+        #   前端的连接串行化做对了，是**服务端把大厅行情“送”进了频道连接**。
+        #
+        # ★ 为什么用 manager.broadcast(0) 而不是 broadcast_all：
+        #   `/ws/game` 就是用 manager.connect(GLOBAL_CHANNEL_ID, ...)（room 0）注册的，
+        #   所以“大厅连接”就是 room 0 的全部连接 —— 语义相同但不会漏到频道。
+        #
+        # ⚠️ 本函数只管**行情**。news / event 是否也该只发大厅，是另一个设计问题，
+        #   不在本次修复范围内（当前仍为 broadcast_all，见它们自己的注释）。
+        return await _safe_broadcast("market", manager.broadcast(GLOBAL_CHANNEL_ID, message))
     return await _safe_broadcast("market", manager.broadcast(channel_id, message))
 
 
@@ -339,9 +357,14 @@ async def broadcast_circuit_breaker(
       · tick.locked = **状态通道**，每帧携带剩余秒数，负责重连后的状态对齐。
       只留事件通道的话，刷新页面的玩家就不知道当前锁没锁。
 
-    ★ 为什么全局消息要 broadcast_all（而不是只发给 Mode A 的连接）：
-      Mode A 的行情是“全局频道”，所有在线连接都订阅了它（包括正在看频道页的人），
-      与 broadcast_market 在 channel_id == GLOBAL_CHANNEL_ID 时的行为保持一致。
+    ★ 【2026-10-13 修正】全局熔断事件**只发给大厅连接**（room 0），不再 broadcast_all。
+
+      旧注释写的是：“Mode A 的行情是全局频道，所有在线连接都订阅了它
+      （**包括正在看频道页的人**）” —— **这句话本身就是 bug**：
+        · 频道玩家看的是**本频道**的行情（stores/channel.ts 已断开 /ws/game）；
+        · 所以把大厅的锁发给他们，会让频道页对着一个**跟本频道无关的品种**
+          显示倒计时、把开仓按钮变灰（不同行情域的两个锁混在一个 market store 里）。
+      与 `broadcast_market` 同步修正：两条通道的受众必须一致。
     """
     message = build_message(
         WsMessageType.CIRCUIT_BREAKER,
@@ -351,7 +374,7 @@ async def broadcast_circuit_breaker(
     )
     if channel_id == GLOBAL_CHANNEL_ID:
         return await _safe_broadcast(
-            "circuit_breaker", manager.broadcast_all(message)
+            "circuit_breaker", manager.broadcast(GLOBAL_CHANNEL_ID, message)
         )
     return await _safe_broadcast("circuit_breaker", manager.broadcast(channel_id, message))
 

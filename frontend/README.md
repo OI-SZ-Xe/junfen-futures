@@ -4212,3 +4212,89 @@ for (const _sig of ['SIGINT', 'SIGTERM']) {
 ② 删掉钩子、只留一句注释提到它，它也不管（判据跑在**未剥注释**的源码上）。
 已改为「要求**调用括号** + 跑在**剥掉注释后**的源码上」。详见 `docs/09` 坑 20 ——
 **一个永远绿的检查器比没有检查器更糟**。
+
+
+---
+
+## 四十八、行情帧的域隔离（2026-10-13）
+
+### 背景：一个「两边都对、但对不到一起」的缺陷
+
+现象：玩家在频道里，导演插针后界面价格在**插针价与大厅锚定价之间来回跳**
+（实测 6.48 ↔ 8.10，每 500ms 交替），K 线变锯齿、持仓浮盈亏剧烈抽动。
+
+根因（两层）：
+
+| 层 | 做错的事 |
+|:--|:--|
+| 服务端 | `build_message(..., channel_id=0)` 的大厅行情帧用 `manager.broadcast_all()` → 发给**所有房间**的连接，包括 `/ws/channel/{id}` |
+| 前端 | `stores/game.ts` 与 `stores/channel.ts` 把 `tick` 一律 `ingestTick(prices)`，**不看信封的 `channel_id`** |
+
+★ 最值得记的一点：**前端的“半边修复”本身就是陷阱**。
+`stores/channel.ts` 早就写明「同一时刻只能有一个行情源拥有者」（进频道断 /ws/game），
+而且**确实做到了** —— 所以看前端代码会觉得“这不可能发生”。
+但“把两条连接串行化”只防得住**客户端自己**建两条连接；
+**服务端完全可以把不属于这个域的帧“送”到这条连接上**。
+
+### 前端规矩（已强制）
+
+`utils/websocket.ts` 导出纯判定：
+
+```ts
+isMarketFrameForChannel(message, expectedChannelId)  // true = 接受
+```
+
+| 情况 | 行为 |
+|:--|:--|
+| 信封 `channel_id` = 本域 | 接受 |
+| 信封 `channel_id` ≠ 本域 | **丢弃** |
+| 缺字段 / 非数字 / 信封为 null | **放行（fail-open）** |
+
+★ 为何 fail-open：老后端（或将来新端点）可能不带该字段；那种情况下丢帧会让行情
+**彻底不动**，比“可能多应用一帧”严重得多。**宁可多画一帧，不可白屏。**
+
+落点（**每个 store 两处：`tick` 与 `snapshot`，缺一不可**）：
+
+```ts
+// stores/game.ts（大厅连接，期望 GLOBAL_CHANNEL_ID = 0）
+ws.on('tick', (payload, message) => {
+  if (!isMarketFrameForChannel(message, GLOBAL_CHANNEL_ID)) return
+  handlePrices(payload, message.timestamp)
+})
+
+// stores/channel.ts（频道连接，期望闭包里的 channelId）
+ws.on('tick', (payload, message) => {
+  if (!acceptMarketFrame(message)) return
+  gameStore.ingestPrices(payload, message.timestamp)
+})
+```
+
+这与本文件处理 `player_update` 时「用闭包里的 channelId 而不是 payload.channel_id」
+是同一条纪律：**一条连接只认自己的那个域**。
+
+### ★★ 测试替身（影子模块）必须与真模块导出面同步
+
+`scripts/test-stub-websocket.ts` 是 `@/utils/websocket` 的**影子模块**
+（esbuild alias 把整模块换掉）。真模块新增 `isMarketFrameForChannel` 后，
+凡是「替掉连接 + 导入真模块其它导出」的测试会**在构建期直接报错**：
+
+```
+No matching export in "scripts/test-stub-websocket.ts" for import "isMarketFrameForChannel"
+```
+
+⇒ 替身里必须补：`export { isMarketFrameForChannel } from '../src/utils/websocket'`
+（用**相对路径**再导出真实现 —— alias 只作用于 `@/utils/websocket` 这个说明符，
+相对路径会解析到真文件，**纯判定函数不该被“替身测替身”**）。
+
+★ 好消息：影子模块漂移报的是**构建错误**，不是静默失效（详见 `docs/09` S22）。
+
+### 测试
+
+`npm run test:broadcast-scope`（31 项）。**真实 store + 真实消息处理器**，
+只把「建连接」换成 `test-stub-ws-recorder.ts`（**记录**处理器，测试拿任意信封手动投递）。
+
+关键断言：**B7** 给频道连接投一帧 `channel_id = 0` 的大厅价 → 价格**必须仍是频道价**；
+**E2** 该帧不得抬高 K 线最高价；**D1~D5** 再分**接线核验**（防止测试变成“从没订阅过 tick”的空过）。
+
+★ 另有一个**非空过守卫（E0）**：必须先把 K 线实时桶建起来，
+否则「没有桶」会让 E1/E2 空过 —— 第一版就是这样假绿的。
