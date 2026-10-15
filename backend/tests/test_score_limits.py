@@ -590,14 +590,63 @@ class TestEnginePurity:
         """★ 引擎包只依赖标准库：score_limits 不得 import app.core.config。
 
         参数由包外的 `app/services/score_config.py` 注入。
+
+        ★★ 【2026-10-16 修正：从「子串匹配」改为「AST 查真实 import」】
+
+        旧实现是 `assert "core.config" not in source` —— 而本模块的**注释里**
+        为了提醒后人，恰好写着：
+            ⚠️ 绝不要在这里 `from app.core.config import get_settings`
+        于是断言被**自己的文档**满足 → 一直是假红（docs/09 那类“源码存在性断言
+        必须先剥注释”的同族问题，但这里剥注释仍然不够好）。
+
+        ⇒ 改用 AST 直接看**真导入**：
+          · 不受注释/字符串/文档串干扰；
+          · 比子串匹配更强 —— `import app.core.config`、`from app.core import config`、
+            `from app.core.config import get_settings` 三种写法全部能抳到；
+          · 子串匹配也抳不到 `importlib.import_module("app.core.config")`，AST 至少能把
+            字面量参数的情况记录下来（见下面的附加检查）。
         """
+        import ast
         import inspect
 
         from app.services.engine import score_limits
 
         source = inspect.getsource(score_limits)
-        assert "core.config" not in source
-        assert "get_settings" not in source
+        tree = ast.parse(source)
+
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                for alias in node.names:
+                    # `from app.core import config` → "app.core.config"
+                    imported.add(f"{base}.{alias.name}" if base else alias.name)
+
+        offenders = sorted(
+            name for name in imported if name == "app.core" or name.startswith("app.core.")
+        )
+        assert offenders == [], f"引擎包不得依赖 app.core（实际导入了 {offenders}）"
+
+        # 引擎包只能依赖**标准库** + 同包内模块：非 `app.` 且非 `services.engine` 的
+        # 导入全部列出来，由人工判断（防止只盯 app.core 而漏掉别的第三方依赖）。
+        third_party = sorted(
+            name
+            for name in imported
+            if not name.startswith(("app.services.engine", "app."))
+            and name.split(".")[0]
+            not in {
+                # 标准库白名单（本模块实际用到的）
+                "__future__", "dataclasses", "decimal", "logging", "random", "typing",
+                "collections", "math", "enum", "functools", "itertools", "copy",
+            }
+        )
+        assert third_party == [], f"引擎包出现了预期外的外部依赖：{third_party}"
+
+        # 附加：即便有人在运行时用 import_module 绕过 import 语句，也先把字面量抳掉。
+        assert "import_module" not in source, "不要用 import_module 绕过依赖纪律"
 
     def test_defaults_match_documented_values(self) -> None:
         """默认参数必须与 .env 里的默认值一致（否则“不配就不同行为”）。"""
