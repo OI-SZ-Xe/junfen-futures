@@ -39,14 +39,15 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Final, Optional
+from typing import Dict, Final, Mapping, Optional
 
 from app.services.engine.symbols import (
     CLASS_CODES,
     SUBJECT_CODES,
     get_max_score,
+    soft_ceiling_overrides,
 )
 
 __all__ = [
@@ -86,7 +87,10 @@ SCORE_QUANT: Final[Decimal] = Decimal("0.0001")
 class ScoreLimitParams:
     """上限保护的全部可调参数（默认值 = 已拍板值）。
 
-    :ivar soft_ceiling_ratio:   软化起点（0.90 = 到 90% 开始衰减涨幅）
+    :ivar soft_ceiling_ratio:   软化起点（0.90 = 到 90% 开始衰减涨幅）。
+                                ⚠️ 它是**未被 per-symbol 覆盖的品种**的默认值（即各科）。
+    :ivar soft_ceiling_overrides: ★ 2026-10-16 新增：**按品种覆盖**的软化起点
+                                （当前 = 3 个班级 + 体育 = 0.99，由 symbols.py 提供）。
     :ivar hard_ceiling_drop_min: 已到顶时的最小回落幅度（占**上限**的比例）
     :ivar hard_ceiling_drop_max: 已到顶时的最大回落幅度（占**上限**的比例）
     :ivar regression_rate:      每个 tick 拉回「超限部分」的比例
@@ -97,12 +101,34 @@ class ScoreLimitParams:
     """
 
     soft_ceiling_ratio: Decimal = Decimal("0.90")
+    # ★★ 2026-10-16 拍板：软化起点**按品种**区分（班级 + 体育 = 0.99，各科 = 全局默认）。
+    #   默认值直接取自品种表（symbols.soft_ceiling_overrides()）—— 保持单真源：
+    #   “哪个品种用 0.99”这个事实只在 symbols.py 里写一次（S8）。
+    #   ⚠️ 用 default_factory：字典是可变对象，不能用作普通默认值。
+    soft_ceiling_overrides: Dict[str, Decimal] = field(default_factory=soft_ceiling_overrides)
     hard_ceiling_drop_min: Decimal = Decimal("0.005")
     hard_ceiling_drop_max: Decimal = Decimal("0.02")
     regression_rate: Decimal = Decimal("0.05")
     # ★ Q2（2026-10-13 拍板）：每 tick 回归的**最小步长**（单位 = 分数，不是比例）。
     #   0.01 = 百分之一分。默认 0.01。
     regression_min_step: Decimal = Decimal("0.01")
+    # ★★ 2026-10-16 拍板（方案 2 · 均值回归）：**每次事件之后**朝初始分回归的强度 λ。
+    #   公式：分数 += λ × (初始分 − 分数)
+    #   0   = 关闭回归（只剩加法冲击的效果，便于测试隔离与对比）
+    #   0.01 = 默认（偏离 20 分 → 一次回拉 0.2 分；半衰期 ≈ 69 个事件 ≈ 6 小时）
+    #   ⚠️ 只作用于**事件路径**（tick 不改分数，保持“平时分数不动”的设计）。
+    mean_reversion_rate: Decimal = Decimal("0.01")
+
+    def soft_ceiling_for(self, symbol: str) -> Decimal:
+        """取**该品种**的软化起点：有 per-symbol 覆盖就用它，否则用全局默认。
+
+        ★ 事件路径上的唯一取值入口。`apply_positive_change` 调它，
+          不要在业务代码里再写一遍 `overrides.get(symbol, global)`（S8）。
+        """
+        override = self.soft_ceiling_overrides.get(symbol)
+        if override is None:
+            return self.soft_ceiling_ratio
+        return override
 
 
 #: ★ 体育（PE）的“到顶回落”上限，**与其它科目不同**（Q4 补充，2026-10-13 拍板）。
@@ -129,6 +155,8 @@ def configure_score_limits(
     hard_ceiling_drop_max: object = None,
     regression_rate: object = None,
     regression_min_step: object = None,
+    mean_reversion_rate: object = None,
+    soft_ceiling_overrides: object = None,
 ) -> ScoreLimitParams:
     """注入参数（由包外的桥接层在启动时调用；也可由测试直接调用）。
 
@@ -137,6 +165,12 @@ def configure_score_limits(
       否则 0.005 会变成 0.005000000000000000104…，见 base.to_decimal 的说明）
     · 会做**范围校验**：非法值直接抛 ValueError（宁可启动失败，也不要静默失效）
 
+    :param regression_min_step: 可选，见 ScoreLimitParams
+    :param mean_reversion_rate: 可选，均值回归强度 λ（每次事件后朝初始分回拉的比例）
+    :param soft_ceiling_overrides: 可选，**按品种覆盖**软化起点。
+                                  传 `{品种代码: 比例}`（值可为 Decimal/float/str）。
+                                  传 `None` = 保持当前（默认来自品种表）。
+                                  传 `{}` = **清空覆盖**（全部品种用全局默认）—— 测试对比用。
     :return: 生效后的参数对象（便于调用方打日志/断言）
     :raises ValueError: 任一参数越界
     """
@@ -156,6 +190,34 @@ def configure_score_limits(
     drop_max = _to_decimal(hard_ceiling_drop_max)
     rate = _to_decimal(regression_rate)
     min_step = _to_decimal(regression_min_step)
+    mean_rev = _to_decimal(mean_reversion_rate)
+
+    # ---- ★ 按品种覆盖的软化起点（2026-10-16）----
+    # 语义：None = 保持当前；{} = 清空（全部用全局默认）；{code: ratio} = 覆盖。
+    overrides: Optional[Dict[str, Decimal]] = None
+    if soft_ceiling_overrides is not None:
+        if not isinstance(soft_ceiling_overrides, Mapping):
+            raise TypeError(
+                "soft_ceiling_overrides 必须是「品种代码 → 比例」的映射，"
+                f"收到 {type(soft_ceiling_overrides).__name__}"
+            )
+        parsed: Dict[str, Decimal] = {}
+        known = set(SUBJECT_CODES) | set(CLASS_CODES)
+        for code, value in soft_ceiling_overrides.items():
+            if code not in known:
+                # ⚠️ 未知品种直接报错而不是忽略：拼错代码时“静默不生效”
+                #   会让调用方以为参数已生效（doc 09 S1 那一族）。
+                raise ValueError(
+                    f"soft_ceiling_overrides 含未知品种 {code!r}，"
+                    f"可选：{', '.join(sorted(known))}"
+                )
+            ratio = _to_decimal(value)
+            if ratio is None or not (Decimal("0") < ratio < Decimal("1")):
+                raise ValueError(
+                    f"{code} 的 soft_ceiling_ratio 必须在 (0, 1) 之间，实际 {value!r}"
+                )
+            parsed[code] = ratio
+        overrides = parsed
 
     # ---- 校验（每一项都要过，错误信息说清“为什么”） ----
     if soft is not None and not (Decimal("0") < soft < Decimal("1")):
@@ -183,9 +245,19 @@ def configure_score_limits(
             f"SCORE_REGRESSION_MIN_STEP 不得为负，实际 {min_step}"
             "（0 表示不加最小步长，此时 4 位小数量化会让回归停在上限附近不再动）"
         )
+    # ★ 2026-10-16：均值回归强度。允许 0（= 关闭回归），但上界必须 < 1：
+    #   λ ≥ 1 会让 分数 += λ×(初始−分数) 直接**过冲到初始分另一侧甚至变成负数**。
+    if mean_rev is not None and not (Decimal("0") <= mean_rev < Decimal("1")):
+        raise ValueError(
+            f"SCORE_MEAN_REVERSION_RATE 必须在 [0, 1)，实际 {mean_rev}"
+            "（=0 表示关闭回归；≥1 会过冲成负分）"
+        )
 
     _PARAMS = ScoreLimitParams(
         soft_ceiling_ratio=soft if soft is not None else current.soft_ceiling_ratio,
+        soft_ceiling_overrides=(
+            overrides if overrides is not None else current.soft_ceiling_overrides
+        ),
         hard_ceiling_drop_min=(
             drop_min if drop_min is not None else current.hard_ceiling_drop_min
         ),
@@ -195,6 +267,9 @@ def configure_score_limits(
         regression_rate=rate if rate is not None else current.regression_rate,
         regression_min_step=(
             min_step if min_step is not None else current.regression_min_step
+        ),
+        mean_reversion_rate=(
+            mean_rev if mean_rev is not None else current.mean_reversion_rate
         ),
     )
     return _PARAMS
@@ -318,11 +393,15 @@ def apply_positive_change(
         )
         return -(max_score * Decimal(str(drop)))
 
-    if ratio >= params.soft_ceiling_ratio:
+    if ratio >= params.soft_ceiling_for(symbol):
         # ---- 接近上限：线性衰减 ----
-        #   dampening = (1 - ratio) / (1 - soft_ceiling_ratio)
+        #   ★ 2026-10-16：起点**按品种**取（班级/体育 0.99，各科 0.90）。
+        #     旧实现用全局参数 —— 对“开局就占上限 95%”的素养班而言，
+        #     等于从第 0 秒就把涨幅打 0.476 折，于是它结构性下漂（docs/09 S27 附录）。
+        #   dampening = (1 - ratio) / (1 - soft)
         #   ratio = soft 时 = 1.0（全额），ratio = 1 时 = 0.0（完全不给涨）
-        span = Decimal("1") - params.soft_ceiling_ratio
+        soft = params.soft_ceiling_for(symbol)
+        span = Decimal("1") - soft
         if span <= 0:  # pragma: no cover - 由 configure 的校验排除
             return delta
         dampening = (Decimal("1") - ratio) / span

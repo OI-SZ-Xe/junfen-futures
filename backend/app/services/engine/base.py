@@ -27,6 +27,7 @@ from app.services.engine.score_limits import (
     apply_positive_change,
     apply_regression,
     clamp_score,
+    current_params,
 )
 from app.services.engine.symbols import (
     CLASS_CODES,
@@ -343,18 +344,29 @@ class PriceEngine(ABC):
         *,
         rng: Optional[random.Random] = None,
     ) -> Dict[str, Decimal]:
-        """把「分数乘数」作用到均分/总分上（考试事件调用）。
+        """把「事件冲击」作用到均分/总分上（考试事件调用）。
+
+        ★★ 2026-10-16 拍板：分数冲击由**乘性**改为**加法**（方案 4a），
+           并在每次事件之后追加一步**均值回归**（方案 2，λ 默认 0.01）。
+           总纲：
+             ⓪ 加法冲击   Δ = (multiplier − 1) × **初始分**   ← 消掉乘性波动拖累
+             ① 涨时软化   只在 Δ > 0 时过 apply_positive_change（天花板）
+             ② 硬封顶     分数恒在 [MIN_SCORE, 上限]
+             ③ 均值回归   朝初始分轻拉 λ 步                     ← 消掉方差累积
 
         :param multipliers: 品种代码 → 乘数（1.03 = 分数涨 3%，0.97 = 跌 3%）
         :param rng:         上限回落用的随机源；None = 用基类的 _score_rng。
                             Mode A/B 应传各自的 `self._rng`，这样 seed 依然可复现。
         :return: 实际改动了的 {品种: 新分数}
 
-        ★★ 为什么分数与价格用**同一个乘数**（同向，Q2 已拍板）：
+        ★★ 为什么分数与价格**同向**（Q2 已拍板）：
           “数学难 → 均分跌 3% 且价格跌 3%” 是用户的明确要求。
           两处各自随机取方向就必然出现“分数跌、价格涨”的自相矛盾。
-          因此乘数只算一次，分数与价格共用一个值 ——
-          **同向是结构保证，不是巧合**。
+          因此**方向只掷一次**：事件传入的 multiplier 同时决定分数的加减方向
+          与价格的乘除方向 —— **同向是结构保证，不是巧合**。
+          ⚠️ 4a 之后两者**不再共用同一个公式**：分数走加法
+             （Δ = (mult−1) × 初始分），价格仍走乘法（price ×= mult）。
+             方向一致、量纲各自合理；不要因为“长得不一样”又改成同一个公式。
 
         ★ 量化到 4 位小数（与价格同精度）：
           分数会经历多次考试的连乘，不量化的话小数尾巴会累积
@@ -365,6 +377,11 @@ class PriceEngine(ABC):
              已到顶则变成小幅回落）—— 它返回的是**实际 delta**，可能为负；
           ② **跌**：不限制（0 分是合法的“全班交白卷”，下侧只由 MIN_SCORE 兜底）；
           ③ **硬封顶**：最后过一遍 `clamp_score`，保证“分数永远在 [0, 上限]”。
+
+        ★★ 【加法 + 回归（2026-10-16）】在上面的基础上加两步，顺序同样不可颠倒：
+          ⓪ 加法冲击（取代原来的 `old × multiplier`）—— 基准取**初始分**；
+          ③ 均值回归（硬封顶之后）—— 朝初始分轻拉，修“方差累积”。
+          详细理由写在 `_initial_quantity` / `_apply_mean_reversion` 的 docstring 里。
 
         ⚠️ ③ 会把“考试造成的瞬时超限”直接夹到上限。代价是：`apply_regression`
         （每 tick 拉回超限部分）在**考试路径上不可达**，它只能作用于
@@ -393,10 +410,19 @@ class PriceEngine(ABC):
             #       修正量最大 5 分、相对 545 只有 0.9%，对软化/上限的判定无实质影响。
             old_value = target[symbol]
             max_score = get_max_score(symbol)
-            new_value = quantize_price(old_value * multiplier)
-            delta = new_value - old_value
+            # ★ 加法冲击的基准 = 该品种的**初始分数**（不是当前值）。
+            #   取当前值就是乘性冲击，会带来乘性波动拖累（长期必然下漂）——
+            #   详见 _initial_quantity 的 docstring。
+            initial_qty = self._initial_quantity(symbol)
 
-            # ---- ①/② 涨时软化（跌时不限制）----
+            # ---- ⓪ 加法冲击（方案 4a，2026-10-16 拍板）----
+            #   Δ = (multiplier − 1) × 初始分，方向与穿过来的 multiplier 一致
+            #   （价格那边仍用 multiplier 做乘法，因此两者天然同向）。
+            #   例：multiplier=1.03、初始分 80 → Δ = +2.4000（与当前分是多少无关）。
+            #   ⚠️ 与乘性的唯一区别：**基准是常数**，因此 E[Δ] = 0 精确成立。
+            delta = quantize_price((to_decimal(multiplier) - Decimal("1")) * initial_qty)
+
+            # ---- ① 涨时软化（跌时不限制）----
             #   ★ 只对 delta > 0 调 apply_positive_change：
             #     它的语义就是“把**正向**涨幅软化”，下跌传进去没有意义。
             #   ★ 传 symbol：体育（PE）在那里有特判（Q4：不软化）。
@@ -406,12 +432,91 @@ class PriceEngine(ABC):
                 )
             new_value = quantize_price(old_value + delta)
 
-            # ---- ③ 硬封顶（不变量：分数 ∈ [MIN_SCORE, 上限]）----
+            # ---- ② 硬封顶（不变量：分数 ∈ [MIN_SCORE, 上限]）----
             new_value = clamp_score(new_value, max_score)
+
+            # ---- ③ 均值回归（方案 2，2026-10-16 拍板）----
+            #   朝初始分轻拉一步，把“随机游走”变成“围绕初始分的平稳分布”。
+            #   必须在硬封顶之后：否则被夹到上限的分数会在本步被拉下来，
+            #   而“到顶”的语义（Q1）要求它先稳稳到顶、再由下一个 tick 的回归力处理。
+            new_value = self._apply_mean_reversion(new_value, initial_qty, max_score)
 
             target[symbol] = new_value
             changed[symbol] = new_value
         return changed
+
+    # -----------------------------------------------------------------------
+    # ★ 加法冲击的基准 + 均值回归（2026-10-16 拍板：方案 4a + 方案 2）
+    # -----------------------------------------------------------------------
+    def _initial_quantity(self, symbol: str) -> Decimal:
+        """该品种的**初始分数**（加法冲击的基准，也是均值回归的目标）。
+
+        ★★ 为什么基准必须取“初始分数”，不能取“当前分数”：
+          取当前分数就是乘性冲击 ——
+              Δ = current × (multiplier − 1) ∝ current
+          而“± 同一个比例”的乘性过程带有**确定的负漂移**：
+              E[log(1 ± m)] = ½·[log(1+m) + log(1−m)] = ½·log(1 − m²) < 0
+          这就是**乘性波动拖累**（volatility drag）：即使方向严格 50/50，
+          分数也会**长期必然下跌**。实测 36h 约 −4%（语文 80 → ≈76.8），
+          其中黑天鹅（幅度 5%~10%）每命中一次就吃掉约 −0.2%。
+          基准改成常数（初始分）后，Δ 与当前值无关 → **E[Δ] = 0 精确成立**，
+          拖累彻底消失。
+
+        ★ 副作用（故意接受，且与语义更吻合）：
+          高分时**相对**振幅变小（高分难涨）、低分时相对振幅变大（低分容易恢复）。
+
+        ★ 为什么不用 `get_initial`：
+          那是**初始价格**（科目 = 均分÷10、班级是独立给定的 50/25/10），
+          与“分数”差一个 ÷10（科目）或完全不同的量纲（班级）。
+          分数基准必须来自 SUBJECT_AVERAGES / CLASS_TOTALS。
+
+        :raises KeyError: 品种不存在
+        """
+        if symbol in self.averages:
+            return SUBJECT_AVERAGES[symbol]
+        if symbol in self.class_totals:
+            return CLASS_TOTALS[symbol]
+        raise KeyError(f"未知品种 {symbol!r}")
+
+    def _apply_mean_reversion(
+        self,
+        value: Decimal,
+        initial_qty: Decimal,
+        max_score: Decimal,
+    ) -> Decimal:
+        """把分数朝**初始分数**轻拉一步（每个事件后调用一次，方案 2）。
+
+        :param value:       冲击 + 硬封顶之后的分数
+        :param initial_qty: 初始均分 / 初始总分（回归目标）
+        :param max_score:   该品种的分数上限（回归后仍需封顶）
+
+        公式：`value += λ × (initial_qty − value)`，
+        λ = `score_limits.ScoreLimitParams.mean_reversion_rate`（默认 0.01，可配置注入）。
+
+        ★★ 为什么需要它（本轮「分数长期下漂」诊断的**第二半**修复）：
+          方案 4a 只消掉了**确定性**漂移（E[Δ]=0），但随机游走的**方差**
+          仍随时间线性增长 —— 实测 36h 标准差约 ±19 分。
+          于是“偶然被砸出的极端低分”会被**永久保留**，长期看依旧不像
+          “围绕开局分的平稳分布”。
+          回归项把过程从**随机游走**变成**围绕初始分的平稳分布**（OU 过程），
+          方差不再累积：偏离会被温和地收回。
+
+        ★ 参数直觉（λ=0.01）：
+          · 偏离 20 分 → 一次事件回拉 0.2 分；
+          · “记忆长度”≈ 1/λ = 100 个事件；
+          · 偏离半衰期 ≈ ln2 / λ ≈ 69 个事件 ≈ 6 小时（小测间隔 150s 计）。
+
+        ★ λ = 0 表示**关闭回归**（此时只剩 4a 的效果）—— 供测试隔离与对比实验使用。
+
+        ★ 只在**事件路径**上调用：tick 依然不改分数，保持“平时分数不动”的设计。
+        ★ 三种模式共用：分数是 A/B/C 的共有状态，与“价格由谁决定”无关。
+        """
+        lambda_rate = current_params().mean_reversion_rate
+        if lambda_rate <= 0:
+            return value
+        reverted = quantize_price(value + lambda_rate * (initial_qty - value))
+        # 回归后仍可能越界（极端参数下），再封顶一次，保住“分数恒在区间内”的不变量
+        return clamp_score(reverted, max_score)
 
     def _apply_score_regression(self) -> Dict[str, Decimal]:
         """对**超过上限**的分数施加回归力（每 tick 调用一次）。

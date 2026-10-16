@@ -40,12 +40,15 @@ from app.services.engine.symbols import (
     CLASS_CODES,
     CLASS_TOTALS,
     CLASS_TOTAL_MAX,
+    DEFAULT_SOFT_CEILING_RATIO,
     PARALLEL_POLITICS_BONUS,
     SUBJECT_AVERAGES,
     SUBJECT_CODES,
     get_max_price,
     get_max_score,
+    get_soft_ceiling_ratio,
     parallel_politics_score,
+    soft_ceiling_overrides,
 )
 
 
@@ -174,14 +177,22 @@ class TestPositiveChange:
 # ===========================================================================
 class TestNegativeChange:
     def test_falling_is_not_damped(self) -> None:
-        """下跌不经过 softening（调用方只在 delta>0 时调），因此原样乘。"""
+        """下跌不经过 softening（调用方只在 delta>0 时调 apply_positive_change）。
+
+        ★ 2026-10-16（方案 4a）：下跌现在是**加法** Δ = (mult − 1) × **初始分**。
+          本用例用 λ=0 关掉均值回归，把“加法冲击本身”单独拎出来看：
+              MAT 初始 81、mult 0.5 → Δ = (0.5 − 1) × 81 = −40.5
+              95 − 40.5 = 54.5（**未被软化**，也不乘任何东西）
+          ⚠️ 旧断言 `== 11.8750`（= 95×0.5³）是乘性时代的产物，已随 4a 一并更新。
+        """
+        configure_score_limits(mean_reversion_rate="0")  # 隔离：只验加法冲击
+
         from app.services.engine.mode_a import ModeAEngine
 
         eng = ModeAEngine(seed=3)
         eng.averages["MAT"] = Decimal("95")
-        for _ in range(3):
-            eng._apply_quantity_impact({"MAT": Decimal("0.5")})
-        assert eng.averages["MAT"] == Decimal("11.8750")
+        eng._apply_quantity_impact({"MAT": Decimal("0.5")})
+        assert eng.averages["MAT"] == Decimal("54.5000")
 
     def test_never_reaches_zero(self) -> None:
         """跌到 0 由 MIN_SCORE 保护（不出现 0 / 负分，否则价格会非正）。"""
@@ -194,6 +205,227 @@ class TestNegativeChange:
         assert eng.averages["MAT"] >= MIN_SCORE
         assert eng.averages["MAT"] > 0
         assert clamp_score(Decimal("-5"), Decimal("100")) == MIN_SCORE
+
+
+# ===========================================================================
+# 三·补、方案 4a + 方案 2：加法冲击与均值回归（2026-10-16）
+# ===========================================================================
+class TestAdditiveShock:
+    """验证「加法冲击」的核心性质：Δ 只由**初始分**决定，与当前值无关。
+
+    这直接保证 E[Δ] = 0（消掉乘性波动拖累）；乘性时代 Δ ∝ 当前值，
+    于是 E[log(1±m)] = ½·log(1−m²) < 0 → 长期**必然**下漂（docs/09 S27）。
+
+    ★ 这些用例一律用 λ=0 隔离均值回归，以便验证“冲击本身”的精确值。
+    """
+
+    def test_additive_delta_scales_with_initial_not_current(self) -> None:
+        """★ 同一个 mult 落在不同当前值上，Δ 的**绝对值相同**（基准是常数）。"""
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        # CHN 初始 80，mult 1.03 → Δ = 0.03 × 80 = +2.4（与当前值无关）
+        eng.averages["CHN"] = Decimal("60")  # ratio = 0.5
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("62.4000")
+
+        eng.averages["CHN"] = Decimal("100")  # 当前值不同，Δ 仍是 2.4
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("102.4000")
+
+    def test_additive_delta_is_symmetric(self) -> None:
+        """★ +3% 与 −3% 的 Δ 绝对值相等 → E[Δ] = 0（防漂移的根）。"""
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        eng.averages["CHN"] = Decimal("60")
+        base = eng.averages["CHN"]
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        delta_up = eng.averages["CHN"] - base
+
+        eng.averages["CHN"] = Decimal("60")
+        eng._apply_quantity_impact({"CHN": Decimal("0.97")})
+        delta_down = Decimal("60") - eng.averages["CHN"]
+
+        assert delta_up == Decimal("2.4000")
+        assert delta_down == Decimal("2.4000")
+        assert delta_up == delta_down, "加法冲击必须方向对称，否则长期仍会漂移"
+
+    def test_additive_delta_at_ratio_half(self) -> None:
+        """★ ratio=0.5（远离软天花板）时，Δ 绝对值 = mult 偏离 × 初始分，**不衰减**。"""
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        # CHN：初始 80、上限 120；60 → ratio=0.5 < 0.9，不经软化
+        eng.averages["CHN"] = Decimal("60")
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        delta = eng.averages["CHN"] - Decimal("60")
+        assert delta == Decimal("2.4000"), f"ratio=0.5 时 Δ={delta}（期望 2.4000）"
+
+    def test_additive_delta_dampened_at_soft_ceiling(self) -> None:
+        """★ 加法 Δ 仍按 (1−ratio)/(1−0.9) 在软天花板处线性衰减。
+
+        CHN 上限 120：
+          · ratio=0.90（108）→ 因子 1.0（恰好不衰减）→ Δ = 2.4
+          · ratio=0.95（114）→ 因子 0.5              → Δ = 1.2
+        """
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        eng.averages["CHN"] = Decimal("108")  # ratio = 0.90
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("110.4000")  # 108 + 2.4
+
+        eng.averages["CHN"] = Decimal("114")  # ratio = 0.95
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("115.2000")  # 114 + 1.2
+
+    def test_mean_reversion_pulls_toward_initial(self) -> None:
+        """方案 2：λ=0.01 时，偏离初始 20 分 → 一次事件回拉 0.2 分。"""
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0.01")
+        eng = ModeAEngine(seed=1)
+
+        eng.averages["CHN"] = Decimal("60")  # 偏离初始 80 共 −20
+        # mult = 1.0 → 无冲击，只留回归：60 + 0.01×(80−60) = 60.2
+        eng._apply_quantity_impact({"CHN": Decimal("1")})
+        assert eng.averages["CHN"] == Decimal("60.2000")
+
+    def test_mean_reversion_can_be_disabled(self) -> None:
+        """λ=0 关闭回归（测试隔离用）：无冲击时分数一动不动。"""
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        eng.averages["CHN"] = Decimal("60")
+        eng._apply_quantity_impact({"CHN": Decimal("1")})
+        assert eng.averages["CHN"] == Decimal("60.0000")
+
+    def test_mean_reversion_rate_validated(self) -> None:
+        """★ λ 的合法区间是 [0, 1)：≥1 会过冲到负分，必须拒绝。"""
+        for bad in ("1", "1.5", "-0.01"):
+            with pytest.raises(ValueError):
+                configure_score_limits(mean_reversion_rate=bad)
+        # 边界值 0 合法（= 关闭）
+        assert configure_score_limits(mean_reversion_rate="0").mean_reversion_rate == Decimal("0")
+
+
+class TestPerSymbolSoftCeiling:
+    """★ 2026-10-16 拍板：**软化起点按品种区分**。
+
+      · 各科（CHN/MAT/ENG/POL/HIS/PHY/CHE）：0.90（不变）
+      · 三个班级（CLS1/CLS5/CLS8）与体育（PE）：**0.99**
+
+    理由（详见 symbols.py 品种表上方的注释）：班级现货是分红资产、
+    且初始占比高达 95.2%，旧的全周 0.90 会从第 0 秒就把它的涨幅打 0.476 折，
+    而跌幅不设限 → 结构性下漂（36h 实测 −45.5 分）。
+
+    ⚠️ 注意 PE 虽然也是 subject，但它在 apply_positive_change 里有“**不软化**”特判
+       （Q4/A249）—— 因此 PE 的 0.99 目前是**声明性**的（与特判等效），
+       它存在的意义是“把意图记在品种表里”，并给将来取消特判留好接口。
+    """
+
+    #: 走默认 0.90 的 7 个科目（PE 例外，它在下面单独断言）
+    SUBJECTS_WITH_DEFAULT = ["CHN", "MAT", "ENG", "POL", "HIS", "PHY", "CHE"]
+
+    def test_subject_soft_ceiling_is_090(self) -> None:
+        """语文/数学等 7 科的软化起点仍是 0.90（且 == 模块默认值）。"""
+        assert DEFAULT_SOFT_CEILING_RATIO == Decimal("0.90")
+        for code in self.SUBJECTS_WITH_DEFAULT:
+            assert get_soft_ceiling_ratio(code) == Decimal("0.90"), (
+                f"{code} 的软化起点应为 0.90，实际 {get_soft_ceiling_ratio(code)}"
+            )
+
+    def test_class_soft_ceiling_is_099(self) -> None:
+        """三个班级（素养/平行/差班）的软化起点都是 0.99。"""
+        for code in CLASS_CODES:
+            assert get_soft_ceiling_ratio(code) == Decimal("0.99"), (
+                f"{code} 的软化起点应为 0.99，实际 {get_soft_ceiling_ratio(code)}"
+            )
+        # 三个班一个都不能漏（CLASS_CODES 目前是 CLS1/CLS5/CLS8）
+        assert set(CLASS_CODES) == {"CLS1", "CLS5", "CLS8"}
+
+    def test_pe_soft_ceiling_is_099(self) -> None:
+        """体育（PE）的软化起点是 0.99（稳定股，几乎不软化）。"""
+        assert get_soft_ceiling_ratio("PE") == Decimal("0.99")
+
+    def test_overrides_expose_exactly_four_symbols(self) -> None:
+        """**只有**班级 + 体育被覆盖（防止后来顺手多改了几个品种而没人发现）。"""
+        overrides = soft_ceiling_overrides()
+        assert set(overrides) == {"CLS1", "CLS5", "CLS8", "PE"}, sorted(overrides)
+        assert all(value == Decimal("0.99") for value in overrides.values())
+
+    def test_params_use_per_symbol_value(self) -> None:
+        """运行参数对象按品种取值：班级 0.99，科目 0.90。"""
+        params = current_params()
+        assert params.soft_ceiling_for("CLS1") == Decimal("0.99")
+        assert params.soft_ceiling_for("MAT") == Decimal("0.90")
+        # 全局默认位仍是 0.90（它只用于“未被覆盖”的品种）
+        assert params.soft_ceiling_ratio == Decimal("0.90")
+
+    def test_cls1_is_no_longer_dampened_at_its_initial_ratio(self) -> None:
+        """★★ 决策 2 的**行为核心**：素养班 600/630（占 95.2%）不再被衰减。
+
+        改动前：0.9524 ≥ 0.90 → 衰减系数 (1−0.9524)/(1−0.90) = 0.476
+                    Δ=18 会被剖到 8.57（即 600 → 608.57）
+        改动后：0.9524 < 0.99 → 全额 → 600 + 0.03×600 = 618.00
+
+        ★ 用 λ=0 隔离均值回归，只看“软化”这一步。
+        """
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+        assert eng.class_totals["CLS1"] == Decimal("600")
+        eng._apply_quantity_impact({"CLS1": Decimal("1.03")})
+        assert eng.class_totals["CLS1"] == Decimal("618.0000"), (
+            f"素养班应全额上涨到 618.00，实际 {eng.class_totals['CLS1']}"
+        )
+
+    def test_china_still_dampened_in_its_soft_zone(self) -> None:
+        """对照：科目**不**受影响 —— 语文在 90%~100% 区间仍按线性衰减。
+
+        语文上限 120：108（恰好 90%）→ 系数 1.0；114（95%）→ 系数 0.5。
+        """
+        from app.services.engine.mode_a import ModeAEngine
+
+        configure_score_limits(mean_reversion_rate="0")
+        eng = ModeAEngine(seed=1)
+
+        eng.averages["CHN"] = Decimal("108")
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("110.4000")  # 108 + 2.4×1.0
+
+        eng.averages["CHN"] = Decimal("114")
+        eng._apply_quantity_impact({"CHN": Decimal("1.03")})
+        assert eng.averages["CHN"] == Decimal("115.2000")  # 114 + 2.4×0.5
+
+    def test_configure_rejects_unknown_symbol(self) -> None:
+        """未知品种必须报错，而不是静默不生效（否则调用方以为已生效）。"""
+        with pytest.raises(ValueError):
+            configure_score_limits(soft_ceiling_overrides={"NOPE": "0.99"})
+
+    def test_configure_rejects_out_of_range(self) -> None:
+        """比例必须在 (0, 1) 开区间（0 = 一分开涨就衰减；1 = 永不衰减）。"""
+        for bad in ("0", "1", "1.2"):
+            with pytest.raises(ValueError):
+                configure_score_limits(soft_ceiling_overrides={"CLS1": bad})
+
+    def test_empty_overrides_clears_all(self) -> None:
+        """传 {} = 清空覆盖（全部品种用全局默认）—— 供对比实验用。"""
+        configure_score_limits(soft_ceiling_overrides={})
+        assert current_params().soft_ceiling_for("CLS1") == Decimal("0.90")
+        # 夹具会在用例结束后 reset，回到品种表里的 0.99
 
 
 # ===========================================================================
@@ -656,6 +888,11 @@ class TestEnginePurity:
         assert params.hard_ceiling_drop_max == Decimal("0.02")
         assert params.regression_rate == Decimal("0.05")
         assert params.regression_min_step == Decimal("0.01")
+        # ★ 2026-10-16：方案 2 的均值回归强度（与 .env.example 的默认值一致）
+        assert params.mean_reversion_rate == Decimal("0.01")
+        # ★ 2026-10-16：按品种的软化起点（班级 + 体育 0.99，由品种表提供）
+        assert params.soft_ceiling_for("CLS1") == Decimal("0.99")
+        assert params.soft_ceiling_for("CHN") == Decimal("0.90")
 
     def test_initial_average_within_limit(self) -> None:
         """防呆：初始均分不得已经超限（否则开服第一帧就要回落）。"""

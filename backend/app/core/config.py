@@ -37,6 +37,20 @@ except ImportError:  # pragma: no cover - 兼容 pydantic-settings < 2.2
 # 默认占位密钥：仅供本地开发，生产环境必须在 .env 中覆盖
 DEFAULT_JWT_SECRET = "change_me_in_env"
 
+# ★★ 软化起点的**代码默认值**（2026-10-16 拍板）。
+#
+# 它只用于「**未被 per-symbol 覆盖**的品种」= 8 个科目；
+# 三个班级与体育的软化起点（0.99）**写在品种表里**（services/engine/symbols.py），
+# 因为它们是与「资产类型」绑定的**设计决策**，不是部署参数。
+#
+# ★ 为什么不把这个字段直接改名成 SCORE_SOFT_CEILING_RATIO_DEFAULT：
+#   Settings 的 model_config 是 `extra="ignore"`（见下），
+#   改字段名会让**已存在 .env 里的旧名字静默失效** —— 那正是 docs/09 S1
+#   “配置项不接入，但那行日志会说谎”那一族事故。
+#   因此保留字段名 `SCORE_SOFT_CEILING_RATIO`（旧 .env 继续生效），
+#   只把它的**默认值**提取成本常量，供代码引用与日志说明。
+SCORE_SOFT_CEILING_RATIO_DEFAULT = 0.90
+
 # 视为生产环境的环境标识
 PRODUCTION_ENVS = {"production", "prod"}
 
@@ -288,7 +302,11 @@ class Settings(BaseSettings):
     # 涨幅软化起点（0.90 = 分数到上限的 90% 开始衰减涨幅）。
     # ratio=0.90 系数 1.0（全额）；ratio→1.0 系数→ 0（几乎不给涨）。
     # 单位是**比例**，必须在 (0,1) 开区间。
-    SCORE_SOFT_CEILING_RATIO: float = Field(default=0.90, gt=0, lt=1)
+    # ⚠️★ 2026-10-16：这个值只作用于**未被 per-symbol 覆盖**的品种（= 8 个科目）。
+    #   三个班级（CLS1/CLS5/CLS8）与体育（PE）用 **0.99**，
+    #   写在 services/engine/symbols.py 的品种表里（单真源，不可用环境变量改）。
+    #   参数名保持不变（改名会让旧 .env 静默失效，见文件头 SCORE_SOFT_CEILING_RATIO_DEFAULT）。
+    SCORE_SOFT_CEILING_RATIO: float = Field(default=SCORE_SOFT_CEILING_RATIO_DEFAULT, gt=0, lt=1)
     # 已到顶（ratio ≥ 1）时，正向考试不再是涨幅而是**强制回落**：
     #   回落量 = -上限 × uniform(min, max)，默认 -0.5% ~ -2%（占满分）。
     # 为什么回落而不是“到顶就停”：需求明确「不是到顶就停」，
@@ -311,6 +329,17 @@ class Settings(BaseSettings):
     #    只有靠最小步长才能实现“涨到 100% → 下一个 tick 开始回落”。
     # 置 0 则关掉最小步长（回归="改回去"，不推荐）。
     SCORE_REGRESSION_MIN_STEP: float = Field(default=0.01, ge=0, le=100)
+
+    # ★★ 2026-10-16 新增（方案 2 · 均值回归）：**每次事件之后**朝初始分回归的强度 λ。
+    # 公式：分数 += λ × (初始分 − 分数)
+    #   0    = 关闭回归（只剩加法冲击的效果）
+    #   0.01 = 默认（偏离 20 分 → 一次回拉 0.2 分；半衰期 ≈ 69 个事件 ≈ 6 小时）
+    # 为什么需要它：只把“乘性”改成“加法”（方案 4a）能消掉**确定性**漂移，
+    #   但随机游走的**方差**仍随时间累积（36h 标准差约 ±19 分），极端低分会被永久保留。
+    #   回归项把过程从“随机游走”变成“围绕初始分的平稳分布”，方差不再累积。
+    # 必须是 [0,1)：≥1 会把分数直接过冲到初始分另一侧甚至变成负数。
+    # ⚠️ 只作用于**事件路径**（tick 不改分数，保持“平时分数不动”的设计）。
+    SCORE_MEAN_REVERSION_RATE: float = Field(default=0.01, ge=0, lt=1)
 
     # ==================== 行情熔断（单品种波动过大，2026-10-13） ====================
     # 背景：项目缺「单品种熔断」—— 某科目/班级波动过大时应暂停该品种的**新开仓**，

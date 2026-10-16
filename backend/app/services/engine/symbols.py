@@ -44,6 +44,9 @@ __all__ = [
     "get_initial_class_total",
     "get_max_score",
     "get_max_price",
+    "DEFAULT_SOFT_CEILING_RATIO",
+    "get_soft_ceiling_ratio",
+    "soft_ceiling_overrides",
     "CLASS_TOTAL_MAX",
     "PARALLEL_POLITICS_CLASS",
     "PARALLEL_POLITICS_BONUS",
@@ -77,15 +80,15 @@ SYMBOLS: Final[Dict[str, Dict[str, Any]]] = {
     "HIS": {"name": "历史", "initial": Decimal("5.35"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
     "PHY": {"name": "物理", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
     "CHE": {"name": "化学", "initial": Decimal("5.50"), "type": "subject", "sigma": Decimal("0.0005"), "max_score": Decimal("70")},
-    "PE":  {"name": "体育", "initial": Decimal("4.90"), "type": "subject", "sigma": Decimal("0.0001"), "max_score": Decimal("50")},
+    "PE":  {"name": "体育", "initial": Decimal("4.90"), "type": "subject", "sigma": Decimal("0.0001"), "max_score": Decimal("50"), "soft_ceiling_ratio": Decimal("0.99")},
     # ---------------- 3 个班级（type=class） ----------------
     # ⚠️ 班级**没有** max_score 字段 —— 它的上限是「初始平均总分」（Q2），
     #   因此由 CLASS_TOTALS **派生**（见 get_max_score）。
     #   ★ 为什么不在这里再写一份 600/545/430：同一个事实存两处就是 S8
     #     （两套口径），改了一处另一处不变，而失败是静默的。
-    "CLS1": {"name": "素养班", "initial": Decimal("50.00"), "type": "class", "sigma": Decimal("0.0002")},
-    "CLS5": {"name": "平行班", "initial": Decimal("25.00"), "type": "class", "sigma": Decimal("0.0005")},
-    "CLS8": {"name": "差班",   "initial": Decimal("10.00"), "type": "class", "sigma": Decimal("0.001")},
+    "CLS1": {"name": "素养班", "initial": Decimal("50.00"), "type": "class", "sigma": Decimal("0.0002"), "soft_ceiling_ratio": Decimal("0.99")},
+    "CLS5": {"name": "平行班", "initial": Decimal("25.00"), "type": "class", "sigma": Decimal("0.0005"), "soft_ceiling_ratio": Decimal("0.99")},
+    "CLS8": {"name": "差班",   "initial": Decimal("10.00"), "type": "class", "sigma": Decimal("0.001"), "soft_ceiling_ratio": Decimal("0.99")},
 }
 
 # 【★★ 分数系统改造（2026-10-12）：均分/总分从「常量」变成「状态」】
@@ -130,6 +133,48 @@ CLASS_CODES: Final[List[str]] = [code for code, meta in SYMBOLS.items() if meta[
 
 # 价格换算基数：各科价格 = 均分 ÷ 10
 PRICE_DIVISOR: Final[Decimal] = Decimal("10")
+
+
+# ===========================================================================
+# ★★ 软化起点（弹性天花板的起点）—— **按品种**区分（2026-10-16 拍板）
+# ---------------------------------------------------------------------------
+# 【为什么需要 per-symbol】
+#   旧实现里软化起点是一个**全局常量**（0.90）。但各品种的「初始分 / 上限」比例
+#   差得很远，于是同一个 0.90 对不同品种的后果完全不同：
+#
+#     品种          初始/上限      占比     开局是否已在软化区（≥ 90%）
+#     CLS1 素养班    600/630      95.2%   ★ 是！→ 从第 0 秒起涨幅就打 0.476 折
+#     PE  体育       49/50        98.0%   ★ 是！（不过 PE 另有“不软化”特判）
+#     CLS5 平行班    545/630      86.5%   接近（涨一点就进）
+#     ENG 英语       85/100       85.0%   接近
+#     MAT 数学       81/100       81.0%   接近
+#
+#   后果（4a+2 之后、软化仍为全局 0.90 时的 36h 蒙特卡洛实测，λ=0.01）：
+#     CLS1 均值 −45.5 分、CLS5 −13.8 分 —— 科目都在 ±2.8 内，只有它们出问题。
+#   机制：**涨幅被削、跌幅不设限** → 结构性下偏。
+#   （与 docs/09 S27 是同一族问题，但成因不同：S27 是“乘性波动拖累”，
+#     这里是“开局就落在软化区，上行被吃掉”。）
+#
+# 【拍板内容】
+#   · 各科（CHN/MAT/ENG/POL/HIS/PHY/CHE）：0.90（不变）
+#   · 三个班级（CLS1/CLS5/CLS8）与体育（PE）：**0.99**
+#   理由：
+#     1) 班级现货是**分红资产**（素养 5% / 平行 2.5% / 差班 1% 每 5 分钟）。
+#        它的分数是“班级平均总分”——一个本该能涨到满分的量（上限 630 = 8 科满分和），
+#        却因为“开局占比 95.2%”被软化逻辑长期往下压，属于**建模错误**；
+#        分红资产长期阴跌会直接损害玩家对“生息资产”的预期。
+#     2) 体育是“**稳定股**”（sigma 0.0001，最小）。
+#
+# 【单真源】
+#   每个品种的值**只写在上面那张表里**（有覆盖的品种写 `soft_ceiling_ratio`，
+#   没写的用 `DEFAULT_SOFT_CEILING_RATIO`）。取值一律走 `get_soft_ceiling_ratio()`，
+#   不要在业务代码里写 `SYMBOLS[x].get("soft_ceiling_ratio", 0.90)` —— 那就是 S8（两处口径）。
+# ===========================================================================
+
+#: 未被 per-symbol 覆盖的品种使用的软化起点（= 各科的默认值 0.90）。
+#: ⚠️ 这个值是“代码默认”；运行期可由环境变量 `SCORE_SOFT_CEILING_RATIO` 覆盖
+#: （对应 app/core/config.py 的 `SCORE_SOFT_CEILING_RATIO_DEFAULT` 与 services/score_config.py 的桥接）。
+DEFAULT_SOFT_CEILING_RATIO: Final[Decimal] = Decimal("0.90")
 
 
 # ===========================================================================
@@ -295,6 +340,38 @@ def get_all_average_symbols() -> List[str]:
     return list(SYMBOLS.keys())
 
 
+def get_soft_ceiling_ratio(symbol: str) -> Decimal:
+    """取品种的**软化起点**（弹性天花板的起点比例）。
+
+    有 per-symbol 覆盖就用它（班级 + 体育 = 0.99），否则用
+    `DEFAULT_SOFT_CEILING_RATIO`（各科 = 0.90）。
+
+    ★ 为什么要有这个函数，而不是让调用方自己 `.get(key, 0.90)`：
+      默认值只应存在一处。散落的 `.get(..., 0.90)` 一旦将来改默认值，
+      就会出现“有的地方 0.90、有的地方 0.95”这种**静默**的不一致（docs/09 S8）。
+
+    :raises KeyError: 品种代码不存在
+    """
+    meta = SYMBOLS[symbol]
+    value = meta.get("soft_ceiling_ratio")
+    if value is None:
+        return DEFAULT_SOFT_CEILING_RATIO
+    return value
+
+
+def soft_ceiling_overrides() -> Dict[str, Decimal]:
+    """全部**显式覆盖**了软化起点的品种 → 比例（当前：3 个班级 + 体育，均为 0.99）。
+
+    供桥接层（`app/services/score_config.py`）注入给引擎包用。
+    返回的是**新字典**（调用方改它不会污染品种表）。
+    """
+    return {
+        code: meta["soft_ceiling_ratio"]
+        for code, meta in SYMBOLS.items()
+        if "soft_ceiling_ratio" in meta
+    }
+
+
 def get_all_symbols() -> List[str]:
     """返回全部 11 个品种代码。
 
@@ -341,6 +418,8 @@ def assert_symbol_table_consistent() -> None:
       3) 科目 8 个、班级 3 个，合计 11 个品种
       4) ★ 分数上限（max_score）齐全且合理：科目必须有 max_score，
          且 max_score > 初始均分（否则开局就在天花板之上，一开服就要回落）
+      5) ★ 软化起点的 per-symbol 覆盖合法（0 < ratio < 1，且 **高于初始占比**
+         —— 否则开局就在软化区，会结构性下漂；见第 8 条注释）
 
     什么时候跑：模块导入时自动执行一次（见文件末尾），
     以及在 tests/test_engine.py 里显式调用。
@@ -442,6 +521,33 @@ def assert_symbol_table_consistent() -> None:
         raise ValueError(f"平行班政治加成不得为负，实际 {PARALLEL_POLITICS_BONUS}")
     if parallel_politics_score(_politics_max_score()) != _politics_max_score():
         raise ValueError("平行班政治特化在政治满分处应恰好等于满分（封顶必须生效）")
+
+    # 8) ★★ 软化起点的 per-symbol 覆盖（2026-10-16 拍板）——两道检查：
+    #    ① 范围必须是 (0, 1) 开区间（=0 一分开涨就衰减；=1 永不衰减，两者都不是“软化”）；
+    #    ② ★★ **必须高于该品种的初始占比**。
+    #
+    #    第 ② 条是本次线上问题的**直接护栏**：
+    #      “初始分数 / 上限”若 ≥ 软化起点，则**开局就在软化区**，
+    #      涨幅从第 0 秒起被衰减、而跌幅不设限 → 该品种会**长期结构性下漂**。
+    #    实例（改动前）：CLS1 600/630 = 95.2% ≥ 0.90 → 36h 均值 −45.5 分。
+    #    这类错误的共同特征是“**静默**”（不报错、不告警，只是数字缓慢滑走），
+    #    因此必须在导入期拦住它（与本函数第 5 条“开局即超限”同一风格）。
+    for code, meta in SYMBOLS.items():
+        ratio = meta.get("soft_ceiling_ratio")
+        if ratio is None:
+            continue
+        if not (Decimal("0") < ratio < Decimal("1")):
+            raise ValueError(
+                f"{code} 的 soft_ceiling_ratio 必须在 (0, 1) 之间，实际 {ratio}"
+            )
+        limit = get_max_score(code)
+        initial_qty = SUBJECT_AVERAGES[code] if code in SUBJECT_AVERAGES else CLASS_TOTALS[code]
+        initial_ratio = initial_qty / limit
+        if initial_ratio >= ratio:
+            raise ValueError(
+                f"{code} 的软化起点({ratio}) 不得小于等于初始占比({initial_ratio:.4f})"
+                f"：否则开局即落在软化区，涨幅会被长期衰减 → 该品种结构性下漂"
+            )
 
 
 # 模块导入即自检：品种表写错 → 启动直接失败，不留隐性 bug

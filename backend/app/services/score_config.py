@@ -34,6 +34,9 @@ from app.services.engine.score_limits import (
     configure_score_limits,
     current_params,
 )
+# ★ 2026-10-16：按品种的软化起点定义**住在品种表里**（单真源），
+#   桥接层把它读出来注入引擎包 —— 与「上限表写在 symbols.py」同一套路（A237）。
+from app.services.engine.symbols import soft_ceiling_overrides as symbol_soft_ceiling_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,15 @@ def apply_score_settings(settings: Optional[object] = None) -> ScoreLimitParams:
         hard_ceiling_drop_max=getattr(settings, "SCORE_HARD_CEILING_DROP_MAX", None),
         regression_rate=getattr(settings, "SCORE_REGRESSION_RATE", None),
         regression_min_step=getattr(settings, "SCORE_REGRESSION_MIN_STEP", None),
+        # ★ 2026-10-16：均值回归强度。用 getattr 而非直接属性访问，
+        #   这样即使调用方传入的是一个不含该字段的自定义 settings（测试桩），
+        #   也不会 AttributeError —— 缺省时引擎会用默认值 0.01。
+        mean_reversion_rate=getattr(settings, "SCORE_MEAN_REVERSION_RATE", None),
+        # ★ 2026-10-16：**按品种**的软化起点（班级 + 体育 = 0.99）来自品种表，
+        #   不走环境变量 —— 它是与“资产类型”绑定的设计决策，不是部署参数。
+        #   公开传入而不依赖 ScoreLimitParams 的 default_factory，是为了让
+        #   “谁给引擎喂了这份覆盖”在调用点看得见（可读性 + 好写测试/日志）。
+        soft_ceiling_overrides=symbol_soft_ceiling_overrides(),
     )
 
     # ★ 只在第一次注入时打一条 info：本函数在 main 与脚本里都会被调用，
@@ -78,9 +90,11 @@ def describe_score_settings() -> str:
     params = current_params()
     # 转成百分比更好读（0.90 → 90%），并与 .env 里的写法对应
     return (
-        f"软化起点={float(params.soft_ceiling_ratio) * 100:.1f}%"
+        f"软化起点={float(params.soft_ceiling_ratio) * 100:.1f}%（各科）"
+        f" / 按品种覆盖={{{', '.join(f'{code}:{float(r) * 100:.0f}%' for code, r in sorted(params.soft_ceiling_overrides.items()))}}}"
         f" / 到顶回落={float(params.hard_ceiling_drop_min) * 100:.1f}%~"
         f"{float(params.hard_ceiling_drop_max) * 100:.1f}%"
         f" / 每tick回归={float(params.regression_rate) * 100:.1f}%（最小步长{params.regression_min_step}分）"
+        f" / 事件均值回归={float(params.mean_reversion_rate) * 100:.2f}%（朝初始分）"
         " / 体育不软化（到顶才回落 0.5%~1.0%）"
     )
