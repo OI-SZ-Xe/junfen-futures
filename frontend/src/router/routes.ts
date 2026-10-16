@@ -10,7 +10,7 @@
  *   「Component is missing template or render function」，页面一片空白。
  *   因此本项目只挂**已实现**的页面：早期只注册了极少数几条，
  *   随功能落地再逐条把「施工图」里的注释变成真实路由（现已基本登记完毕）。
- *   ⚠️ 目前唯一仍是 0 字节空文件的页面是 views/Game/GameView.vue —— 它**不挂**路由。
+ *   ✅ 截至本轮，src/views/ 下已无 0 字节空壳文件（最后一个 GameView.vue 已删除）。
  *
  * 【meta 约定】
  *   requiresAuth  需要登录（由 router/guards.ts 检查）
@@ -244,10 +244,9 @@ export const routes: RouteRecordRaw[] = [
  *   DirectorScript / DirectorSettings / DirectorLogin 已确认**不再需要**，
  *   对应的 0 字节空壳文件已删除，无需再建。
  *
- * ⚠️ 唯一仍是 0 字节空文件、**未实现也未注册**的页面：
- *   views/Game/GameView.vue —— 内容从未落地，也没有对应路由。
- *   （Mode A 的实际入口是 `/`（views/Home.vue）；若将来要启用 GameView.vue，
- *     需先实现其内容，再参照上方写法登记路由。）
+ * ✅ 空壳清理已收尾：原 views/Game/GameView.vue（0 字节、从未实现、从未注册路由）
+ *   已删除。Mode A 的实际入口是 `/`（views/Home.vue）。
+ *   至此 src/views/ 下不再有任何 0 字节 .vue 文件。
  */
 
 // ===========================================================================
