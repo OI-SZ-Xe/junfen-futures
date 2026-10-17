@@ -574,6 +574,24 @@ export interface KlineQuery {
   limit?: number
 }
 
+/**
+ * 下一次事件触发时刻（后端 EventScheduleResponse，`GET /api/market/schedule`）。
+ *
+ * ★★ 单位是 **毫秒**（与 WS 信封 timestamp / ticks 表同一口径）★★
+ *   与本文件上面的 `KlineBar.time`（**秒**）完全不同 —— 两者都在“行情”范畴里，
+ *   弄混了会得到一个 1970 年或 5 万年后的时间。
+ *   前端只需 `value - Date.now()` 就是剩余毫秒。
+ *
+ * ★ **没有 black_swan**：黑天鹅是“每 600s 掷 1% 骰子”，
+ *   给出倒计时等于把它变成可预判事件（后端的 SCHEDULE_EVENT_TYPES 也已排除）。
+ */
+export interface EventSchedule {
+  quiz: number
+  monthly: number
+  final: number
+  adaptive: number
+}
+
 // ===========================================================================
 // 交易规则（/api/trade/rules）
 // =========================================================================

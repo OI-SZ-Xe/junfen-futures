@@ -19,6 +19,12 @@
 
   3) **免责声明常驻页脚**
      项目硬性要求（片头片尾都要有），帮助页是「片尾」的一部分。
+
+  4) **章节序号只存在于注释里，界面上不显示**
+     页面靠标题与左侧目录定位（图标 + 标题），不写“第 N 章”——
+     因为章节会随需求增删，写在界面上反而容易漏改。
+     但模板里的 `<!-- ================= N. xxx ================= -->` 注释
+     **是带序号的**：新增章节时要把后面各章的序号顺延 +1（否则后人按注释找章节会数错）。
 -->
 <script setup lang="ts">
 import { ref } from 'vue'
@@ -46,6 +52,8 @@ const chapters: Chapter[] = [
   { id: 'liquidation', icon: '💥', title: '什么时候会爆仓' },
   { id: 'loan', icon: '🏦', title: '贷款规则' },
   { id: 'endings', icon: '🚪', title: '三种结局' },
+  // ★ 新增：考试事件（插在「三种结局」与「常见问题」之间，见模板里的 help-events 段）
+  { id: 'events', icon: '📝', title: '考试事件' },
   { id: 'faq', icon: '❓', title: '常见问题' },
   // ★ 新增：成为导演（真实申请入口，见模板里的 help-director 段）
   { id: 'director', icon: '🎬', title: '成为导演' },
@@ -521,7 +529,142 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 8. 常见问题 ================= -->
+          <!-- ================= 8. 考试事件 ================= -->
+          <!--
+            ★ 本章为什么存在：考试事件是玩家「莫名其妙就亏了」的第一现场，
+              而它的频率与幅度又**不能凭玩家自己猜**（只能看到顶部的倒计时）。
+              不写清楚两件事：① 方向是 50/50 而不是“总是跌”；
+                             ② 各事件间隔不一样（小测 3 分钟一次 vs 适应 30 分钟）。
+
+            ★★ 本章所有数字的取值原则（与本章其余章节一致：不凭印象写）
+              · 频率 = **顶部倒计时实际显示的节拍值**（不是配置里的原始间隔）
+                配置是 150/450/900/1800s，但事件检查是 60s 一跳，
+                所以小测实际落在 **180s（3 分钟）**、月考 **480s（8 分钟）**，
+                期末/适应刚好整除 → 15/30 分钟不变。
+                （倒计时已对齐到节拍，因此倒计时归零那一刻就是事件真正发生时刻。）
+                ⚠️ 若将来把 EVENT_CHECK_INTERVAL_S 改大（如 300s），
+                   本表的“约 3 分钟 / 约 8 分钟”会跟着变，**必须同步改这里**。
+              · 影响范围 → events.event_symbol_count()
+              · 幅度 → events.MAGNITUDE_BANDS（已按 A284 加法冲击口径描述）
+
+            ★ 黑天鹅只写“每小时最多 1 次”，**不给更具体的频率**：
+              它是「每 600s 损一次 1% 骰子 + 3600s 冷却」，不存在“平均几分钟一次”；
+              写一个具体数字等于暗示玩家可以卡时间（而且那个数字对玩家毫无意义）。
+          -->
+          <section :id="'help-events'">
+            <h2 class="mb-3 text-title text-text-primary">📝 考试事件</h2>
+
+            <div class="help-card">
+              <p>
+                考试事件是系统<b>随机触发</b>的行情冲击：每次事件让某些科目的均分瞬间变化，
+                价格随之跳动。就像现实中公布成绩那一刻，家长群直接炸锅。
+              </p>
+              <p>
+                事件不需要你做任何事，它自己会来。你能做的只有两件：
+                <b>控住仓位</b>，以及<b>看顶部倒计时预判</b>。
+              </p>
+              <p class="help-example">
+                例子：数学均分 81，一次小测把它打了 0.75% → 均分变成约
+                <b class="num-mono">80.39</b>，价格从 <b class="num-mono">8.10</b>
+                变成约 <b class="num-mono">8.04</b>。你手上如果拿着 100 倍的数学多单，
+                这一下就是 75% 的本金浮动。
+              </p>
+            </div>
+
+            <div class="mt-3 overflow-hidden rounded-card border border-border">
+              <table class="help-table">
+                <thead>
+                  <tr>
+                    <th>事件</th>
+                    <th>频率</th>
+                    <th>影响范围</th>
+                    <th class="text-right">幅度</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>小测</td>
+                    <td class="num-mono">约 3 分钟</td>
+                    <td>1~2 个品种</td>
+                    <td class="num-mono text-right">多数 ≤0.75%，最高 3%</td>
+                  </tr>
+                  <tr>
+                    <td>月考</td>
+                    <td class="num-mono">约 8 分钟</td>
+                    <td>2~4 个品种</td>
+                    <td class="num-mono text-right">多数 ≤1%，最高 3%</td>
+                  </tr>
+                  <tr>
+                    <td>期末</td>
+                    <td class="num-mono">15 分钟</td>
+                    <td><b>全部品种</b></td>
+                    <td class="num-mono text-right">多数 ≤1.5%，最高 4.5%</td>
+                  </tr>
+                  <tr>
+                    <td>适应性考试</td>
+                    <td class="num-mono">30 分钟</td>
+                    <td><b>全部品种</b></td>
+                    <td class="num-mono text-right">多数 ≤2%，最高 6%</td>
+                  </tr>
+                  <tr>
+                    <td>黑天鹅</td>
+                    <td class="num-mono">每小时最多 1 次</td>
+                    <td>1 个 ~ 全部</td>
+                    <td class="num-mono text-right"><b>5% ~ 10%</b></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="mt-2 text-caption text-text-secondary">
+              幅度为相对初始均分的冲击比例，价格变动幅度与之相当。规则见 docs/08 A284。
+            </p>
+            <p class="help-src">
+              来源：events.py（EVENT_INTERVALS_S / MAGNITUDE_BANDS / event_symbol_count）；
+              频率列取「事件检查节拍对齐后」的值（见 docs/08 A287）
+            </p>
+
+            <div class="help-card mt-3">
+              <p>
+                <b>事件的方向</b><br />
+                每次事件的涨跌方向是<b>独立随机</b>的：<b class="num-mono">50%</b> 涨、
+                <b class="num-mono">50%</b> 跌，与你持什么仓、当时价格高低都无关。
+                所以涨的时候做多赚，跌的时候做空赚；猜错方向就是双倍代价
+                （价格逆行 + 还占着保证金）。
+              </p>
+              <p>
+                <b>为什么要关注</b><br />
+                高杠杆玩家的爆仓几乎都发生在事件那一刻：价格一次跳动就足以把保证金率打到
+                <b class="num-mono">0.5%</b> 以下。
+                <b>一次黑天鹅（5%~10%）足以打爆 100 倍杠杆</b>；
+                而期末与适应性考试<b>波及全部持仓</b>，没地方躲。
+              </p>
+              <p>
+                <b>事件倒计时</b><br />
+                交易界面顶部会显示「下一次事件倒计时」（小测 / 月考 / 期末 / 适应）。
+                <b>黑天鹅不显示</b> —— 它是随机触发的，能预判就不叫黑天鹅了。
+                倒计时<b>剩余 30 秒内变橙色</b>、<b>剩余 10 秒内变红色并闪烁</b>；
+                归零那一刻显示「即将触发」—— 这就是事件真正生效的瞬间。
+                （导演全手动控制的频道没有自动事件，因此不显示倒计时。）
+              </p>
+              <p>
+                <b>冲突规则</b><br />
+                多个事件同时到点时，只有一个生效。优先级是<b>全序</b>（从高到低）：
+              </p>
+              <p class="help-formula">
+                黑天鹅 &gt; 适应性考试 &gt; 期末 &gt; 小测 &gt; 月考
+              </p>
+              <p>
+                被比下去的事件<b>本次作废</b>，并从此刻起重新计时（不是攒到下一轮一起发），
+                所以不会出现「两次小测抵消一次期末」这种叠加。
+              </p>
+              <p class="help-src">
+                来源：events.EVENT_PRIORITY（docs/08 决策 #5）；
+                倒计时颜色与阈值见 components/EventCountdown
+              </p>
+            </div>
+          </section>
+
+          <!-- ================= 9. 常见问题 ================= -->
           <section :id="'help-faq'">
             <h2 class="mb-3 text-title text-text-primary">❓ 常见问题</h2>
             <div class="flex flex-col gap-2">
@@ -532,7 +675,7 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 成为导演（申请入口） ================= -->
+          <!-- ================= 10. 成为导演（申请入口） ================= -->
           <!--
             ★ 为什么这一段不只是文字，而是真的放了一个可点链接：
               帮助页是玩家“找答案”的地方，“怎么当导演”必然会被问到，

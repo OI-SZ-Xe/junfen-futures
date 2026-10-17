@@ -37,6 +37,8 @@ export type WsMessageType =
   | 'price_set' //       导演改价    {symbol, price}
   // ---- 行情熔断（2026-10-13，后端 2026-10-13 新增）----
   | 'circuit_breaker' // 熔断状态变更 {symbol, locked_until, ...} / 解除 {symbol, released:true}
+  // ---- 事件倒计时（2026-10-16）----
+  | 'schedule_update' // 下一次事件时刻 {quiz, monthly, final, adaptive}（平铺，单位毫秒）
   // ---- 后端补充的系统消息 ----
   | 'connected' //       连接就绪
   | 'snapshot' //        首屏行情快照
@@ -68,6 +70,10 @@ export const WS_MESSAGE_TYPES = [
   //   漏了它 → 收到熔断消息会走「未知类型」分支（打告警且**不处理**）——
   //   而 TS 类型是编译后不存在的，所以漏掉这里不会有任何编译错误（静默）。
   'circuit_breaker',
+  // ★ 同理：漏了这一行 → 收到 schedule_update 会走「未知类型」分支
+  //   （打告警且**不处理**）→ 倒计时在事件触发后停在 00:00 不重置。
+  //   而 TS 类型是编译后不存在的，所以漏掉这里不会有任何编译错误（静默）。
+  'schedule_update',
   'connected',
   'snapshot',
   'pong',
@@ -128,6 +134,35 @@ export interface WsPricesData {
    *   但旧后端根本不带这个字段（undefined）时**不能清**（否则升级期间会误清）。
    */
   locked?: Record<string, number> | null
+  /**
+   * ★ 事件倒计时：**首屏 snapshot 专用**（tick 帧不带这个字段）。
+   *
+   * 【为什么只在 snapshot 带】
+   *   事件时刻是一个“事件级”变化量（几十分钟才变一次），不是 500ms 变化量；
+   *   每帧带只是浪费。真正常态的更新走两条路：
+   *     · WS `schedule_update`（事件刚触发时推一条）
+   *     · REST `GET /api/market/schedule`（进页面 / 重连时兼底）
+   *
+   * ⚠️ 旧后端不带该字段 → undefined：此时**不要把 store 里的清空**，
+   *   否则连着老后端的客户端会每帧把倒计时抹掉（与 locked 同一类陷阱）。
+   */
+  schedule?: WsScheduleData | null
+}
+
+/**
+ * schedule_update：下一次事件触发时刻（单位 **epoch 毫秒**）。
+ *
+ * 与 REST `GET /api/market/schedule` 的响应**完全同形** —— 同一个东西两个
+ * 出口用两种形状会让前端被迫写两套分支（且两边必然逐渐不一致）。
+ *
+ * ★ 只有 4 个键，**永远没有 black_swan**：
+ *   黑天鹅是“每 600s 掷 1% 骰子”，给出倒计时等于把它变成可预判事件。
+ */
+export interface WsScheduleData {
+  quiz: number
+  monthly: number
+  final: number
+  adaptive: number
 }
 
 /** event：事件触发 */
@@ -467,6 +502,8 @@ export interface WsPayloadMap {
   //   TS 会直接报错，所以这个漏法不会静默（与 WS_MESSAGE_TYPES 那份
   //   **运行时**清单不同：那份漏了只在真收到消息时才暴露）。
   circuit_breaker: WsCircuitBreakerData
+  // ★ 事件倒计时（2026-10-16）：payload 是“平铺的 4 个毫秒时间戳”
+  schedule_update: WsScheduleData
   connected: WsConnectedData
   subscribed: WsSubscribedData
   pong: WsPongData

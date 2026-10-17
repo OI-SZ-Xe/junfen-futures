@@ -345,7 +345,7 @@ async function main(): Promise<void> {
     const mobileTargets = MOBILE_TOUR_STEPS.map((s) => s.target).filter(Boolean) as string[]
 
     // ★ 判据用「**目标集合不同**」而不是「步骤数不同」：
-    //   两套都是 8 步（刚好巧合），拿数量当判据会得出“它们一样”的错结论；
+    //   两套当前都是 9 步（刚好巧合；历史上也曾都是 8 步），拿数量当判据会得出“它们一样”的错结论；
     //   真正该断言的是“手机上高亮的元素与 PC **不是同一批**”。
     const onlyPc = pcTargets.filter((t) => !mobileTargets.includes(t))
     const onlyMobile = mobileTargets.filter((t) => !pcTargets.includes(t))

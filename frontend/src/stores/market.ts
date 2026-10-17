@@ -45,7 +45,7 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
 
-import { fetchKline } from '@/api/market'
+import { fetchKline, fetchSchedule } from '@/api/market'
 import {
   DEFAULT_KLINE_PERIOD,
   KLINE_FETCH_LIMIT,
@@ -68,6 +68,15 @@ export type KLineStatus = 'idle' | 'loading' | 'ready' | 'error'
 
 /** 本地兜底历史最多保留多少根 1m K 线（约 5 小时的行情） */
 const LOCAL_HISTORY_LIMIT = 300
+
+/**
+ * 事件时刻的最小刷新间隔（毫秒）。
+ *
+ * 为什么要防抖：`refreshSchedule()` 会被**两处**触发 ——
+ * 页面 mount（Home.vue）与 WS `connected`（game.ts）。两者相隔通常只有几十毫秒，
+ * 不去重就会瞬间打两个一模一样的请求；再加上 WS 重连风暴，会把接口打成刷子。
+ */
+const SCHEDULE_MIN_REFRESH_MS = 3_000
 
 /**
  * 把基础周期 K 线聚合成更长周期（**纯函数**）。
@@ -166,6 +175,30 @@ export const useMarketStore = defineStore('market', () => {
    *   把它纳入依赖，界面就会随之刷新（tick 500ms 一次，刷新足够及时）。
    */
   const lockTick = ref(0)
+
+  /**
+   * ★ 事件倒计时：事件类型 → **下一次触发时刻**（epoch 毫秒）。
+   *
+   * `null` 表示“没有数据”（还没拉到 / 不在 Mode A）——组件据此**不渲染**，
+   * 而不是渲染一排 00:00（那会把“没数据”显示成“马上就要触发了”）。
+   *
+   * 【为什么存绝对时刻而不是“剩余秒数”】
+   *   与 lockUntil 同一个理由：存剩余量就要本地递减，而页面切到后台时
+   *   浏览器会节流定时器 → 本地值会落后于真实时间（“还剩 3 分钟但已经触发了”）。
+   *   存绝对时刻后，显示值每次都是 `时刻 − 本地当前时间` 现算，不会漂。
+   *
+   * 【数据来源（三条，均写同一个 state）】
+   *   1) WS `snapshot.schedule`：连上那一刻就有一份，不必等接口
+   *   2) WS `schedule_update`：事件刚触发时推一条（让倒计时归零后立刻重置）
+   *   3) REST `GET /api/market/schedule`：进页面 / 重连时兼底（refreshSchedule）
+   */
+  const schedule = ref<Record<string, number> | null>(null)
+
+  /** 上次成功拉到 schedule 的时间（防抖用，见 refreshSchedule） */
+  const scheduleFetchedAt = ref(0)
+
+  /** 进行中的 schedule 请求（去重：mount 与 connected 几乎同时触发） */
+  let scheduleInFlight: Promise<void> | null = null
 
   /**
    * 各周期的「当前未收线桶」。
@@ -710,6 +743,9 @@ export const useMarketStore = defineStore('market', () => {
     // ★ 熔断锁也要清：它属于**上一个市场源**（大厅或某个频道）。
     //   不清的后果：从熔断着的频道切换回大厅，大厅会继续显示那个倒计时。
     for (const key of Object.keys(lockUntil)) delete lockUntil[key]
+    // ★ 事件时刻同理：它描述的是**大厅（Mode A）**的节奏。
+    //   不清的后果：从 Mode A 进入 Mode C 频道，计数会继续按大厅的时刻走（而 C 没有自动事件）。
+    clearSchedule()
     activeKeys.clear()
     inflight.clear()
     aggregateCache.clear()
@@ -733,9 +769,115 @@ export const useMarketStore = defineStore('market', () => {
     reset()
   }
 
+  // =========================================================================
+  // 事件倒计时（2026-10-16）
+  // =========================================================================
+  /**
+   * 写入一份事件时刻（来自 WS snapshot / WS schedule_update / REST）。
+   *
+   * ★ 参数类型为何是宽泛的 `object` 而不是 `Record<string, number>`：
+   *   三个数据源在**结构上完全相同**、但在 TypeScript 里是三个不同的**名义类型**
+   *   （`EventSchedule` / `WsScheduleData` / snapshot 里的部分字段）。而它们都**没有**
+   *   字符串索引签名 → 若把参数写成 `Record<string, number>`，三个调用点全部报
+   *   “Index signature is missing”（这不是值不对，纯粹是类型收得过窄）。
+   *   宽进严出：入口放宽到 `object`，但下面**逐个校验值**（必须是有限正数），
+   *   拼错/脏数据同样进不去。宽到 `unknown` 则没必要 —— 调用点都是对象字面量。
+   *
+   * ★ 容错策略：**只接受正向数字时间戳**，其余一律忽略（保留旧值）。
+   *   为什么不“缺哪个键就清哪个”：旧后端/将来后端可能只发部分事件，
+   *   而“缺一个键”与“那个事件取消了”在载荷上长得一样；
+   *   宁可保留旧值（最多晚几十分钟被下一次全量覆盖），也不要让倒计时闪没。
+   */
+  function setSchedule(next: object | null | undefined): void {
+    if (!next || typeof next !== 'object') return
+    const cleaned: Record<string, number> = {}
+    for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        cleaned[key] = value
+      }
+    }
+    // 一个有效键都没有 → 视为无效载荷，不动旧值
+    if (Object.keys(cleaned).length === 0) return
+    const merged = { ...(schedule.value ?? {}), ...cleaned }
+    // ★ 浅比较：值没变就不换引用。倒计时组件依赖 `schedule` 的引用稳定性
+    //   来避免不必要的重算（这里不严格，但能省掉大量无意义更新）。
+    const current = schedule.value
+    const same =
+      current !== null &&
+      Object.keys(merged).length === Object.keys(current).length &&
+      Object.entries(merged).every(([key, value]) => current[key] === value)
+    if (!same) {
+      schedule.value = merged
+    }
+    scheduleFetchedAt.value = Date.now()
+  }
+
+  /**
+   * 主动拉一次 `GET /api/market/schedule`（进页面 / WS 重连时调）。
+   *
+   * :param force  true = 忽略防抖缓存（例如手动刷新时）
+   *
+   * ★ 两层去重，缺一不可：
+   *   ① `scheduleInFlight`：Home 页 mount 与 WS `connected` 几乎同时触发 →
+   *      不去重就会瞬间发两个一模一样的请求；
+   *   ② `scheduleFetchedAt` 防抖（默认 3 秒）：WS 重连风暴时不会把接口打成刷子。
+   *
+   * ★ 失败**不抛不入 toast**：倒计时拿不到只是不显示而已（_silent），
+   *   弹一个全局错误会打断正在下单的玩家。
+   */
+  async function refreshSchedule(force = false): Promise<void> {
+    const now = Date.now()
+    if (!force && scheduleFetchedAt.value > 0 && now - scheduleFetchedAt.value < SCHEDULE_MIN_REFRESH_MS) {
+      return
+    }
+    if (scheduleInFlight) return scheduleInFlight
+
+    const task = (async () => {
+      try {
+        const data = await fetchSchedule()
+        // data 是 EventSchedule（4 个具名键）—— setSchedule 逐值校验，无需再转形状
+        setSchedule(data)
+      } catch (error) {
+        // 保持安静（与 K 线加载失败只在控制台留一行同一策略）
+        // eslint-disable-next-line no-console
+        console.warn('[market] 事件时刻加载失败：', error)
+      } finally {
+        scheduleInFlight = null
+      }
+    })()
+
+    scheduleInFlight = task
+    return task
+  }
+
+  /** 取某事件的下一次触发时刻（毫秒）；没有数据返回 null */
+  function scheduleAt(eventType: string): number | null {
+    const table = schedule.value
+    if (!table) return null
+    const value = table[eventType]
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  }
+
+  /**
+   * 距离某事件触发还有多少毫秒（可能为负 = 已到点/已过期）。
+   *
+   * ★ 现算而不是存“剩余量”：见 schedule 的说明（后台节流会让本地递减跑偏）。
+   * ★ 返回 null 表示“无数据”（组件据此不渲染），与“剩余负数”是两件事。
+   */
+  function countdownOf(eventType: string, now: number = Date.now()): number | null {
+    const at = scheduleAt(eventType)
+    return at === null ? null : at - now
+  }
+
+  /** 清空所有事件时刻（切换市场源 / 登出时调） */
+  function clearSchedule(): void {
+    schedule.value = null
+    scheduleFetchedAt.value = 0
+    scheduleInFlight = null
+  }
+
   /** 供 UI 显示的概览（调试面板/测试用） */
   const cachedKeys = computed(() => Object.keys(klines))
-
   return {
     // state
     livePrices,
@@ -748,6 +890,8 @@ export const useMarketStore = defineStore('market', () => {
     // 行情熔断（2026-10-13）
     lockUntil,
     lockedSymbols,
+    // 事件倒计时（2026-10-16）
+    schedule,
     // getters
     priceOf,
     averageOf,
@@ -757,6 +901,12 @@ export const useMarketStore = defineStore('market', () => {
     isLocked,
     lockSecondsLeft,
     lockCountdownText,
+    // 事件倒计时 getters/actions
+    scheduleAt,
+    countdownOf,
+    setSchedule,
+    refreshSchedule,
+    clearSchedule,
     // actions
     ingestTick,
     applyLockSeconds,

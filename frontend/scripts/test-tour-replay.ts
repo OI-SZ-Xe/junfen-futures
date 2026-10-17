@@ -164,7 +164,7 @@ async function main(): Promise<void> {
     // ---- 第二次重播 ----
     store.start(true)
     check(store.index === 0, '★ 第二次重播：**仍然**从第 1 步开始', `index=${store.index}`)
-    check(store.progress === `1 / ${total}`, '★ 进度回到「1 / 8」', store.progress)
+    check(store.progress === `1 / ${total}`, `★ 进度回到「1 / ${total}」`, store.progress)
     check(store.missingSkips === 0, '自动跳过计数被清零')
     check(store.abortReason === null, '中止原因被清零')
   }
@@ -451,7 +451,16 @@ async function main(): Promise<void> {
       queryVisibleBox.toString().includes('getBoundingClientRect'),
       'guard：可见性判定确实基于包围盒（不是只判存在）',
     )
-    check(targetStepCount === 6, `引导里带目标的步骤共 6 个（实际 ${targetStepCount}）`, `总步骤 ${total}`)
+    // ★ 本断言原来写死 `=== 6`，本轮加了「考试事件」一步（带 target）后变成 7。
+    //   写死数字的问题是：**每次合法加一步都会假红**，而假红多了就会被人
+    //   随手改成“与当前值一致”——那就再也守不住“有人把 target 删掉”这类真问题。
+    //   改为相对判据：无目标的只有「欢迎页」与「结束页」这 2 步，其余都必须有 target。
+    //   → 删掉任何一步的 target 仍会变红，而正常加步不会。
+    check(
+      targetStepCount === total - 2,
+      `引导里除欢迎/结束外的每步都有 target（${targetStepCount} / 共 ${total}）`,
+      `预期 ${total - 2}`,
+    )
   }
 
   // =====================================================================

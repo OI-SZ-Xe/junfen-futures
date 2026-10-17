@@ -63,6 +63,16 @@ import { useRoute, useRouter } from 'vue-router'
 
 import AppDrawer from '@/components/common/AppDrawer.vue'
 import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
+// ★ 事件倒计时（2026-10-16）：**仅 Mode B 显示**，Mode C 由组件自己隐藏。
+//   为什么 Mode B 能显示、Mode C 不能：
+//     · Mode B：价格按目标路径推进 → 事件节奏存在而且对玩家重要；
+//     · Mode C：事件全由导演手动触发，没有“下一次”可言。
+//   ⚠️ 当前后端只在 **Mode A（大厅）** 维护事件节拍：频道的自动事件尚未实现
+//      （频道事件全部是导演手动触发的，见 services/channel_engine.trigger_event）。
+//      因此 Mode B 传进来的 schedule 目前仍是**空/null** → 组件不渲染。
+//      这是有意为之的“安全默认”：宁可不显示，也不拿大厅的时刻
+//      冒充频道的事件节奏（那会是**错误信息**，比没有信息更糟）。
+import EventCountdown from '@/components/EventCountdown/EventCountdown.vue'
 import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 // ★ 手机端专用组件（P1-2）：与交易大厅用**同一套**，两页交互保持一致。
@@ -84,6 +94,8 @@ import { useMobileLayout } from '@/composables/useMobileLayout'
 // ⚠️ 不再导入 useGameStore：行情列表已抽到 MarketList.vue，
 //    本页不再直接读行情 store（K 线图/下单面板各自内部读）。
 import { useChannelStore, usePositionStore, useSymbolStore, useUserStore } from '@/stores'
+// 事件时刻：与大厅共用同一份 store（频道页下它会因“切换市场源”而 reset，见 setHistoryEnabled）
+import { useMarketStore } from '@/stores'
 import type { LeaderboardEntry } from '@/types/model'
 import type { OrderResult } from '@/types/model'
 
@@ -94,6 +106,7 @@ const channelStore = useChannelStore()
 const positionStore = usePositionStore()
 const symbolStore = useSymbolStore()
 const userStore = useUserStore()
+const marketStore = useMarketStore()
 
 /** 频道 ID（路由参数） */
 const channelId = computed(() => Number(route.params.id))
@@ -644,6 +657,19 @@ function reconnect(): void {
           </button>
         </div>
       </header>
+
+      <!-- ================= 事件倒计时（仅 Mode B） ================= -->
+      <!--
+        ★ 放在两个 header 之后、事件横幅之前：桌面与手机都在同一位置（共用一行，不重复维护）。
+        ★ :channel-mode 直接传 `channel?.mode`：
+            · undefined（频道信息还没拉到）→ 组件视为 'A'，会渲染；
+              但那时 schedule 也是 null（频道页已 reset），所以仍然不渲染。
+            · 'C' → 组件内部直接隐藏。
+        ★ schedule 传的是 **market store** 的那份（大厅的）；频道页进入时
+          它已被 setHistoryEnabled(false) → reset() → clearSchedule() 清空，
+          所以 Mode B 目前也是「隐藏」状态。详见文件头 import 处的说明。
+      -->
+      <EventCountdown :schedule="marketStore.schedule" :channel-mode="channel?.mode ?? 'A'" />
 
       <!-- ================= 事件横幅 ================= -->
       <div

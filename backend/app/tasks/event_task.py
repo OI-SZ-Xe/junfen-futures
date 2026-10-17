@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Final, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,6 +68,8 @@ __all__ = [
     "EventOutcome",
     "ManualTrigger",
     "MAX_MANUAL_MAGNITUDE",
+    "SCHEDULE_EVENT_TYPES",
+    "get_schedule",
     "run_event_check",
     "trigger_event_now",
     "verify_event_persisted",
@@ -76,6 +78,17 @@ __all__ = [
 
 # 黑天鹅在 intervals 表之外单独处理（它是「按概率」而非「按间隔」触发）
 _BLACK_SWAN = "black_swan"
+
+#: 对外暴露「下一次触发时刻」的 4 种事件 —— **刻意不含 black_swan**。
+#:
+#: 为什么不能给黑天鹅倒计时：它是「每 600s 掷一次 1% 的骰子」而不是「按间隔到点」，
+#: 一旦把期望时刻告诉前端，一个纯随机事件就变成了可预判的确定性事件 ——
+#: 玩法性质完全变了（而且 "平均 16 小时一次" 这种数字对玩家毫无意义）。
+#:
+#: 顺序就是前端展示顺序（小测 / 月考 / 期末 / 适应）。
+#: ⚠️ 它是 EVENT_INTERVALS_S 的**子集**，不是另一份真源：
+#:    `get_schedule()` 的间隔值全部从 `_configured_intervals()` 取。
+SCHEDULE_EVENT_TYPES: Final[Tuple[str, ...]] = ("quiz", "monthly", "final", "adaptive")
 
 # 手动触发的幅度上限（绝对值）。
 # ★ 为什么必须有上限：`ModeAEngine.trigger_event` 的乘数是 `1 + 方向×幅度`，
@@ -155,6 +168,102 @@ def _configured_intervals() -> Dict[str, int]:
         )
 
     return intervals
+
+
+# ===========================================================================
+# 下一次事件时刻（前端「倒计时」的数据源）
+# ===========================================================================
+def _check_interval_s() -> int:
+    """事件检查的唤醒周期（秒）。
+
+    与 `_scheduler_wake_interval_s()` 同一个值，单独包一层只是为了**可读性**：
+    在 `_next_fire_at` 的语境里它叫“节拍”，在告警里叫“唤醒周期”。
+
+    ⚠️ 同样必须**延迟导入**（见 _scheduler_wake_interval_s 的说明）。
+    """
+    return _scheduler_wake_interval_s()
+
+
+def _next_fire_at(last_fire_ms: int, interval_s: int, check_interval_s: int) -> int:
+    """按「事件检查节拍」对齐的下一次触发时刻（epoch 毫秒）。
+
+    ★★ 为什么不直接返回 `last_fire + interval`（需求原文给的最简公式）★★
+
+      本任务**不是「到点即触发」**：它由调度器每 `check_interval_s`（当前 60s）
+      唤醒一次，醒来才发现“已经超时了”。所以真实触发时刻是
+      **`last_fire + interval` 之后的第一个节拍点**：
+
+          小测    间隔 150s → 第 3 个节拍（180s）
+          月考    间隔 450s → 第 8 个节拍（480s）
+          期末    间隔 900s → 第 15 个节拍（900s，刚好整除）
+          适应性  间隔 1800s → 第 30 个节拍（1800s，刚好整除）
+
+      若返回 `last_fire + interval`，小测的倒计时会在 **00:00 停 30 秒**
+      （“即将触发”挂半分钟，比不显示更让人怀疑坏掉了）；
+      对齐到节拍后，**倒计时归零的那一刻就是它真正触发的时刻**。
+
+    ⚠️ 前提：`last_fire` 必须落在调度器的节拍网格上 —— 这一点是成立的，
+       因为它就是 `_run_event_check()` 里的 `now_ms()`，而该函数**只由调度器调用**
+       （手动触发不写 `_state`，见 `trigger_event_now` 的说明）。
+       若某次任务迟到（misfire / 上一轮跑太久），预测会偏早 →
+       前端在归零后显示“即将触发”，属**预期降级**，不会显示错误的数字。
+
+    :param last_fire_ms:    上一次触发时刻（毫秒）；未初始化时由调用方传“现在”
+    :param interval_s:      该事件的配置间隔（秒）
+    :param check_interval_s: 事件检查的节拍（秒）
+    """
+    interval = max(1, int(interval_s))
+    beat = max(1, int(check_interval_s))
+    beats_needed = -(-interval // beat)  # 向上取整（整数写法，不用 math.ceil 免引入依赖）
+    return int(last_fire_ms) + beats_needed * beat * 1000
+
+
+def get_schedule(now: Optional[int] = None) -> Dict[str, int]:
+    """返回 4 种「按间隔触发」事件的下一次触发时刻（epoch 毫秒）。
+
+    :param now: 仅测试用；None 取当前时间
+    :return: `{"quiz": ms, "monthly": ms, "final": ms, "adaptive": ms}`
+
+    ★ 本函数**只读，不改任何调度状态**。这一条是硬约束：
+      · 它是前端每次进页面 / WS 重连都会拉的高频接口；
+      · 若在这里顺便初始化 `_state`，那么“刷新一下网页”就等于
+        把整局的第一次事件往后推 —— 调度器自己的初始化分支再也不会执行
+        （等价于玩家刷新页面就能重置计时器，且**没有任何报错**）。
+
+    ★ 尚未初始化时（进程刚起来、调度器还没跑第一轮）：按「从现在起算整个间隔」
+      返回。这**不是猜**：`_run_event_check()` 的首次运行正是把 `last_fire`
+      对齐到那一刻，所以两者本就是同一个值（最多差一个唤醒周期）。
+    """
+    moment = int(now) if now is not None else now_ms()
+    intervals = _configured_intervals()
+    check_s = _check_interval_s()
+
+    schedule: Dict[str, int] = {}
+    for event_type in SCHEDULE_EVENT_TYPES:
+        base = _state.last_fire.get(event_type)
+        # 未初始化 → 以“现在”为基准（见 docstring 最后一段）
+        schedule[event_type] = _next_fire_at(
+            moment if base is None else int(base),
+            int(intervals[event_type]),
+            check_s,
+        )
+    return schedule
+
+
+async def _broadcast_schedule(event_type: str) -> int:
+    """事件触发后，把**新一轮**的「下一次时刻」推给大厅（Mode A）。
+
+    :param event_type: 刚刚触发的那个事件（用于跳过黑天鹅）
+    :return: 入队成功的连接数
+
+    ★ 黑天鹅**跳过**：它不改变任何“按间隔”事件的计时
+      （`_state.last_fire` 里本来就没有它），推一条完全相同的值
+      只会让前端做一次无意义的刷新。
+    ★ 广播失败不得影响事件本身 —— 经 services.broadcast 已吞掉异常。
+    """
+    if event_type == _BLACK_SWAN:
+        return 0
+    return await broadcast.broadcast_schedule(get_schedule())
 
 
 # ===========================================================================
@@ -514,6 +623,14 @@ async def _run_event_check(*, manual: Optional[ManualTrigger] = None) -> Optiona
         ts=now,
     )
     delivered_news = await broadcast.broadcast_news(news_items, ts=now)
+
+    # ---- 9) 广播下一轮事件时刻（前端倒计时）----
+    #   ★ 为何放在最后：它描述的是“事件已经发生之后的下一次”，
+    #     与落库/新闻广播无先后依赖；放最后能让“先处理完事件本身，再告知节奏”。
+    #   ⚠️ `_state.last_fire` 在**第 2 步**就已经更新成本轮时刻，
+    #      所以这里取到的是**新一轮**的预计时刻（不是刚触发的那一次）。
+    #      手动通道不改 `_state` → 推出去的是一组没变的值（幂等，无害）。
+    await _broadcast_schedule(winner)
 
     return EventOutcome(
         event_type=winner,

@@ -293,6 +293,13 @@ let clientEpoch = 0
     lastTickAt.value = stamp
     eventTag.value = data.event_tag ?? null
 
+    // ★ 首屏 snapshot 可能带一份「下一次事件时刻」（tick 帧不带）——
+    //   有就写进 market store（没就不动旧值，见 setSchedule 的容错说明）。
+    //   没这一行 → 玩家一进页面倒计时就是空的，要等到下一轮事件触发（可能几十分钟）。
+    if (data.schedule) {
+      useMarketStore().setSchedule(data.schedule)
+    }
+
     // ---- 把这一帧转交给行情 store 做 K 线分桶与缓存 ----
     // 为什么由 game store 主动调用、而不是 market 去 watch：
     //   tick 是每 500ms 一次的热路径，显式调用比 watch 一个含 11 个键的
@@ -595,12 +602,23 @@ let clientEpoch = 0
     //   注意：即使不处理这条消息，tick 里的 locked 字段也会在 500ms 内自动对齐；
     //   处理它只是为了**立刻**生效（弹提示、按钮马上变灰/解禁）。
     ws.on('circuit_breaker', (payload) => handleCircuitBreaker(payload))
+    // ★ 事件倒计时：事件刚触发时服务端推一条新的「下一次时刻」。
+    //   为何必须有它：前端自己能数到 00:00，但**数完之后不知道下一轮从哪开始** ——
+    //   不处理这条消息，倒计时会永久停在“即将触发”。
+    //   ⚠️ payload 是**平铺**的 4 个毫秒时间戳（与 REST 响应同形），直接交给 store。
+    ws.on('schedule_update', (payload) => useMarketStore().setSchedule(payload))
 
     // connected：用服务器时间校准本地时钟偏移 + **立刻清除断线冻结标记**
     ws.on('connected', (payload) => {
       if (typeof payload?.server_time_ms === 'number') {
         serverTimeOffsetMs.value = payload.server_time_ms - nowMs()
       }
+
+      // ★ 事件时刻：首屏 snapshot 虽然也带了一份，但**重连时不一定拿得到**
+      //   （snapshot 只在建连那一刻发；若本连接在发 snapshot 后才建立监听就丢了）。
+      //   这里主动拉一次（store 内部有 3 秒防抖 + 在途去重，不会重复请求）。
+      //   兼底意义：倒计时不准比“没有倒计时”更让人怀疑系统坏了。
+      void useMarketStore().refreshSchedule()
 
       // ★★【A122】连接一建立就清掉本地的 `frozen`。
       //

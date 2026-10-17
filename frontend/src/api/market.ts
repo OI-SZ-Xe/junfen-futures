@@ -17,7 +17,7 @@
  */
 
 import { request } from '@/utils/request'
-import type { KlineListResponse, KlineQuery } from '@/types/api'
+import type { EventSchedule, KlineListResponse, KlineQuery } from '@/types/api'
 import { KLINE_FETCH_LIMIT } from '@/utils/constants'
 
 /**
@@ -42,9 +42,29 @@ export function fetchKline(
   return request.get<KlineListResponse>('/market/klines', params, { _silent: true })
 }
 
+/**
+ * 拉取「下一次事件触发时刻」（Mode A 倒计时用）。
+ *
+ * 对应后端 `GET /api/market/schedule`：公开接口、不查数据库。
+ * 返回 4 个 **epoch 毫秒**时间戳（quiz / monthly / final / adaptive），
+ * 前端用 `Date.now()` 直接相减。
+ *
+ * ★ 为什么需要这个接口（既然已经有 WS 推送）：
+ *   WS 只在**事件刚触发时**推一条。若玩家在两次事件之间打开页面（最常见的情况），
+ *   或者 WS 曾经断线过，前端手上就没有数据。两层兼底：
+ *     · WS snapshot（首屏）
+ *     · 本接口（mount / 重连时主动拉一次）
+ *
+ * `_silent: true`：倒计时拿不到只是“不显示”，弹一个全局 toast 反而打断交易。
+ */
+export function fetchSchedule(): Promise<EventSchedule> {
+  return request.get<EventSchedule>('/market/schedule', undefined, { _silent: true })
+}
+
 /** 行情接口集合 */
 export const marketApi = {
   fetchKline,
+  fetchSchedule,
 }
 
 export default marketApi

@@ -163,12 +163,26 @@ async def game_ws(
         #   500ms 后才变灰 —— 而中间这 500ms 里玩家真能下单（下单接口会拒，
         #   但界面上看就是“我点了没反应”）。
         locked = market_circuit.locked_map(market_circuit.GLOBAL_SCOPE)
+        # ★ 事件倒计时：首屏也带一份**下一次事件时刻**。
+        #   与上面两个字段同一理由 —— 不给就要等下一帧 tick，而 tick 载荷
+        #   不带 schedule（它是一个“事件级”变化量，不是 500ms 变化量），
+        #   于是前端会在 **下一轮事件触发前** 一直没有数据（可能好几十分钟）。
+        #   → 所以首屏必须给，且 REST 接口（GET /api/market/schedule）做兼底。
+        # ⚠️ 延迟导入：event_task 会反向 import scheduler（见 api/market.py 的说明）
+        from app.tasks import event_task as event_task_module
+
         await manager.send_to(
             GLOBAL_CHANNEL_ID,
             conn.user_id,
             build_message(
                 WsMessageType.SNAPSHOT,
-                {"prices": snapshot, "event_tag": None, "averages": averages, "locked": locked},
+                {
+                    "prices": snapshot,
+                    "event_tag": None,
+                    "averages": averages,
+                    "locked": locked,
+                    "schedule": event_task_module.get_schedule(),
+                },
                 channel_id=GLOBAL_CHANNEL_ID,
             ),
         )

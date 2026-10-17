@@ -1,5 +1,7 @@
 # 文件路径: backend/app/api/market.py
-# 用途: 行情路由 —— GET /api/market/klines 返回 K 线（Lightweight Charts 格式）。
+# 用途: 行情路由 ——
+#         GET /api/market/klines    K 线（Lightweight Charts 格式）
+#         GET /api/market/schedule  下一次事件触发时刻（前端倒计时用）
 #
 # 设计说明
 # ------------------------------------------------------------------
@@ -30,7 +32,7 @@ import logging
 
 from fastapi import APIRouter, Query
 
-from app.schemas.market import KlineListResponse, KlinePeriod
+from app.schemas.market import EventScheduleResponse, KlineListResponse, KlinePeriod
 from app.services.market import (
     DEFAULT_KLINE_LIMIT,
     KLINE_BASE_PERIOD,
@@ -104,4 +106,37 @@ async def list_klines(
     )
 
 
-__all__ = ["router", "list_klines"]
+@router.get(
+    "/schedule",
+    response_model=EventScheduleResponse,
+    summary="下一次事件触发时刻",
+    description=(
+        "返回 4 种「按间隔触发」事件（小测 / 月考 / 期末 / 适应性）的**下一次触发时刻**，\n"
+        "单位是 **epoch 毫秒**（前端用 `Date.now()` 直接相减就是剩余时间）。\n\n"
+        "**公开接口，无需认证**（与 /api/market/klines 同一策略：只读的公开行情元数据，\n"
+        "且不查数据库 —— 前端可能在登录前就需要渲染倒计时）。\n\n"
+        "· **不含 `black_swan`**：黑天鹅是“每 600s 掷 1% 骰子”，给出倒计时等于"
+        "把它变成可预判事件，玩法会变味。\n"
+        "· 值已**对齐到事件检查的节拍**（当前 60s）：因此倒计时归零那一刻，"
+        "就是事件真正发生的时刻（而不是“再等最多 60s”）。\n"
+        "· 事件触发后服务端会通过 WebSocket 推一条 `schedule_update`，前端不必轮询。\n\n"
+        "⚠️ 只适用于 **Mode A（大厅）**。Mode B / C 频道的事件是导演手动触发的，"
+        "没有“下一次时刻”这个概念，因此频道页不展示倒计时。"
+    ),
+)
+async def get_event_schedule() -> EventScheduleResponse:
+    """下一次事件触发时刻（4 种，不含黑天鹅）。
+
+    ★ 为何**延迟导入** event_task：
+      它会在模块顶层反向 import `tasks/scheduler.py`（见 `_scheduler_wake_interval_s`
+      的说明），而 scheduler 又在顶层 import event_task —— 在**导入期**拉这条链
+      会形成循环导入（本项目在 ws/__init__.py 上已经踩过一次）。
+      在函数内导入时两个模块都已加载完毕，没有任何风险。
+    """
+    from app.tasks import event_task
+
+    schedule = event_task.get_schedule()
+    return EventScheduleResponse(**schedule)
+
+
+__all__ = ["router", "list_klines", "get_event_schedule"]

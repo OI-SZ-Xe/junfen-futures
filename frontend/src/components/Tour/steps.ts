@@ -83,6 +83,18 @@ export const TOUR_STEPS: TourStep[] = [
     placement: 'bottom',
   },
   {
+    // ★ 考试事件（插在 K 线之后）：为什么不再单独圈一个元素？
+    //   倒计时条在**页面顶部**，而 K 线在中间 —— 引导卡片的箭头位置要跟着跑，
+    //   而且那个条子只有几十像素高，单独圈出来反而看不清是什么。
+    //   复用 K 线的高亮框，刚好能把“图会跳”与“顶部倒计时”两件事一起讲。
+    //   ⚠️ 与 kline 步 target 相同是有意的（两段文案、同一个高亮区）。
+    key: 'events',
+    target: '[data-tour="kline"]',
+    title: '考试事件',
+    body: '系统会随机触发小测/月考/期末，每次让均分波动。黑天鹅最猛，能瞬间打爆高杠杆。看顶部倒计时预判。',
+    placement: 'bottom',
+  },
+  {
     key: 'order',
     target: '[data-tour="order-panel"]',
     title: '下单面板',
@@ -118,7 +130,7 @@ export const TOUR_STEPS: TourStep[] = [
  * 手机端引导步骤。
  *
  * ★★ 为什么必须**另起一套**，而不是复用 PC 步骤
- *   PC 的 8 步里有 2 步（`class-symbols` 班级期货分组、`account-summary` 账户摘要）
+ *   PC 的 9 步里有 2 步（`class-symbols` 班级期货分组、`account-summary` 账户摘要）
  *   在手机端**根本不存在**：
  *     · 手机上行情列表在抽屉里，且抽屉里是“卡片式”列表，没有独立的分组高亮区域；
  *     · 账户摘要被重排成一行的精简条（不是四格网格）。
@@ -163,6 +175,16 @@ export const MOBILE_TOUR_STEPS: TourStep[] = [
     target: '[data-tour="mobile-kline"]',
     title: 'K 线图',
     body: '手指按住图表即可看到那一根的具体数据；双指可缩放、单指拖动看历史。',
+    placement: 'bottom',
+  },
+  {
+    // ★ 手机版考试事件：与 PC 同理，复用手机 K 线的高亮区（见 TOUR_STEPS 里 events 步的说明）。
+    //   ★ 不声明 mobilePane：手机主体区**永远**是 K 线（抽屉盖在上面），
+    //     倒计时与 K 线都在这个区域上方，不需要打开抽屉。
+    key: 'm-events',
+    target: '[data-tour="mobile-kline"]',
+    title: '考试事件',
+    body: '系统会随机触发小测/月考/期末，每次让均分波动。黑天鹅最猛，能瞬间打爆高杠杆。看顶部倒计时预判。',
     placement: 'bottom',
   },
   {

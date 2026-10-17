@@ -28,6 +28,9 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import AppDrawer from '@/components/common/AppDrawer.vue'
 import MobileBottomNav, { type MobilePane } from '@/components/common/MobileBottomNav.vue'
+// ★ 事件倒计时（2026-10-16）：整页共用一条窄条，桌面与手机都在同一位置渲染 ——
+//   手机上行情列表在抽屉里，倒计时若放进列表就看不见了。
+import EventCountdown from '@/components/EventCountdown/EventCountdown.vue'
 import KLineChart from '@/components/KLine/KLineChart.vue'
 import MarketList from '@/components/Market/MarketList.vue'
 import OrderPanel from '@/components/OrderPanel/OrderPanel.vue'
@@ -41,13 +44,22 @@ import LoanForm from '@/components/Loan/LoanForm.vue'
 import { formatBalance, formatMoney, formatPercent } from '@/utils/format'
 import { assessMarginRatio, riskTextClass } from '@/utils/risk'
 import { useMobileLayout } from '@/composables/useMobileLayout'
-import { useGameStore, usePositionStore, useSymbolStore, useUserStore, useTourStore } from '@/stores'
+import {
+  useGameStore,
+  useMarketStore,
+  usePositionStore,
+  useSymbolStore,
+  useUserStore,
+  useTourStore,
+} from '@/stores'
 import type { OrderResult } from '@/types/model'
 
 const gameStore = useGameStore()
 const userStore = useUserStore()
 const positionStore = usePositionStore()
 const tourStore = useTourStore()
+// 事件倒计时：数据来自 market store（WS 转发 + REST 兕底，见该 store 的 schedule 说明）
+const marketStore = useMarketStore()
 // 品种表来自 /api/symbols（三级回退：接口 → 缓存 → 本地兜底），
 // 不再直接 import 本地常量 —— 那是两份真源时代的写法。
 const symbolStore = useSymbolStore()
@@ -227,6 +239,12 @@ onMounted(() => {
   if (userStore.isLoggedIn) {
     void positionStore.fetchPositions()
   }
+
+  // ★ 事件时刻：进页面就把倒计时数据拉下来。
+  //   为何不单靠 WS：首屏 snapshot 里也带了一份（ws/game.py），但 snapshot
+  //   只在**建连那一刻**发；如果本页是在连接已建立后才挂载，就永远拿不到那一帧。
+  //   ⚠️ store 内部有 3 秒防抖 + 在途去重，与 game.ts 里 `connected` 的那次调用不冲突。
+  void marketStore.refreshSchedule()
 })
 </script>
 
@@ -251,6 +269,18 @@ onMounted(() => {
         重新连接
       </button>
     </div>
+
+    <!-- ================= 事件倒计时（下一次事件） ================= -->
+    <!--
+      ★ 为什么放在「连接提示条」与「事件横幅」之间，而不是需求里写的
+        “行情列表顶部”或“底部免责声明上方”：
+          · 放行情列表（aside）里 → 手机上行情列表在抽屉中，倒计时就看不见了；
+            而手机和 PC 共用这一页，两套位置就要两套维护。
+          · 放页面最底部 → 已经在屏幕外了，玩家得滚动才能看到（等于没有）。
+        放在顶部窄条（shrink-0）是唯一「桌面与手机都在首屏、且不遮挡 K 线」的位置。
+      ★ Mode A 不传 channel-mode（默认 'A'）—— 本页就是大厅。
+    -->
+    <EventCountdown :schedule="marketStore.schedule" />
 
     <!-- ================= 事件横幅 ================= -->
     <div

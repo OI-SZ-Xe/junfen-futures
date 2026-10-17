@@ -31,6 +31,7 @@ declare module 'vue' {
     ElInputNumber: typeof import('element-plus/es')['ElInputNumber']
     ElSlider: typeof import('element-plus/es')['ElSlider']
     EndingModal: typeof import('./src/components/Ending/EndingModal.vue')['default']
+    EventCountdown: typeof import('./src/components/EventCountdown/EventCountdown.vue')['default']
     EventTrigger: typeof import('./src/components/Director/EventTrigger.vue')['default']
     KLineChart: typeof import('./src/components/KLine/KLineChart.vue')['default']
     KLineHoverLegend: typeof import('./src/components/KLine/KLineHoverLegend.vue')['default']

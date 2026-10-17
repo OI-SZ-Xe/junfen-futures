@@ -35,6 +35,7 @@ __all__ = [
     "broadcast_market",
     "broadcast_event",
     "broadcast_news",
+    "broadcast_schedule",
     "broadcast_liquidation",
     "broadcast_announcement",
     "broadcast_channel_status",
@@ -282,6 +283,46 @@ async def broadcast_news(
             sent = await _safe_broadcast("news", manager.broadcast(channel_id, message))
         total += sent
     return total
+
+
+# ===========================================================================
+# 事件倒计时（下一次事件时刻）
+# ===========================================================================
+async def broadcast_schedule(
+    schedule: Mapping[str, int],
+    *,
+    ts: Optional[int] = None,
+    channel_id: int = GLOBAL_CHANNEL_ID,
+) -> int:
+    """推送「下一次事件触发时刻」（type=schedule_update）。
+
+    载荷：`{quiz: ms, monthly: ms, final: ms, adaptive: ms}`（**平铺**）。
+    与 REST 接口 `GET /api/market/schedule` 的响应**完全同形** ——
+    同一个东西两个出口用两种形状，是一个很容易埋的坑（前端得写两套分支）。
+
+    :param schedule: 事件类型 → 触发时刻（epoch 毫秒）；已由 event_task 排除黑天鹅
+    :param ts:       信封时间戳（None = 当前）
+    :param channel_id: 目标频道；默认大厅
+    :return: 入队成功的连接数
+
+    ★★ 为什么大厅用 `manager.broadcast(0)` 而不是 `broadcast_all` ★★
+      `broadcast_all` 会把大厅的帧同时发给**频道连接**（Mode B/C）。
+      频道端（`/ws/channel/{id}`）的客户端根本没登记过这个类型，而 Mode B/C 的
+      事件是导演手动触发的、**没有“下一次时刻”这回事** ——
+      发过去只会让频道前端收到一条无意义的消息（也是 S21“受众域”那一类）。
+      大厅连接就是 room 0 的全部连接（`/ws/game` 用 manager.connect(0, ...) 注册），
+      所以两者覆盖的连接集合相同，但本写法不会“漏”到频道里去。
+    """
+    data = {str(key): int(value) for key, value in schedule.items()}
+    message = build_message(
+        WsMessageType.SCHEDULE_UPDATE,
+        data,
+        channel_id=channel_id,
+        timestamp=ts,
+    )
+    if channel_id == GLOBAL_CHANNEL_ID:
+        return await _safe_broadcast("schedule", manager.broadcast(GLOBAL_CHANNEL_ID, message))
+    return await _safe_broadcast("schedule", manager.broadcast(channel_id, message))
 
 
 # ===========================================================================

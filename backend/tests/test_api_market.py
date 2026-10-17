@@ -468,3 +468,132 @@ class TestRouteWiring:
         # FastAPI 对 Literal 会生成 enum（可能在外层或用 anyOf 包装）
         text = str(period_param.get("schema", {}))
         assert "enum" in text, period_param
+
+
+# ===========================================================================
+# 组 9：事件倒计时（GET /api/market/schedule）
+# ===========================================================================
+SCHEDULE_ENDPOINT = "/api/market/schedule"
+
+#: 对外暴露倒计时的 4 种事件（**不含 black_swan**）
+SCHEDULE_KEYS = {"quiz", "monthly", "final", "adaptive"}
+
+
+class _NullSession:
+    """只吞掉 `add()` 的假会话（用于替掉落库副作用）。"""
+
+    def add(self, _obj: Any) -> None:  # noqa: D401 - 无返回值
+        return None
+
+
+class _NullScope:
+    """`async with session_scope() as session` 的假上下文。"""
+
+    async def __aenter__(self) -> _NullSession:
+        return _NullSession()
+
+    async def __aexit__(self, *_exc: Any) -> bool:
+        return False
+
+
+def _null_session_scope() -> _NullScope:
+    """替掉 `event_task.session_scope`（见 TestEventSchedule 的 docstring）。"""
+    return _NullScope()
+
+
+class TestEventSchedule:
+    """验证目标：前端「下一次事件倒计时」的数据源。
+
+    ★★ 本组真正守的两个契约（都不是“接口能返回 200”这种）★★
+
+      ① **黑天鹅必须不在里面**。它一旦漏进去，玩家就能预判黑天鹅 ——
+         一个本来靠“突然炸一下”产生戏剧效果的事件，会变成可计算的开奖时间。
+         而这个 bug **不会报错**：多一个键而已，前端若按固定四行渲染
+         甚至根本看不到它（数据在发、只是没人用，正是 S2 那一类）。
+
+      ② **值必须是“下一次”而不是“上一次”**。若有人把 `last_fire` 直接返回，
+         倒计时会变成个越来越大的负数，前端一直显示“即将触发”。
+         所以这里断言 `>= now`，并且事件真的触发后时间戳**向前推进**。
+
+    ★ 为什么要替掉 `session_scope`（只在“真的触发事件”那条用例里）：
+      `_run_event_check` 的第 7 步会落库，而 `session_scope` 用的是**全局**会话工厂
+      （conftest 只用 dependency_overrides 替换了 `get_db`，改不到它）——
+      不去替就会去连一个不存在的数据库，白白等几百毫秒甚至超时。
+      本组断言的是**时刻表**，不关心落库（落库已有它自己的用例）。
+      ⚠️ 刻意**不**用 monkeypatch 把 assert 掉的那部分“假装成功” ——
+         替掉的只是**持久化这个副作用**，事件本身（引擎施加 + 时刻表推进）是真的跑了。
+    """
+
+    async def test_schedule_endpoint_returns_all_4_events(self, client):
+        """返回恰好 4 个键，全是正整数毫秒时间戳，且都在未来。"""
+        from app.tasks import event_task
+
+        event_task.reset_event_state()
+
+        before = int(__import__("time").time() * 1000)
+        resp = await client.get(SCHEDULE_ENDPOINT)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+        # ① 键集精确相等（多一个或少一个都不行）
+        assert set(body.keys()) == SCHEDULE_KEYS, f"键集不对：{sorted(body.keys())}"
+        assert "black_swan" not in body, "黑天鹅绝不能被预判（倒计时不能包含它）"
+
+        # ② 类型与范围：毫秒级整数，且在**未来**
+        for key, value in body.items():
+            assert isinstance(value, int) and not isinstance(value, bool), f"{key} 不是整数：{value!r}"
+            # 毫秒级：一个真实的毫秒时间戳在 1e12 量级（秒级只有 1e9）
+            assert value > 10**12, f"{key}={value} 不像毫秒时间戳（是不是当成秒了？）"
+            assert value >= before, f"{key}={value} 早于现在 —— 返回的很可能是 last_fire"
+
+        # ③ 四个值不应该全等（那是“同一个间隔”的露馅）
+        assert len(set(body.values())) >= 2, f"四个时刻完全一样，像是没按各自间隔算：{body}"
+
+        # ④ 与引擎声明的间隔键集一致（防止以后新增事件类型却漏加）
+        from app.services.engine import EVENT_INTERVALS_S
+
+        assert SCHEDULE_KEYS <= set(EVENT_INTERVALS_S)
+
+    async def test_schedule_updates_after_event_fires(self, client, monkeypatch):
+        """事件真的触发后，该事件的 next_fire_at 必须**向前推进**。"""
+        from app.tasks import event_task
+
+        # 替掉落库副作用（见类 docstring 的说明），其余全部真实执行
+        monkeypatch.setattr(event_task, "session_scope", _null_session_scope)
+
+        event_task.reset_event_state()
+        # 首次调用只做初始化（把 last_fire 对齐到现在），不触发事件
+        await event_task.run_event_check()
+
+        first = (await client.get(SCHEDULE_ENDPOINT)).json()
+        quiz_before = first["quiz"]
+
+        # 把小测的计时基准往前拨 200s（间隔 150s → 立刻到点），再检查一轮
+        event_task._state.last_fire["quiz"] -= 200_000  # noqa: SLF001 - 测试直接摆弄调度状态
+        outcome = await event_task.run_event_check()
+        assert outcome is not None and outcome.event_type == "quiz", (
+            f"本应触发小测，实际：{outcome and outcome.event_type}"
+        )
+
+        second = (await client.get(SCHEDULE_ENDPOINT)).json()
+        assert second["quiz"] > quiz_before, (
+            f"小测触发后 next_fire_at 没前进：{quiz_before} → {second['quiz']}"
+        )
+
+        # ★ 未被触发的事件**不该**跟着跳（每个事件独立计时，冲突规则不影响）
+        assert second["adaptive"] == first["adaptive"], "适应性计时被小测连带改动"
+
+        # ★ 而且新时刻应当落在“现在 + 180s”附近（对齐到 60s 节拍后，
+        #   小测的第 3 个节拍），而不是 `+150s`（那是没对齐的写法）。
+        now = int(__import__("time").time() * 1000)
+        delta_s = (second["quiz"] - now) / 1000
+        assert 175 <= delta_s <= 185, f"小测新时刻应在约 180s 后，实际 {delta_s:.1f}s"
+
+    async def test_schedule_route_registered(self):
+        from app.main import app
+
+        paths = app.openapi().get("paths", {})
+        assert SCHEDULE_ENDPOINT in paths, sorted(paths.keys())
+        props = app.openapi()["components"]["schemas"]["EventScheduleResponse"]["properties"]
+        assert set(props.keys()) == SCHEDULE_KEYS

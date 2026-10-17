@@ -36,7 +36,12 @@ from pydantic import Field
 from app.schemas.common import OrmModel
 from app.services.market import KLINE_BASE_PERIOD
 
-__all__ = ["KlinePeriod", "KlineBarOut", "KlineListResponse"]
+__all__ = [
+    "KlinePeriod",
+    "KlineBarOut",
+    "KlineListResponse",
+    "EventScheduleResponse",
+]
 
 #: 允许的 K 线周期。
 #: 取值**必须**与 services/market.KLINE_PERIODS 的键完全一致。
@@ -79,3 +84,25 @@ class KlineListResponse(OrmModel):
         description="服务端落库的基础周期。长周期是由它**现场聚合**出来的"
         "（前端不需要自己聚合，也不应自己聚合 —— 否则两边算法不一致，图形必然对不上）。",
     )
+
+
+class EventScheduleResponse(OrmModel):
+    """下一次事件触发时刻（GET /api/market/schedule）。
+
+    ★ 四个字段就是 `tasks.event_task.SCHEDULE_EVENT_TYPES`，**刻意没有 black_swan**：
+      黑天鹅是“每 600s 掷 1% 骰子”，给出倒计时等于把它变成可预判事件。
+
+    ★ 单位是 **epoch 毫秒**（与引擎 now_ms、WS 信封 timestamp、ticks 表同一口径）。
+      前端用 `Date.now()` 直接相减即可。
+      ⚠️ 不要把它当成「秒」：本项目唯一用秒的地方是 K 线的 bar.time
+         （那是 Lightweight Charts 的要求，见 KlineBarOut）。两者很容易搞混。
+
+    ★ 这是**预计**触发时刻：已对齐到事件检查的节拍（当前 60s），
+      因此正常情况下倒计时归零那一刻就是事件真正发生的时刻。
+      若调度器迟到（misfire），它就早于真实触发 —— 前端会在归零后显示“即将触发”。
+    """
+
+    quiz: int = Field(description="小测的下一次触发时刻（epoch 毫秒）")
+    monthly: int = Field(description="月考的下一次触发时刻（epoch 毫秒）")
+    final: int = Field(description="期末的下一次触发时刻（epoch 毫秒）")
+    adaptive: int = Field(description="适应性考试的下一次触发时刻（epoch 毫秒）")
