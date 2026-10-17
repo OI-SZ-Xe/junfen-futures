@@ -122,12 +122,26 @@ def run_trial(seed: int, plan: Sequence[Tuple[float, str]]) -> Dict[str, float]:
     """跑一次完整模拟，返回 {品种: 终值(float)}。
 
     ★ 用真实引擎 ModeAEngine（与线上同一个类），只是把时间压缩成一个循环。
+
+    ★★ 可复现性（2026-10-16 修）：`pick_event_symbols` 内部用的是**全局** `random`，
+       如果不管它，“同一个 --seed”每次进程启动都会因为 Python 的自动播种（OS 熵）
+       而得到**不同**的品种选择 —— 于是同一个命令两次跑出两个数，
+       无法复现（这正是 docs/09 S25“随机源取在导入期/全局”那一族）。
+       所以这里：**用本 trial 的 seed 固定全局 random**，跑完**恢复原状态**
+       （既不污染调用方，又让整个脚本对同一 --seed 完全可复现）。
+       副产品：--compare 的两组用同一批种子 → 每个 trial 的品种选择相同
+       → 变成**配对比较**，离散度更小（同样次数下结论更稳）。
     """
     engine = ModeAEngine(seed=seed)
-    for _t, event_type in plan:
-        # ⚠️ 受影响品种必须走 pick_event_symbols（小测 1~2 个、期末全部…），
-        #    否则“每次都打全部 11 个品种”会把方差放大约 11/1.5 倍，严重失真。
-        engine.trigger_event(event_type, pick_event_symbols(event_type))
+    state = random.getstate()
+    try:
+        random.seed(seed)
+        for _t, event_type in plan:
+            # ⚠️ 受影响品种必须走 pick_event_symbols（小测 1~2 个、期末全部…），
+            #    否则“每次都打全部 11 个品种”会把方差放大约 11/1.5 倍，严重失真。
+            engine.trigger_event(event_type, pick_event_symbols(event_type))
+    finally:
+        random.setstate(state)
     return {code: float(engine.averages.get(code, engine.class_totals.get(code))) for code in ALL_CODES}
 
 
@@ -226,11 +240,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     plan = build_plan(args.hours, args.seed)
     event_count = len(plan)
     per_symbol = max(1, len(ALL_CODES))
-    avg_symbols = (
-        sum(len(pick_event_symbols(et)) for _t, et in plan[:200]) / min(200, event_count)
-        if event_count
-        else 0.0
-    )
+    # ⚠️ pick_event_symbols 用全局 random → 这条“参考信息”也要临时固定，
+    #    否则同一命令两次跑会显示不同的“平均影响品种数”（统计量本身已可复现，
+    #    见 run_trial 的说明）。报出的数正是用户拿去估算“单品种被命中多少次”的。
+    _info_state = random.getstate()
+    try:
+        random.seed(args.seed)
+        avg_symbols = (
+            sum(len(pick_event_symbols(et)) for _t, et in plan[:200]) / min(200, event_count)
+            if event_count
+            else 0.0
+        )
+    finally:
+        random.setstate(_info_state)
 
     if not args.json:
         print("=" * 96)

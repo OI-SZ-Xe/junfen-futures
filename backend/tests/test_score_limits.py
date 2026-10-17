@@ -614,13 +614,26 @@ class TestPhysicalEducation:
         assert eng.averages["PE"] > before
 
     def test_pe_rises_just_below_ceiling(self) -> None:
-        """★ 49.99 再涨仍然能涨/封顶到 50（不回落）。"""
+        """★ PE 在 49.99 处仍按**加法全额**上冲（不软化），到顶后被回归拉回。
+
+        机制（λ=0.07 下逐步）：
+          ① 加法冲击：Δ = (1.05 − 1) × **初始分 49** = +2.45 → 49.99 + 2.45 = 52.44
+          ② 硬封顶：52.44 → **50**（只有 0.01 是“可用空间”，其余被截掉）
+          ③ 均值回归：PE 朝初始 49 回拉 0.07 × (49 − 50) = **−0.07** → **49.93**
+
+        ⚠️ 2026-10-16 更新（λ：0.01 → 0.05 → **0.07**）：回归量从 −0.005 → −0.05 → **−0.07**，
+          落点从 49.99~50 区间 → 49.95 → **49.93**。
+          这不是“软化”（那会把 +2.45 直接削成 0）；
+          “PE 不软化”这个性质由 `test_pe_does_not_soften` 在纯函数层钉住。
+        """
         from app.services.engine.mode_a import ModeAEngine
 
         eng = ModeAEngine(seed=8)
         eng.averages["PE"] = Decimal("49.99")
         eng._apply_quantity_impact({"PE": Decimal("1.05")})
-        assert Decimal("49.99") <= eng.averages["PE"] <= Decimal("50")
+        # 上界 50（封顶生效）；下界 49.93 = 封顶后被回归拉走 0.07
+        assert Decimal("49.9") <= eng.averages["PE"] <= Decimal("50")
+        assert eng.averages["PE"] == Decimal("49.9300"), str(eng.averages["PE"])
 
     def test_pe_at_50_drops(self) -> None:
         """★ 50.00 再涨 → 回落。"""
@@ -646,13 +659,20 @@ class TestPhysicalEducation:
 # ===========================================================================
 class TestEngineIntegration:
     def test_repeated_positive_exams_never_exceed(self) -> None:
+        """反复正向考试：永不超上限，且**逼近**上限（平衡点）。
+
+        ★ 2026-10-16：λ 提到 0.05 / 0.07 后，这个**平衡点持续下移**了 ——
+          每步 +4.86 分（加法冲击）被软天花板削掉，而回归每步往下拉 λ×超出量。
+          实测（seed=7，确定性）：λ=0.01 → 99.6131；λ=0.05 → 98.1434；λ=0.07 → **97.4520**。
+          ⇒ 阀值由 `>99` → `>98` → **`>97`**（仍然明确“贴在上部”）。
+        """
         from app.services.engine.mode_a import ModeAEngine
 
         eng = ModeAEngine(seed=7)
         for _ in range(300):
             eng._apply_quantity_impact({"MAT": Decimal("1.06")})
         assert eng.averages["MAT"] <= Decimal("100")
-        assert eng.averages["MAT"] > Decimal("99")  # 逼近上限
+        assert eng.averages["MAT"] > Decimal("97"), str(eng.averages["MAT"])  # 逼近上限（实测 97.4520）
 
     def test_at_ceiling_positive_exam_pushes_down(self) -> None:
         from app.services.engine.mode_a import ModeAEngine
@@ -888,8 +908,11 @@ class TestEnginePurity:
         assert params.hard_ceiling_drop_max == Decimal("0.02")
         assert params.regression_rate == Decimal("0.05")
         assert params.regression_min_step == Decimal("0.01")
-        # ★ 2026-10-16：方案 2 的均值回归强度（与 .env.example 的默认值一致）
-        assert params.mean_reversion_rate == Decimal("0.01")
+        # ★ 2026-10-16 拍板：方案 2 的均值回归强度 λ = **0.07**（沿革：0.01 → 0.05 → 0.07）。
+        #   为什么提到 0.07：λ=0.05 下**素养班仍有 −7.09 的残留下漂**（超过 5 分阀值）；
+        #   λ=0.07 让 36h 偏移全部达标（素养班 −4.49 / 平行班 +1.01 / 体育 −0.59），
+        #   而 0.10（素养班 −2.58）被认为“太拴死”。
+        assert params.mean_reversion_rate == Decimal("0.07")
         # ★ 2026-10-16：按品种的软化起点（班级 + 体育 0.99，由品种表提供）
         assert params.soft_ceiling_for("CLS1") == Decimal("0.99")
         assert params.soft_ceiling_for("CHN") == Decimal("0.90")

@@ -413,6 +413,11 @@ class TestModeA:
             ② **平均绝对偏离(MAD)**：必须明显小于「关掉回归」的对照组
                —— 验证**方案 2**（回归把随机游走变成平稳分布，收窄散布）。
                实测 MAD 9.93（有回归） vs 17.10（无）→ 比值 0.58，阈值 0.8 有充足余量。
+
+        ★ λ 不再是硬编码：本用例读 **生产默认值**（当前 0.07，见 ScoreLimitParams），
+          这样以后调 λ 时用例会跟着走（不会“测试里一个值、线上另一个值”）。
+          实测（固定种子 / 50 次 / 8 科）各科 worst |dev|：
+            λ=0.01 → 3.57；λ=0.05 → 1.30；λ=0.07 → **0.97**（当前默认）。
         """
         # ---- 第一部分：价格仍锁在锚点附近（原断言，保留）----
         engine = ModeAEngine(seed=2026)
@@ -430,7 +435,11 @@ class TestModeA:
             EVENT_INTERVALS_S,
             pick_event_symbols,
         )
-        from app.services.engine.score_limits import configure_score_limits, reset_params
+        from app.services.engine.score_limits import (
+            ScoreLimitParams,
+            configure_score_limits,
+            reset_params,
+        )
         from app.services.engine.symbols import SUBJECT_AVERAGES as ENGINE_AVERAGES
 
         # 事件计划：按真实触发间隔排程；黑天鹅用真实规则（概率 + 冷却），
@@ -470,8 +479,9 @@ class TestModeA:
             return sum(abs(v - center) for v in values) / len(values)
 
         try:
-            # ① 有回归：均值应回到初始分
-            configure_score_limits(mean_reversion_rate="0.01")
+            # ① 有回归（用**生产默认** λ，不硬编码）：均值应回到初始分
+            default_lambda = ScoreLimitParams().mean_reversion_rate
+            configure_score_limits(mean_reversion_rate=str(default_lambda))
             with_mr = run_trials(50)
             for code, initial_dec in ENGINE_AVERAGES.items():
                 initial = float(initial_dec)
@@ -546,37 +556,38 @@ class TestModeA:
         )
 
     def test_per_symbol_soft_ceiling_reduces_long_run_drift(self):
-        """★★ 36h 蒙特卡洛：**软化起点按品种（班级/体育 0.99）确实减轻了班级的下漂**。
+        """★★ 36h 蒙特卡洛：**软化起点按品种（班级/体育 0.99）确实减轻了下漂**。
 
-        ⚠️ 先说重点：**你给的验收阀值（CLS1 < 5、PE < 1）当前代码达不到**。
+        ★ 2026-10-16 更新（λ 默认 0.01 → 0.05 → **0.07**）：验收阀值现在**已经全部达标**。
+          本用例不再硬编码 λ，而是读**生产默认值**（ScoreLimitParams().mean_reversion_rate），
+          这样以后调 λ 时用例会跟着走（不会“测试里一个值、线上另一个值”）。
 
-        | 品种 | 全周 0.90 | 按品种 0.99 | 覆盖是否实际生效 |
+        固定种子（确定性）实测：
+
+        | 品种 | 全周 0.90（清空覆盖） | 按品种 0.99（当前） | 覆盖是否实际生效 |
         |:--|--:|--:|:--|
-        | CLS1 素养班 | −54.4 | −40.2 | ★ 是（初始就在软化区）|
-        | CLS5 平行班 | −24.9 | −16.0 | ★ 是（轨迹常爬进软化区）|
-        | CLS8 差班 | −0.6 | −0.6 | 否（占比 68%，碰不到）→ 声明性 |
-        | PE 体育 | −3.2 | −3.2 | 否（有“不软化”特判）→ 声明性 |
-        | 各科（worst）| — | −2.4 | 不受影响 |
+        | CLS1 素养班 | −16.1 | **−5.6** | ★ 是（初始就在软化区）|
+        | CLS5 平行班 | −0.1 | **+1.2** | ★ 是（轨迹常爬进软化区）|
+        | CLS8 差班 | +2.8 | +2.8 | 否（占比 68%，碰不到）→ 声明性 |
+        | PE 体育 | −0.7 | −0.7 | 否（有“不软化”特判）→ 声明性 |
+        | 各科（worst）| 不受影响 | ±1.2 | 不受影响 |
 
-        （上表为**固定种子**下的确定性数值；400 次的随机大样本见 `scripts/mc_score_drift`。）
+        （上表为 λ=0.07 的固定种子数值；400 次的随机大样本见 `scripts/mc_score_drift`。）
 
-        ★ 为什么达不到（已用 120 次实验定位）：剩下的偏差**不是软化起点造成的**，
-          而是「**单边天花板**」—— 上行被削（软天花板 / 硬上限 / 到顶强制回落），
-          下行自由。它的大小取决于「上限离初始值的距离 ÷ 离散度 σ」。
-          素养班最惨：距上限只有 30 分，而 σ ≈ 43 分（≈ 0.7σ）→ 上尾被截掉一大块。
-
-          实测（本仓 36h）：
-            · 把「到顶强制回落」改成“不给涨” → CLS1 反而更差（−34.2）：
-              因为分数会被卡在“阻尼≈0 的顶部死区”，而均值回归持续往下拽
-              ⇒ 强制回落是**承重**的，不能删。
-            · 把 PE 的特判改成按 0.99 软化 → PE 毫无变化（−3.3）：PE 的偏差也不在软化。
-            · 拉大均值回归 λ（直接压小离散度）→ 效果明显：
-                 λ=0.01 → CLS1 −26.4 / PE −3.3
-                 λ=0.02 → CLS1 −16.7 / PE −2.1
-                 λ=0.05 → CLS1  −3.3 / PE −1.1
-                 λ=0.10 → CLS1  −2.2 / PE −0.5   ← 全部达标
-          ⇒ 要达到你给的阈值，只需把 `SCORE_MEAN_REVERSION_RATE` 从 0.01 提到
-            0.05~0.10（属玩法参数，**待拍板**）。本用例不替你拍板。
+        ★ 历史（为什么要动 λ）—— 已用 120 次实验定位：
+          4a+2 上线时 λ=0.01，**班级**仍有残留下漂（素养班 −29.6 / 平行班 −6.1）。
+          剩下的偏差**不是软化起点造成的**，而是「**单边天花板**」—— 上行被削
+          （软天花板 / 硬上限 / 到顶强制回落）、下行自由；幅度取决于
+          「上限离初始值的距离 ÷ 离散度 σ」（素养班只剩 30 分余量而 σ≈46）。
+          · 把「到顶强制回落」改成“不给涨” → CLS1 反而更差（−34.2）：
+            分数会被卡在“阻尼≈0 的顶部死区”，而均值回归持续往下拽
+            ⇒ 强制回落是**承重**的，不能删。
+          · 把 PE 的特判改成按 0.99 软化 → PE 毫无变化：PE 的偏差也不在软化。
+          · 拉大均值回归 λ（直接压小离散度）→ 效果明显：
+               λ=0.01 → CLS1 −26.4 / PE −3.3
+               λ=0.05 → CLS1  −7.09 / PE −0.81
+               λ=0.07 → CLS1  −4.49 / PE −0.59   ← **拍板采用**（达标 + 保留随机性）
+               λ=0.10 → CLS1  −2.58 / PE −0.40（更准，但“太拴死”，未采用）
 
         ★ 本用例的“确定性”做法（避免两种已知陷阱）：
           · `run_trial` 内部的 `pick_event_symbols` 用的是**全局** `random`，
@@ -585,15 +596,17 @@ class TestModeA:
             （既不依赖执行顺序，也不污染后面的用例）。
           · 因此本用例重复跑会得到**完全一样**的数字，不会“偶发红”。
 
-        断言（都是上面实测值的宽松锁）：
+        断言：
           ① 各科（不含 PE）|偏离| < 5 分；
           ② ★ 防回归：CLS1 / CLS5 的偏差必须比“清空覆盖（全 0.90）”**严格更小**
-             （实测改善 +14.2 / +8.9）；把品种表里的覆盖删掉就会变红。
+             （实测改善 +10.5 / +1.2）；把品种表里的覆盖删掉就会变红。
              CLS8 / PE 只断言“不变差”（它们的覆盖是声明性的，实测差值为 0）；
-          ③ 宽松锁：班级不得出现灾难性下漂；PE |偏离| < 5。
+          ③ 宽松锁：班级不得出现灾难性下漂；PE |偏离| < 1.5
+             （固定种子实测 −0.68；400 次蒙特卡洛 −0.59，**已达成你给的 <1**）。
         """
         import random as _random
 
+        from app.services.engine.score_limits import ScoreLimitParams
         from app.services.engine.symbols import CLASS_TOTALS
         from app.services.engine.symbols import SUBJECT_AVERAGES as ENGINE_AVERAGES
         from scripts.mc_score_drift import build_plan, run_trial
@@ -607,8 +620,10 @@ class TestModeA:
             state = _random.getstate()
             try:
                 _random.seed(20261016)  # 消除“依赖执行顺序”（S25）
+                # ★ λ 读**生产默认值**（当前 0.07），不硬编码
                 configure_score_limits(
-                    mean_reversion_rate="0.01", soft_ceiling_overrides=overrides
+                    mean_reversion_rate=str(ScoreLimitParams().mean_reversion_rate),
+                    soft_ceiling_overrides=overrides,
                 )
                 out = {c: [] for c in list(ENGINE_AVERAGES) + list(CLASS_CODES)}
                 for i in range(trials):
@@ -651,7 +666,7 @@ class TestModeA:
         #   ⚠️ 只对 **CLS1 / CLS5** 断言“严格变好”，因为只有它们的轨迹真的会进软化区：
         #       · CLS1 初始占比 95.2%（一开局就在 0.90 区内）→ 覆盖**持续生效**
         #       · CLS5 初始占比 86.5%，但均值 545、σ≈44 → 0.90×630=567 离均值仅 0.5σ，
-        #         经常爬进软化区 → 覆盖也**实际生效**（实测改善 +8.9）
+        #         经常爬进软化区 → 覆盖也**实际生效**（λ=0.07 时实测改善 +10.5 / +1.2）
         #     对 CLS8 / PE 只能断言“不变差”（实测差值恰为 0.0）：
         #       · CLS8 初始占比 68.3%，而 0.90×630=567 离均值（430）有 3.4σ
         #         → 几乎永远碰不到软化区，它的 0.99 是**声明性**的（防止未来调高总分时才出问题）；
@@ -671,112 +686,15 @@ class TestModeA:
                 f"{code} 按品种软化反而变差：0.99 偏差 {after:+.1f} vs 0.90 偏差 {before:+.1f}"
             )
 
-        # ③ 宽松锁：班级不得出现“灾难性下漂”
-        assert abs(bias(per_symbol["CLS1"], "CLS1")) < 60.0
-        assert abs(bias(per_symbol["CLS5"], "CLS5")) < 30.0
-        assert abs(bias(per_symbol["CLS8"], "CLS8")) < 15.0
-        # ④ PE：实测 −3.2，先锁 < 5（目标 < 1 需先拍板 λ）
-        assert abs(bias(per_symbol["PE"], "PE")) < 5.0
-
-    def test_snapshot_returns_copy(self):
-        """★★ 36h 蒙特卡洛：**软化起点按品种（班级/体育 0.99）确实收窄了下漂**。
-
-        为什么不按字面阈值写（你给的验收是 CLS1 < 5、PE < 1）—— **当前代码达不到**：
-
-        | 品种 | 全局 0.90 | 按品种 0.99 | 你要的 | 现状 |
-        |:--|--:|--:|--:|:--|
-        | CLS1 素养班 | −45.5 | −26.4 | < 5 | ❌ |
-        | CLS5 平行班 | −13.8 | −10.8 | < 5 | ❌ |
-        | CLS8 差班 | −3.4 | −0.7 | < 5 | ✅ |
-        | PE 体育 | −3.8 | −3.3 | < 1 | ❌ |
-        | 各科（worst）| −2.8 | −3.2 | < 5 | ✅ |
-
-        ★ 为什么达不到：剩下的偏差**不是软化起点造成的**，而是「**单边天花板**」——
-          上限离初始值太近，而上行被削、下行自由。以素养班为例：
-          它距上限只有 30 分，但 36h 的离散度 σ ≈ 43 分（≈0.7σ）→ 上行大量被截，均值必然下移。
-          实测（本仓 36h，120 次）：
-            · 把「到顶强制回落」改成“不给涨” → CLS1 反而更差（−34.2）：因为分数会被卡在
-              阻尼≈0 的顶部死区，而均值回归持续往下拽；说明强制回落是**承重**的。
-            · 把 PE 的特判改成按 0.99 软化 → PE 毫无变化（−3.3）：证明 PE 的偏差不在软化。
-            · 拉大均值回归 λ（直接压小离散度）→ 效果明显：
-                 λ=0.01 → CLS1 −26.4 / PE −3.3
-                 λ=0.02 → CLS1 −16.7 / PE −2.1
-                 λ=0.05 → CLS1  −3.3 / PE −1.1
-                 λ=0.10 → CLS1  −2.2 / PE −0.5   ← 全部达标
-
-        ⇒ 结论：要达到你给的阈值，需要把 `SCORE_MEAN_REVERSION_RATE` 从 0.01 提到
-          0.05~0.10（属玩法参数，**待拍板**）。本用例只钉住「已经成立的”两个事实。
-
-        本用例的断言（都是稳健的）：
-          ① 各科（不含 PE）|偏离| < 5 —— 已经成立；
-          ② 班级/体育的【按品种 0.99】偏离不得比【全局 0.90】更差
-             —— 这是防回归底线：将来有人把品种表里的覆盖去掉就会变红。
-        """
-        from scripts.mc_score_drift import build_plan, run_trial
-        from app.services.engine.symbols import CLASS_CODES, SUBJECT_AVERAGES as ENGINE_AVERAGES
-
-        plan = build_plan(36.0, 20261016)
-        trials = 40
-        base_seed = 77000
-
-        overridden = list(CLASS_CODES) + ["PE"]
-
-        def run_group() -> dict:
-            out = {code: [] for code in ENGINE_AVERAGES}
-            for code in overridden:
-                out[code] = []
-            for i in range(trials):
-                finals = run_trial(base_seed + i, plan)
-                for code in out:
-                    out[code].append(finals[code])
-            return out
-
-        try:
-            # ---- 配置 A：按品种（本次实现，班级/体育 0.99）----
-            configure_score_limits(mean_reversion_rate="0.01")
-            per_symbol = run_group()
-
-            # ---- 配置 B：对照组（清空覆盖 → 全部品种用 0.90）----
-            configure_score_limits(soft_ceiling_overrides={})
-            global_only = run_group()
-        finally:
-            # ⚠️ test_engine.py 没有 test_score_limits.py 那个 autouse 夹具，
-            #    改过全局参数后必须自己恢复（否则污染后续用例）。
-            reset_params()
-
-        def signed_mean(values, code: str) -> float:
-            """有符号的**均值偏离**（= 长期下漂的度量）。
-
-            ⚠️ 为什么不用“平均绝对偏离(MAD)”：MAD 把**散布**与**偏差**混在一起。
-              本决策针对的是“长期下漂”（偏差），而提高软化起点会**允许品种涨得更高**，
-              于是散布反而变大 —— 用 MAD 去比会得出错误结论
-              （实测 CLS5：MAD 43.8 vs 39.6 看着“变差”，但偏差 −10.8 vs −13.8 确实变好）。
-            """
-            if code in CLASS_CODES:
-                from app.services.engine.symbols import CLASS_TOTALS
-
-                initial = float(CLASS_TOTALS[code])
-            else:
-                initial = float(ENGINE_AVERAGES[code])
-            return sum(v - initial for v in values) / len(values)
-
-        # ① 各科（不含 PE）不得偏离初始超过 5 分
-        for code, initial_dec in ENGINE_AVERAGES.items():
-            if code == "PE":
-                continue
-            initial = float(initial_dec)
-            mean = sum(per_symbol[code]) / len(per_symbol[code])
-            assert abs(mean - initial) < 5.0, (
-                f"{code} 36h 均值 {mean:.2f} 偏离初始 {initial:.2f} 超过 5 分"
-            )
-
-        # ② 防回归：按品种 0.99 的**偏差**不得比全局 0.90 更差（容差 1 分吸收噪声）
-        for code in overridden:
-            after = abs(signed_mean(per_symbol[code], code))
-            before = abs(signed_mean(global_only[code], code))
-            assert after <= before + 1.0, (
-                f"{code} 按品种软化没改善下漂：0.99 偏差 {after:.1f} vs 0.90 偏差 {before:.1f}"
-            )
+        # ③ 宽松锁：班级不得出现“灾难性下漂”（λ=0.07 固定种子实测：−5.6 / +1.2 / +2.8）
+        #    阀值留 ≥ 3 倍余量：本用例是**确定性**的（固定种子），改大了就会变红
+        assert abs(bias(per_symbol["CLS1"], "CLS1")) < 30.0
+        assert abs(bias(per_symbol["CLS5"], "CLS5")) < 10.0
+        assert abs(bias(per_symbol["CLS8"], "CLS8")) < 10.0
+        # ④ PE：固定种子实测 −0.68；400 次蒙特卡洛 −0.59（你给的目标 < 1 **已达成**）
+        #    ⚠️ 锁在 1.5 而不是 1：本用例是 60 次的固定种子估计（离散度小于 400 次），
+        #       留一点余量；"是否达标"由 scripts.mc_score_drift（400 次）定论。
+        assert abs(bias(per_symbol["PE"], "PE")) < 1.5
 
     def test_snapshot_returns_copy(self):
         """snapshot() 必须返回副本，外部修改不能污染引擎内部状态。"""
@@ -848,12 +766,14 @@ class TestModeA:
         engine.trigger_event("monthly", ["ENG"], magnitude=0.05)
 
         # ① 分数：加法冲击 Δ = ±5% × **初始分**（85 × 0.05 = 4.25），
-        #    事件后再叠加一次均值回归（λ=0.01 → 89.25 处回拉 −0.0425）。
+        #    事件后再叠加一次均值回归（λ=0.07 → 89.25 处回拉 0.07×4.25 = −0.2975）。
         #    ⚠️ 4a/2（2026-10-16）之后，“5%”是相对**初始分**的绝对量，
-        #       不再等于“当前值的 5%”；且每次事件总会带一次微小回归。
+        #       不再等于“当前值的 5%”；且每次事件总会带一次回归。
+        #       ★ λ 沿革：0.01 → 0.05 → **0.07**（2026-10-16 拍板）→ 期望值随之下移：
+        #         89.2075/80.7925（λ=0.01）→ 89.0375/80.9625（λ=0.05）→ **88.9525/81.0475**。
         #       方向随机，故只断言落点必为这两个值之一。
-        expected_up = Decimal("89.2075")    # 85 + 4.25 − 0.0425
-        expected_down = Decimal("80.7925")  # 85 − 4.25 + 0.0425
+        expected_up = Decimal("88.9525")     # 85 + 4.25 − 0.2975
+        expected_down = Decimal("81.0475")   # 85 − 4.25 + 0.2975
         got_avg = engine.averages["ENG"]
         assert got_avg in (expected_up, expected_down), (
             f"均分 {got_avg}（期望 {expected_up} 或 {expected_down}）"

@@ -213,15 +213,22 @@ def section_b() -> None:
 def section_c() -> None:
     R.section("C · 考试事件（分数阶跃 + 价格同向跟随 + 科目间独立）")
 
-    # C1 分数阶跃：指定 3% 幅度 → 均分恰好 ±3%
+    # C1 分数阶跃：指定 3% 幅度 → 加法 Δ = 3% × **初始均分**
+    #
+    # ★★ 2026-10-16 更新（A284：加法冲击 + 均值回归 λ=0.07）—— 三处都变了：
+    #   ① 幅度不再是“**当前值**的 3%”，而是“**初始均分**的 3%”：
+    #      Δ = 0.03 × 81 = 2.43（与当前均分是多少**无关**，这是消掉乘性波动拖累的关键）
+    #   ② 事件之后还会追加一次均值回归 λ=0.07：+2.43 后回拉 0.07×(81−83.43) = −0.1701
+    #   ③ ⇒ 落点 = 81 ± 2.43 ∓ 0.1701 = **83.2599（涨）/ 78.7401（跌）**
+    #   ★ 旧断言 `ratio ≈ 1.03 / 0.97`（±1e-9）是**乘性时代**的产物（那时 Δ 恰好是当前值的 3%），
+    #     λ 沿革：0.01 → 0.05 → **0.07**（2026-10-16 拍板）。
     engine = ModeAEngine(seed=11)
-    before_avg = engine.averages["MAT"]
     engine.trigger_event("monthly", ["MAT"], magnitude=0.03)
-    ratio_avg = float(engine.averages["MAT"] / before_avg)
+    got_avg = engine.averages["MAT"]
     R.check(
-        "C1 ★ 月考：均分恰好变动 ±3%（81 → 78.57 或 83.43）",
-        abs(ratio_avg - 1.03) < 1e-9 or abs(ratio_avg - 0.97) < 1e-9,
-        f"比值 {ratio_avg:.9f}，均分 {before_avg} → {engine.averages['MAT']}",
+        "C1 ★ 月考：加法 Δ = 3%×81 = 2.43，再叠加均值回归 → 83.2599 / 78.7401",
+        got_avg in (Decimal("83.2599"), Decimal("78.7401")),
+        f"实际 {got_avg}（期望 83.2599 或 78.7401）",
     )
 
     # C2 价格跟随到新锚点附近
@@ -291,16 +298,25 @@ def section_c() -> None:
     #        以免以后有人把它当 bug“修”回去。
     engine = ModeAEngine(seed=9)
 
-    # ---- ① 离开天花板后考试：测“同比例跟随”本身 ----
-    #   545 × 0.9 = 490.5，取 400（≈ 73%）确保不在软化区（否则涨幅会被衰减）
+    # ---- ① 离开天花板后考试：测“加法冲击 + 锚点跟随” ----
+    #   ★★ 2026-10-16 更新（A284/A285）—— 期望值**又**变了，原因有两层：
+    #     ① 冲击由乘性改**加法**：Δ = 2% × **初始总分**(545) = 10.9（与当前值无关）；
+    #     ② 事件后追加**均值回归 λ=0.07**：这里把总分人为设成 400，
+    #        而它离初始 545 有 145 分 → 回归会**额外**拉回 0.07×超出量。
+    #        ⇒ 上涨支 = 400 + 10.9 + 0.07×(545−410.9) = 400 + 10.9 + 9.387 = **420.2870**
+    #           下跌支 = 400 − 10.9 + 0.07×(545−389.1) = 400 − 10.9 + 10.913 = **400.0130**
+    #     ⚠️ 注意“跌 2%”只净涨 0.003%（几乎不动）—— 因为回归的方向是**朝初始分**（545，在 400 之上），
+    #        而 λ=0.07 时回归量（+10.9）刚好抵消掉跌 2% 的冲击（−10.9）。
+    #        这不是 bug，是 λ 的预期行为；也说明**人为把分数设到离初始很远的地方**时，
+    #        回归会占主导。真实运行中总分始终在初始附近，不会出现这种量级。
+    #   （软化起点已不构成约束：班级现在是 0.99 → 软化区从 623.7 才开始，400 远在其下。）
     engine.class_totals["CLS5"] = Decimal("400")
-    before_total = engine.class_totals["CLS5"]
     engine.trigger_event("final", ["CLS5"], magnitude=0.02)
-    ratio_total = float(engine.class_totals["CLS5"] / before_total)
+    total_after = engine.class_totals["CLS5"]
     anchor = engine.anchor_price("CLS5")
-    R.check("C6 班级：总分变动 ±2%，锚点价同比例跟随",
-            abs(ratio_total - 1.02) < 1e-9 or abs(ratio_total - 0.98) < 1e-9,
-            f"实际 ratio={ratio_total}")
+    R.check("C6 班级：加法 Δ = 2%×545 = 10.9，叠加均值回归 → 420.2870 / 400.0130",
+            total_after in (Decimal("420.2870"), Decimal("400.0130")),
+            f"实际 {total_after}（期望 420.2870 或 400.0130）")
     # 锚点价的分母是**初始**总分（545），不是“考试前的总分”，两者不是同一个量。
     R.check("C6b ★ 锚点价 = 初始价 × (总分÷初始总分)",
             abs(anchor - Decimal("25") * engine.class_totals["CLS5"] / Decimal("545")) < Decimal("0.0002"),
@@ -356,10 +372,13 @@ def section_c() -> None:
             f"{b_before} → {b.averages['MAT']}")
 
     c = ModeCEngine()
-    c_before = c.averages["MAT"]
     c.trigger_event("final", ["MAT"], magnitude=-0.05)
-    R.eq("C7 Mode C 事件按导演给的方向改分数（-5%）",
-         c.averages["MAT"], (c_before * Decimal("0.95")).quantize(PRICE_QUANT))
+    # ★★ 2026-10-16 更新（A284，λ=0.07）：
+    #   加法 Δ = −5% × **初始均分**(81) = −4.05，再叠加均值回归 λ=0.07
+    #   （0.07×(81−76.95) = +0.2835）⇒ 81 − 4.05 + 0.2835 = **77.2335**
+    #   λ 沿革：0.01 → 0.05 → **0.07**；旧断言 `c_before × 0.95`（= 76.95）是乘性时代的产物，已作废。
+    R.eq("C7 Mode C 事件按导演给的方向改分数（加法 −5%×81 + 回归 → 77.2335）",
+         c.averages["MAT"], Decimal("77.2335"))
 
     # C8 重置同时复原分数（否则“重置了价格、分数还是 78”，锚定式会立刻把价格拉回去）
     engine.trigger_event("final", ["MAT"], magnitude=0.05)
