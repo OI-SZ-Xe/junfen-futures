@@ -322,7 +322,112 @@ def _t_news_reverse_win(trig: Mapping[str, Any]) -> str:
     return "根据新闻反向交易后盈利时解锁"
 
 
-#: type → 文案生成器。**必须与 `ACHIEVEMENT_TRIGGER_TYPES`（34 个）完全一致**。
+# ---------------------------------------------------------------------------
+# AI 量化（2026-10-18，A303）
+#
+# ★ 文案原则（与现有 34 条一致）：**只说玩家看得懂的操作/现象，不报内部字段名**。
+#   “累计 AI 消耗”这种词在 UI 上叫“算力”，所以文案里用“算力”。
+# ★ 不剧透数值的原则只适用于**隐藏成就**：隐藏成就未解锁时
+#   condition_text 会被 API 层置为 None（前端显示「???」），
+#   所以这里写的具体数字不会提前泄露。而非隐藏成就需要让玩家知道怎么拿。
+# ---------------------------------------------------------------------------
+def _t_strategy_ai_cost_vs_pnl(trig: Mapping[str, Any]) -> str:
+    """账单类：#1/#2/#3，按 mode 分别给文案。"""
+    mode = str(trig.get("mode") or "negative")
+    cost_text = _plain(trig.get("min_cost"))
+    if mode == "cost_over_pnl":
+        return f"单个策略消耗算力超过 {cost_text} 点且算力花得比赚得多时解锁"
+    if mode == "small_loss":
+        # ★ “不赔不赚”比“|盈亏| < 100”好懂：玩家不需要知道内部是绝对值口径
+        return (
+            f"单个策略消耗算力超过 {cost_text} 点、但累计盈亏几乎为 0（不赔不赚）时解锁"
+        )
+    return f"单个策略消耗算力超过 {cost_text} 点且累计亏损时解锁"
+
+
+def _t_strategy_status(trig: Mapping[str, Any]) -> str:
+    """状态类：#4/#7/#9，按 status 与可选阀值拼文案。"""
+    status = str(trig.get("status") or "")
+
+    # 基础动作描述
+    if status == "liquidated":
+        base = "策略仓爆仓时"
+    elif status == "insufficient_funds":
+        base = "策略因算力不足而停工"
+    elif status == "stopped":
+        base = "停止策略时"
+    elif status == "paused":
+        base = "暂停策略时"
+    else:
+        base = "策略状态变化时"
+
+    # 附加条件（按触发里的实际参数决定写哪几句）
+    extra: list[str] = []
+    if "max_pool" in trig:
+        extra.append(f"此时池子余额不足 {_plain(trig['max_pool'])} 点")
+    if "min_balance" in trig:
+        extra.append(f"且主账户余额不低于 {_money(trig['min_balance'])}")
+
+    if extra:
+        # ★ 用“，”而不是“且”拼接：两个附加条件若都存在，两句“且”会很难读
+        return base + "，" + "，".join(extra) + "时解锁"
+    return base + "解锁"
+
+
+def _t_strategy_running_hours(trig: Mapping[str, Any]) -> str:
+    """#5 全自动睡后收入：连续运行 ≥ hours。"""
+    # ★ trigger 里存的是小时，而 _duration 吃的是秒 —— 先换算再让它选单位。
+    #   （直接写 hours + "小时" 会得到“24 小时”这种硬拼接，
+    #    将来若有人配 hours: 0.5 就会变成“0.5 小时”，而 _duration 会给“30 分钟”。）
+    hours = _dec(trig.get("hours", 24))
+    return f"单个策略连续运行超过 {_duration(hours * 3600 if hours is not None else None)}时解锁"
+
+
+def _t_strategy_all_tiers(trig: Mapping[str, Any]) -> str:
+    """#8 全栈韭菜：指定引擎都跑过 ≥ min_seconds。"""
+    tiers = trig.get("tiers") or []
+    if isinstance(tiers, (list, tuple, set, frozenset)) and tiers:
+        tier_text = "、".join(str(t) for t in tiers)
+    else:
+        tier_text = "全部"
+    return (
+        f"{tier_text} 引擎都创建过策略且各自运行超过 "
+        f"{_duration(trig.get('min_seconds', 60))}时解锁"
+    )
+
+
+def _t_strategy_deposit_large(trig: Mapping[str, Any]) -> str:
+    """#6 火力不足恐惧症：单次入金 ≥ min_amount。"""
+    return f"单次给策略池入金超过 {_money(trig.get('min_amount'))}点时解锁"
+
+
+def _t_strategy_profit_after_ruin(trig: Mapping[str, Any]) -> str:
+    """#10 肉身布吉，赛博深圳。"""
+    outcomes = trig.get("outcomes") or ["buji", "rooftop"]
+    labels = {
+        "buji": "离开鹏城实验（布吉）",
+        "rooftop": "上天台",
+        "stay": "留在深圳实验",
+    }
+    if isinstance(outcomes, (list, tuple, set, frozenset)) and outcomes:
+        outcome_text = "或".join(labels.get(str(o), str(o)) for o in outcomes)
+    else:
+        outcome_text = "离开鹏城实验或上天台"
+    return f"主账户{outcome_text}时，仍有策略在运行且盈利解锁"
+
+
+def _t_strategy_hedge_both_losing(trig: Mapping[str, Any]) -> str:
+    """#11 顶级对冲。"""
+    return "手动仓与策略仓方向相反、且两边同时亏损时解锁"
+
+
+def _t_strategy_pause_before_black_swan(trig: Mapping[str, Any]) -> str:
+    """#12 我早有预料。"""
+    seconds = trig.get("seconds", 60)
+    return f"黑天鹅事件触发前 {_duration(seconds)}内手动暂停策略时解锁"
+
+
+#: type → 文案生成器。**必须与 `ACHIEVEMENT_TRIGGER_TYPES`（42 个）完全一致**。
 _DESCRIBERS: Dict[str, Callable[[Mapping[str, Any]], str]] = {
     "liquidation": _t_liquidation,
     "rooftop": _t_rooftop,
@@ -358,6 +463,16 @@ _DESCRIBERS: Dict[str, Callable[[Mapping[str, Any]], str]] = {
     "trade_2_5am": _t_trade_2_5am,
     "news_loss": _t_news_loss,
     "news_reverse_win": _t_news_reverse_win,
+
+    # ---- AI 量化（2026-10-18，A303）----
+    "strategy_ai_cost_vs_pnl": _t_strategy_ai_cost_vs_pnl,
+    "strategy_status": _t_strategy_status,
+    "strategy_running_hours": _t_strategy_running_hours,
+    "strategy_all_tiers": _t_strategy_all_tiers,
+    "strategy_deposit_large": _t_strategy_deposit_large,
+    "strategy_profit_after_ruin": _t_strategy_profit_after_ruin,
+    "strategy_hedge_both_losing": _t_strategy_hedge_both_losing,
+    "strategy_pause_before_black_swan": _t_strategy_pause_before_black_swan,
 }
 
 # ---------------------------------------------------------------------------

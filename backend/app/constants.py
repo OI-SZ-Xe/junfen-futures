@@ -4,7 +4,8 @@
 # 为什么需要这个文件
 # ------------------------------------------------------------------
 #   achievements 表是**配置表**：它不参与业务计算，只是「成就定义」的落库副本。
-#   数据源是设计文档 5.3.2 的 `INSERT INTO achievements ...`（共 42 条），
+#   数据源是设计文档 5.3.2 的 `INSERT INTO achievements ...`（原 42 条），
+#   另有 2026-10-18 A303 新增的 12 条 AI 量化成就（共 54 条）。
 #   以及文字版 10.1~10.9 的分类说明。
 #
 #   把这些定义放在 app/constants.py（而不是塞进 seed_data.py）的理由：
@@ -21,7 +22,9 @@
 #   seed_data.py 也就无需灌品种（这一点已与需求方确认）。
 #
 # 【trigger 的 type 取值】
-#   共 34 个（见 models/achievement.py 注释里的清单与下方 ACHIEVEMENT_TRIGGER_TYPES）。
+#   共 42 个 = 原 34 个（设计文档 5.3.2）+ 8 个 AI 量化 type（A303）。
+#   ⚠️ 清单见 models/achievement.py 的注释；**真源**是下方 ACHIEVEMENT_TRIGGER_TYPES，
+#      导入期会与判定实现 / 事件映射 / 条件文案三张表做一致性自检。
 #   不加数据库枚举：成就定义会持续扩充，做成 ENUM 后每加一个成就都要写迁移。
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ __all__ = [
     "ACHIEVEMENT_BY_CODE",
     "ACHIEVEMENT_CODES",
     "ACHIEVEMENT_TRIGGER_TYPES",
+    "EXPECTED_ACHIEVEMENT_COUNT",
+    "HIDDEN_ACHIEVEMENT_CODES",
     "HIDDEN_ACHIEVEMENT_COUNT",
     "SEED_VERSION",
     "SUPER_DIRECTOR_DISPLAY_NAME",
@@ -64,6 +69,10 @@ class AchievementCategory:
     LOAN: Final[str] = "loan"                     # 贷款系列
     HIDDEN: Final[str] = "hidden"                 # 隐藏成就（按文档分类）
     EASTER_EGG: Final[str] = "easter_egg"         # 拍摄彩蛋成就
+    #: AI 量化系列（2026-10-18，A303）。第 9 类 —— 已有的 8 类都是按
+    #: 「玩家与行情/贷款的关系」分的，而这一批全部关于「玩家与 AI 的关系」，
+    #: 塞进任何一个旧类别都会让那个类别的语义变得不准确。
+    AI_QUANT: Final[str] = "ai_quant"
 
     LABELS: Final[Dict[str, str]] = {
         ROOKIE: "新手村系列",
@@ -74,6 +83,7 @@ class AchievementCategory:
         LOAN: "贷款系列",
         HIDDEN: "隐藏成就",
         EASTER_EGG: "拍摄彩蛋成就",
+        AI_QUANT: "赛博量化系列",
     }
 
     ALL: Final[Tuple[str, ...]] = (
@@ -85,6 +95,7 @@ class AchievementCategory:
         LOAN,
         HIDDEN,
         EASTER_EGG,
+        AI_QUANT,
     )
 
 
@@ -112,7 +123,8 @@ class AchievementSpec:
 
 
 # ---------------------------------------------------------------------------
-# 42 条成就（严格照抄设计文档 5.3.2 的 INSERT 顺序与文案）
+# 原设计文档 5.3.2 的 42 条成就（严格照搬 INSERT 顺序与文案）
+# ⚠️ 当前总数已不是 42：另有下方 A303 新增的 12 条 → 真源是 EXPECTED_ACHIEVEMENT_COUNT。
 #
 # ⚠️ 一处文档内部不一致，这里以**设计文档 5.3.2 的 SQL** 为准（它是数据定义）：
 #    文字版 10.8 把 8 条列为「隐藏成就」，但 5.3.2 的 SQL 里它们的 hidden = FALSE；
@@ -430,6 +442,121 @@ ACHIEVEMENTS: Final[Tuple[AchievementSpec, ...]] = (
         category=AchievementCategory.EASTER_EGG,
         hidden=True,
     ),
+
+    # ---------------- 赛博量化系列（12 条，2026-10-18，A303）----------------
+    #
+    # ⚠️ 这一批的文案是我写的（需求只给了成就名与触发条件，没给描述文案）。
+    #    风格对齐已有成就：一两句、带戏谑、**不剧透具体数值**
+    #    （数值条件由 achievement_condition.py 统一翻译成 condition_text 下发）。
+    #
+    # ⚠️ 分类归属：按拍板，只有「人工智障」与「赛博久留美」进 buji_rooftop
+    #    （它们是“主账户结局”叙事的一部分），其余 10 条进新类 ai_quant。
+    #    ★ 注意：隐藏成就的 category 也是 ai_quant 而不是 hidden ——
+    #      category 仅用于**后端分组统计**（不入库、不下发前端，见类 docstring），
+    #      而 hidden 是**独立的过滤开关**，两者互不影响。
+
+    # ---- 账单类（看 AI 到底帮你赚了还是亏了）----
+    AchievementSpec(
+        code="cyber_worker",
+        name="赛博包身工",
+        description="AI 烧掉了一万多点算力，还倒欠一笔。你不是在炒股，你是在给它发工资。",
+        # 单策略口径：cost > 10000 且 pnl < 0
+        trigger={"type": "strategy_ai_cost_vs_pnl", "mode": "negative", "min_cost": 10000},
+        category=AchievementCategory.AI_QUANT,
+        hidden=True,
+    ),
+    AchievementSpec(
+        code="reverse_money_printer",
+        name="反向印钞机",
+        description="算力花得比赚得多。它在认真地、稳定地、持续地帮你亏钱。",
+        # 单策略口径：cost > pnl 且 cost > 5000
+        trigger={"type": "strategy_ai_cost_vs_pnl", "mode": "cost_over_pnl", "min_cost": 5000},
+        category=AchievementCategory.AI_QUANT,
+    ),
+    AchievementSpec(
+        code="cyber_traitor",
+        name="赛博叛徒",
+        description="花钱请 AI 炒股，它一分没亏也没赚 —— 只是把你的钱原样递回来，还顺走了五千点算力。",
+        # 单策略口径：|pnl| < 100 且 cost > 5000（拍板 Q3：绝对值）
+        trigger={
+            "type": "strategy_ai_cost_vs_pnl",
+            "mode": "small_loss",
+            "min_cost": 5000,
+            "max_abs_pnl": 100,
+        },
+        category=AchievementCategory.AI_QUANT,
+        hidden=True,
+    ),
+
+    # ---- 状态 / 风控类 ----
+    AchievementSpec(
+        code="artificial_idiot",
+        name="人工智障",
+        description="策略仓爆了。它一路扛单扛到保证金见底，全程没有一次回头。",
+        trigger={"type": "strategy_status", "status": "liquidated"},
+        category=AchievementCategory.BUJI_ROOFTOP,
+    ),
+    AchievementSpec(
+        code="passive_income",
+        name="全自动睡后收入",
+        description="让 AI 连轴转了 24 小时。你是不是也希望自己也能这么努力。",
+        trigger={"type": "strategy_running_hours", "hours": 24},
+        category=AchievementCategory.AI_QUANT,
+    ),
+    AchievementSpec(
+        code="firepower_anxiety",
+        name="火力不足恐惧症",
+        description="单次给策略池灌了一百万点。它烧的是算力，你烧的是安全感。",
+        trigger={"type": "strategy_deposit_large", "min_amount": 1000000},
+        category=AchievementCategory.AI_QUANT,
+    ),
+    AchievementSpec(
+        code="cyber_pawn",
+        name="赛博卒子",
+        description="池子只剩不到一百点，AI 被迫停工。它连最后一顿饭都没吃上。",
+        trigger={"type": "strategy_status", "status": "insufficient_funds", "max_pool": 100},
+        category=AchievementCategory.AI_QUANT,
+    ),
+    AchievementSpec(
+        code="full_stack_leek",
+        name="全栈韭菜",
+        description="T1、T2、T3 三种引擎你都试过了，每种都真切地跑过一遍。韭菜的自我修养：先把工具全买齐。",
+        trigger={"type": "strategy_all_tiers", "tiers": ["T1", "T2", "T3"], "min_seconds": 60},
+        category=AchievementCategory.AI_QUANT,
+    ),
+
+    # ---- 剧情彩蛋类 ----
+    AchievementSpec(
+        code="cyber_kurumi",
+        name="赛博久留美",
+        description="主账户还有十万以上，你的策略却在里面爆了仓。人没事，AI 先走一步。",
+        trigger={"type": "strategy_status", "status": "liquidated", "min_balance": 100000},
+        category=AchievementCategory.BUJI_ROOFTOP,
+    ),
+    AchievementSpec(
+        code="flesh_buji_cyber_shenzhen",
+        name="肉身布吉，赛博深圳",
+        description="人已经离开鹏城实验了，AI 还在里面替你赚钱 —— 而且真的在赚。这就是赛博分身。",
+        trigger={"type": "strategy_profit_after_ruin", "outcomes": ["buji", "rooftop"]},
+        category=AchievementCategory.AI_QUANT,
+        hidden=True,
+    ),
+    AchievementSpec(
+        code="top_hedge",
+        name="顶级对冲",
+        description="手动单和策略仓方向相反，两边同时亏。你不是在对冲，你是在双向下注。",
+        trigger={"type": "strategy_hedge_both_losing"},
+        category=AchievementCategory.AI_QUANT,
+        hidden=True,
+    ),
+    AchievementSpec(
+        code="foreseen",
+        name="我早有预料",
+        description="黑天鹅落地前 60 秒，你把策略按停了。你知道点什么。",
+        trigger={"type": "strategy_pause_before_black_swan", "seconds": 60},
+        category=AchievementCategory.AI_QUANT,
+        hidden=True,
+    ),
 )
 
 
@@ -447,9 +574,15 @@ ACHIEVEMENT_CODES: Final[frozenset[str]] = frozenset(ACHIEVEMENT_BY_CODE)
 #: 需要隐藏的成就数量（未解锁前不在列表展示）
 HIDDEN_ACHIEVEMENT_COUNT: Final[int] = sum(1 for spec in ACHIEVEMENTS if spec.hidden)
 
-#: trigger.type 的全部合法取值（34 个）。
+#: trigger.type 的全部合法取值（原 34 + A303 新增 8 = 42 个）。
+#: ⚠️ 数量不要写进断言：一律用 `len(ACHIEVEMENT_TRIGGER_TYPES)` 派生（S33）。
 #: 来源：models/achievement.py 注释里的清单；成就模块做触发判定时用它做白名单校验，
 #: 避免出现「库里配了一个代码里不认识的 type，玩家永远解锁不了」这种静默故障。
+#:
+#: ⚠️ 这个集合必须与下列三处**一一对应**（导入期会自检，不同步直接报错）：
+#:   · services/achievement.py 的 TRIGGER_HANDLERS（判定实现）
+#:   · services/achievement.py 的 TRIGGER_EVENTS  （事件映射）
+#:   · services/achievement_condition.py 的 _DESCRIBERS（中文条件文案）
 ACHIEVEMENT_TRIGGER_TYPES: Final[frozenset[str]] = frozenset(
     {
         "liquidation",
@@ -486,12 +619,79 @@ ACHIEVEMENT_TRIGGER_TYPES: Final[frozenset[str]] = frozenset(
         "insert_liquidation",
         "news_loss",
         "news_reverse_win",
+
+        # ---- 赛博量化系列（2026-10-18，A303）----
+        #
+        # ★ 为什么 12 个成就只加了 8 个 type（而不是 12 个）：
+        #   三组成就本质是**同一个谓词的不同阀值**，拆开写会变成
+        #   8 份复制粘贴的 handler，且以后改一处忘了另两处就是 S8。
+        #     ① #1/#2/#3 → 全是 (cumulative_ai_cost, cumulative_pnl) 的函数
+        #     ② #4/#7/#9 → 全是 (status, 可选 pool / balance) 的函数
+        #   剩下的 6 个各自独立（时长 / 三引擎 / 入金 / 主账户结局 / 反向单 / 黑天鹅）。
+        "strategy_ai_cost_vs_pnl",          # ① 账单类：#1 赛博包身工 / #2 反向印钞机 / #3 赛博叛徒
+        "strategy_status",                  # ② 状态类：#4 人工智障 / #7 赛博卒子 / #9 赛博久留美
+        "strategy_running_hours",           # #5 全自动睡后收入
+        "strategy_all_tiers",               # #8 全栈韭菜
+        "strategy_deposit_large",           # #6 火力不足恐惧症
+        "strategy_profit_after_ruin",       # #10 肉身布吉，赛博深圳
+        "strategy_hedge_both_losing",       # #11 顶级对冲
+        "strategy_pause_before_black_swan", # #12 我早有预料
+    }
+)
+
+# ---------------------------------------------------------------------------
+# 成就总数的**单一真源**（2026-10-18，A303）
+# ---------------------------------------------------------------------------
+# ★★ 为什么必须有这个常量（而不是让测试各自写 `== 54`）：
+#   加这 12 条之前，「42」这个数字在代码与测试里被硬编码了 **30 处**
+#   （test_seed_data.py 22 处、test_achievement.py 3 处、
+#     verify_achievement_condition.py 4 处、以及 constants 自身）。
+#   每加一批成就就要改 30 个地方，而且**总有几个会漏** —— 漏掉的那处一旦
+#   是断言，测试就变成“过期但绿的”；一旦是循环上限，新成就就静默漏测。
+#   这就是 docs/09 S33 说的：「不需要想、只是跟着改」的数字，必须派生。
+#
+# ★ 为什么这个数字本身不能“自动算出来”：
+#   它代表“设计上应该有多少条”，是一份**独立的第二意见**。
+#   若写成 `len(ACHIEVEMENTS)`，就变成 A == A 的恒等式，永远绿、等于没测。
+#   ⇒ 所以这里保留一处人工数字，其余全部引用它。
+#   新增成就时：只改这一个数字 + 下面加一条 spec。
+EXPECTED_ACHIEVEMENT_COUNT: Final[int] = 54
+
+# ---------------------------------------------------------------------------
+# 隐藏成就的**代号清单**（而不是只存一个数量）
+# ---------------------------------------------------------------------------
+# ★ 为什么从「数量 == 5」改成「清单」：
+#   数量只能告诉你“多了/少了 1 条”，但**说不出是哪一条**。而隐藏成就是
+#   最容易出错的一类（改 hidden 标记就静默改变游戏浓度，不报错）。
+#   存清单后，报错能直接指向具体代号。
+#   ★ 这也是 S33 的正确用法：清单需要**想**（“这条该不该隐藏？”）
+#     → 硬编码；数量只需要跟着变 → 派生（= len(清单)）。
+HIDDEN_ACHIEVEMENT_CODES: Final[frozenset[str]] = frozenset(
+    {
+        # 原拍摄彩蛋成就（10.9）5 条
+        "director_son",
+        "director_abandoned",
+        "insert_victim",
+        "news_victim",
+        "reverse_news",
+        # 赛博量化系列（A303）5 条
+        "cyber_worker",
+        "cyber_traitor",
+        "flesh_buji_cyber_shenzhen",
+        "top_hedge",
+        "foreseen",
     }
 )
 
 #: 种子数据版本。改动 ACHIEVEMENTS 后应递增，
 #: 便于排查「线上库里的成就定义是哪个版本的种子灌进去的」。
-SEED_VERSION: Final[str] = "1.0.0"
+#:
+#: 1.1.0（2026-10-18，A303）：新增 12 条赛博量化成就（42 → 54 条）。
+#: ⚠️ **只改这里的常量不会让线上多出成就** —— 必须重跑 `python -m scripts.seed_data`
+#:    （那会把新定义 upsert 进 achievements 表）。否则：
+#:    · 代码里有定义、库里没行 → _load_achievement_ids 告警一次，新成就永远解不开；
+#:    · 而玩家界面看不出任何异常（列表接口只读库）。
+SEED_VERSION: Final[str] = "1.1.0"
 
 #: 种子脚本不会改动超管账号的余额；这里只用于展示/日志。
 SUPER_DIRECTOR_DISPLAY_NAME: Final[str] = "超级导演（系统账号）"
@@ -514,8 +714,9 @@ def validate_definitions() -> None:
       · code 不重复
       · 名称/描述非空
       · trigger 必须是 dict 且其 type 在白名单内
-      · 类别必须在八类之内
-      · 隐藏成就数量符合预期（5 条）
+      · 类别必须在九类之内
+      · 总数等于 EXPECTED_ACHIEVEMENT_COUNT（单一真源）
+      · 隐藏成就集合等于 HIDDEN_ACHIEVEMENT_CODES（清单，不是数量）
     """
     if len(ACHIEVEMENTS) != len(ACHIEVEMENT_BY_CODE):
         duplicates = [
@@ -536,5 +737,25 @@ def validate_definitions() -> None:
         if spec.category not in AchievementCategory.ALL:
             raise ValueError(f"成就 {spec.code} 的类别非法：{spec.category!r}")
 
-    if HIDDEN_ACHIEVEMENT_COUNT != 5:
-        raise ValueError(f"隐藏成就应为 5 条，实际 {HIDDEN_ACHIEVEMENT_COUNT} 条")
+    # ---- 总数：与单一真源对比（不是 len(ACHIEVEMENTS) 自比，那是恒等式）----
+    if len(ACHIEVEMENTS) != EXPECTED_ACHIEVEMENT_COUNT:
+        raise ValueError(
+            f"成就总数应为 {EXPECTED_ACHIEVEMENT_COUNT} 条，实际 {len(ACHIEVEMENTS)} 条。"
+            "新增/删除成就时请同步修改 constants.EXPECTED_ACHIEVEMENT_COUNT。"
+        )
+
+    # ---- 隐藏成就：比**清单**而不是数量 ----
+    # ★ 为什么报错里要给出“差集”：只说“应为 10 条实际 11 条”的话，
+    #   维护者还得自己去一页页找是哪个 spec 的 hidden 标记写错了。
+    actual_hidden = frozenset(spec.code for spec in ACHIEVEMENTS if spec.hidden)
+    if actual_hidden != HIDDEN_ACHIEVEMENT_CODES:
+        raise ValueError(
+            "隐藏成就集合与 HIDDEN_ACHIEVEMENT_CODES 不一致：\n"
+            f"  实际隐藏但清单里没有: {sorted(actual_hidden - HIDDEN_ACHIEVEMENT_CODES)}\n"
+            f"  清单里有但实际未隐藏: {sorted(HIDDEN_ACHIEVEMENT_CODES - actual_hidden)}"
+        )
+
+    # ---- 清单里的代号必须真实存在（防拼写错误）----
+    unknown = HIDDEN_ACHIEVEMENT_CODES - ACHIEVEMENT_CODES
+    if unknown:
+        raise ValueError(f"HIDDEN_ACHIEVEMENT_CODES 里有不存在的成就代号：{sorted(unknown)}")

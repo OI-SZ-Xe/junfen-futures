@@ -12,15 +12,18 @@
  *   所以这里只换**网络数据**，store / 组件 / 模板编译结果全是真的。
  *
  * ★★ 文件头必须列全真实模块的导出面（docs/09 S24：替身比真模块少一块 → 构建期报错）
- *   真实 `@/api/strategy` 导出 12 个函数：
+ *   真实 `@/api/strategy` 导出 13 个函数：
  *     fetchStrategyMarket, unlockStrategy, createStrategy,
  *     fetchStrategyDetail, fetchStrategyLogs,
  *     depositToStrategy, withdrawFromStrategy,
  *     startStrategy, pauseStrategy, resumeStrategy, stopStrategy,
+ *     forceCloseStrategy,               ← 2026-10-18 A302 新增
  *     describeStrategyError
  *   下面逐个实现。少一个，esbuild 会在 import 处报
  *   "No matching export ..."，而**只有真跑到这条测试时才看得见** ——
  *   这正是 S24 的教训。
+ *   ⚠️ 本轮又踩了一次这个坑（force_close 只改了真实模块与 store，忘了 stub），
+ *      由 verify:all 的 test:strategy-panel 当场拖住。
  *
  * ★ 行为约定：所有写操作都直接**改变 stub 里的市场数据**，让 store 的
  *   "写操作把响应写回 state" 那条路径也能被真实覆盖。
@@ -148,6 +151,51 @@ export function resumeStrategy(id) {
 
 export function stopStrategy(id) {
   return transition('stop', id, 'stopped')
+}
+
+/**
+ * 强制平仓（2026-10-18 A302）。
+ *
+ * ★★ 替身里这三件事必须镜像真实后端，否则测试会“假绿”：
+ *   1) **不改 status** —— 强制平仓的语义是“只平当前这一笔”，
+ *      running 仍然 running（AI 下一轮会重新判断）。
+ *      若替身在这里把状态改成 paused，就会掩盖“产品代码误改状态”的回归。
+ *   2) occupied_margin → 0，pool_balance 加上释放的金额（钱回池子）。
+ *   3) **新增一条日志** —— 面板靠它让玩家看到“这次是人平的”。
+ *      若替身不写日志，“平仓后日志里出现玩家强制平仓”那条断言就永远测不到。
+ */
+export function forceCloseStrategy(id, _password) {
+  calls.push({ fn: 'forceClose', id })
+  const current = server.detail
+  if (current?.strategy) {
+    const released = Number(current.income?.occupied_margin ?? 0)
+    server.detail = {
+      ...current,
+      // ★ 刻意不改 status（只在注释里强调：这是断言的前提）
+      strategy: { ...current.strategy, occupied_margin: 0, position_snapshot: null },
+      income: current.income
+        ? {
+            ...current.income,
+            occupied_margin: 0,
+            pool_balance: Number(current.income.pool_balance ?? 0) + released,
+          }
+        : current.income,
+    }
+    // 后端会写一条 system 日志（strategy_runner.log_event）
+    const added = {
+      id: Math.max(0, ...server.logs.map((l) => Number(l.id) || 0)) + 1,
+      kind: 'system',
+      message: '玩家强制平仓',
+      detail: { trigger: 'force_close' },
+      created_at: null,
+    }
+    server.logs = [added, ...server.logs]
+    server.detail.logs = server.logs
+  }
+  return Promise.resolve({
+    strategy: server.detail.strategy,
+    message: '已强制平仓 1 笔，资金已退回策略池',
+  })
 }
 
 // ===========================================================================

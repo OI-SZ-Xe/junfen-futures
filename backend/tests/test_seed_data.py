@@ -14,7 +14,7 @@
 #
 # 覆盖范围
 # ------------------------------------------------------------------
-#   组 1  TestConstants            纯常量：42 条定义、8 类、5 条隐藏、code 唯一、trigger 白名单
+#   组 1  TestConstants            纯常量：总条数 / 分类份数 / 隐藏清单 / code 唯一 / trigger 白名单
 #   组 2  TestSeedAchievements     成就 upsert：新增 / 更新 / 未变 / 不产生重复
 #   组 3  TestSeedSuperDirector    超管：创建 / 更新密码 / 未变 / 未配密码时跳过
 #   组 4  TestIdempotency          幂等：连跑两次结果一致
@@ -38,6 +38,8 @@ from app.constants import (
     ACHIEVEMENTS,
     ACHIEVEMENT_CODES,
     ACHIEVEMENT_TRIGGER_TYPES,
+    EXPECTED_ACHIEVEMENT_COUNT,
+    HIDDEN_ACHIEVEMENT_CODES,
     HIDDEN_ACHIEVEMENT_COUNT,
     SEED_VERSION,
     AchievementCategory,
@@ -183,48 +185,73 @@ async def fetch_user(session: AsyncSession, username: str) -> User | None:
 class TestConstants:
     """验证目标：成就定义本身正确、完整、无内部矛盾。"""
 
-    def test_total_count_is_42(self):
-        """设计文档 5.3.2 共定义 42 条成就。"""
-        assert len(ACHIEVEMENTS) == 42
-        assert len(ACHIEVEMENT_CODES) == 42, "code 有重复"
+    def test_total_count_is_documented(self):
+        """成就总数必须等于**单一真源** EXPECTED_ACHIEVEMENT_COUNT。
 
-    def test_all_eight_categories_present(self):
-        """八类成就都必须有（10.1 的分类）。"""
+        ★ 为什么不再写死具体条数（2026-10-18，A303 / S33）：
+          加 12 条 AI 量化成就时，这个数字在代码与测试里被硬编码了 30 处。
+          改 30 处必然漏几处 —— 漏掉的那处若是断言，测试就变成“过期但绿的”；
+          若是循环上限，新成就就静默漏测。
+          ⇒ “不需要想、只是跟着变”的数字必须派生（S33）。
+          而 EXPECTED_ACHIEVEMENT_COUNT 本身保留一个人工数字，
+          因为它代表“设计上应该有多少条”，是一份独立的第二意见
+          （若写成 len(ACHIEVEMENTS) 就变成 A == A 的恒等式，等于没测）。
+        """
+        assert len(ACHIEVEMENTS) == EXPECTED_ACHIEVEMENT_COUNT
+        assert len(ACHIEVEMENT_CODES) == EXPECTED_ACHIEVEMENT_COUNT, "code 有重复"
+
+    def test_all_nine_categories_present(self):
+        """九类成就都必须有（10.1 的分类 + A303 新增的赛博量化系列）。"""
         for category in AchievementCategory.ALL:
             items = achievements_by_category(category)
             assert items, f"类别 {category} 没有任何成就"
 
         # 各类数量与文档一致
+        #
+        # ★★ 这个字典为什么仍然硬编码（不改成现算）：
+        #    “这条成就是 rookie 还是 capital”是一个**判断**，不是派生值。
+        #    而 S33 的判据是：需要想 → 硬编码清单；不需要想、只是跟着变 → 必须动态。
+        #    这里的份数属于前者（它是对设计文档的独立第二意见）。
+        #    但**总数**不需要想（= 上面那个字典的和）→ 与单一真源交叉检查。
         expected = {
             AchievementCategory.ROOKIE: 5,       # 10.2
             AchievementCategory.CAPITAL: 6,      # 10.3
             AchievementCategory.STREAK: 5,       # 10.4
-            AchievementCategory.BUJI_ROOFTOP: 3, # 10.5
+            # ★ 3 → 5：A303 把「人工智障」「赛博久留美」放进 buji_rooftop
+            #   （它们是“主账户结局”叙事的一部分，拍板 Q5）
+            AchievementCategory.BUJI_ROOFTOP: 5,  # 10.5 + A303
             AchievementCategory.LEVERAGE: 5,     # 10.6
             AchievementCategory.LOAN: 5,         # 10.7
+            # 8 条：注意这是**分类**叫 hidden，与“hidden 标记”是两件事
             AchievementCategory.HIDDEN: 8,       # 10.8
             AchievementCategory.EASTER_EGG: 5,   # 10.9
+            # A303 新增的第 9 类
+            AchievementCategory.AI_QUANT: 10,
         }
         for category, count in expected.items():
             actual = len(achievements_by_category(category))
             assert actual == count, f"{category} 应为 {count} 条，实际 {actual} 条"
-        assert sum(expected.values()) == 42
+        # ★ 字典的和与**单一真源**对比（不是与 len(ACHIEVEMENTS) 自比）
+        assert sum(expected.values()) == EXPECTED_ACHIEVEMENT_COUNT, (
+            "各类份数之和与成就总数不一致：新增成就时必须同步这个字典"
+        )
 
     def test_hidden_flags_match_design_sql(self):
-        """只有拍摄彩蛋成就的 hidden=True（与 5.3.2 的 SQL 一致，共 5 条）。
+        """只有拍摄彩蛋成就 + A303 的 5 条量化成就 hidden=True。
 
         注：文字版 10.8 把 8 条列为「隐藏成就」，但 SQL 里它们是 hidden=FALSE。
         数据定义以 SQL 为准。这条断言把这个决定钉住，避免日后被误改。
+
+        ★ 为什么改成比**清单**而不是比数字（A303 / S33）：
+          比数字只能告诉你“多了/少了 1 条”，说不出是哪一条；
+          而隐藏成就是最容易静默改变游戏浓度的一类（改个 hidden 标记就行，不报错）。
+          清单能直接指到具体代号。
         """
-        assert HIDDEN_ACHIEVEMENT_COUNT == 5
         hidden_codes = {spec.code for spec in ACHIEVEMENTS if spec.hidden}
-        assert hidden_codes == {
-            "director_son",
-            "director_abandoned",
-            "insert_victim",
-            "news_victim",
-            "reverse_news",
-        }
+        assert hidden_codes == set(HIDDEN_ACHIEVEMENT_CODES), (
+            "实际隐藏的成就与 HIDDEN_ACHIEVEMENT_CODES 不一致"
+        )
+        assert len(hidden_codes) == HIDDEN_ACHIEVEMENT_COUNT
 
     def test_sorry_family_achievement_exists(self):
         """需求点名要求的「事到如今，最对不起的就是家人」必须存在且条件正确。"""
@@ -242,9 +269,19 @@ class TestConstants:
                 f"{spec.code} 的 trigger.type={trigger_type!r} 不在白名单内"
             )
 
-    def test_trigger_whitelist_has_34_types(self):
-        """白名单应与 models/achievement.py 注释里列的 34 个取值一致。"""
-        assert len(ACHIEVEMENT_TRIGGER_TYPES) == 34
+    def test_trigger_whitelist_matches_handler_table(self):
+        """白名单应与 models/achievement.py 注释里列的取值一致。
+
+        ★ 改成与 `len(ACHIEVEMENT_TRIGGER_TYPES)` 自比没有意义（那是恒等式），
+          所以这里断言的是**两个独立产物相等**：
+            · 白名单（constants 里手写的 type 集合）
+            · 判定实现对（achievement.TRIGGER_HANDLERS 的键）
+          新增 type 时只要少写一处，这里就会红。
+        """
+        from app.services.achievement import TRIGGER_EVENTS, TRIGGER_HANDLERS
+
+        assert set(TRIGGER_HANDLERS) == set(ACHIEVEMENT_TRIGGER_TYPES)
+        assert set(TRIGGER_EVENTS) == set(ACHIEVEMENT_TRIGGER_TYPES)
 
     def test_validate_definitions_passes(self):
         """自检函数不应抛异常（seed 前会调用它）。"""
@@ -275,11 +312,11 @@ class TestSeedAchievements:
     """验证目标：成就写入正确，且重复执行不产生重复行。"""
 
     async def test_first_run_inserts_all(self, seed_session):
-        """首次执行：42 条全部新增。"""
+        """首次执行：全部成就新增。"""
         inserted, updated, unchanged = await seed_achievements(seed_session)
         await seed_session.commit()
 
-        assert inserted == 42
+        assert inserted == EXPECTED_ACHIEVEMENT_COUNT
         assert updated == 0
         assert unchanged == 0
 
@@ -289,7 +326,7 @@ class TestSeedAchievements:
         await seed_session.commit()
 
         total = await count_achievements(verify_session)
-        assert total == 42
+        assert total == EXPECTED_ACHIEVEMENT_COUNT
 
         for spec in ACHIEVEMENTS:
             row = await fetch_achievement(verify_session, spec.code)
@@ -307,8 +344,8 @@ class TestSeedAchievements:
         inserted, updated, unchanged = await seed_achievements(seed_session)
         await seed_session.commit()
 
-        assert (inserted, updated, unchanged) == (0, 0, 42)
-        assert await count_achievements(verify_session) == 42
+        assert (inserted, updated, unchanged) == (0, 0, EXPECTED_ACHIEVEMENT_COUNT)
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
 
     async def test_updates_changed_definition(self, seed_session, verify_session, monkeypatch):
         """定义变化时：只更新变化的那条，其余不动。"""
@@ -340,8 +377,12 @@ class TestSeedAchievements:
 
         assert inserted == 0
         assert updated == 1, f"应只有 1 条被更新，实际 {updated}"
-        assert unchanged == 41
-        assert await count_achievements(verify_session) == 42
+        # ★★ 不写 `== 41`（= 旧的 42 − 1）：这是**由旧总量推导出来的硬编码**。
+        #   加 12 条成就后总数变成 54，而「其余不动」的应是 54 − 1 = 53。
+        #   ⇒ 魔法数字不仅指写死的绝对值，还包括「基于绝对值的算术推导」（S33 补充）。
+        #   这里用**总数 −本用例改动的条数**，两头都是变量，永远自洽。
+        assert unchanged == EXPECTED_ACHIEVEMENT_COUNT - 1
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
 
         row = await fetch_achievement(verify_session, "double")
         assert row.description == "改过的文案"
@@ -522,7 +563,7 @@ class TestIdempotency:
         first = await run_seed(seed_session)
         await seed_session.commit()
 
-        assert first.inserted == 42
+        assert first.inserted == EXPECTED_ACHIEVEMENT_COUNT
         assert first.director_action == "created"
 
         second = await run_seed(seed_session)
@@ -530,11 +571,11 @@ class TestIdempotency:
 
         assert second.inserted == 0
         assert second.updated == 0
-        assert second.unchanged == 42
+        assert second.unchanged == EXPECTED_ACHIEVEMENT_COUNT
         assert second.director_action == "unchanged"
 
         # 库中数量稳定
-        assert await count_achievements(verify_session) == 42
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
         user_count = int(
             (await verify_session.execute(select(func.count()).select_from(User))).scalar_one()
         )
@@ -548,7 +589,7 @@ class TestIdempotency:
             await run_seed(seed_session)
             await seed_session.commit()
 
-        assert await count_achievements(verify_session) == 42
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
         user_count = int(
             (await verify_session.execute(select(func.count()).select_from(User))).scalar_one()
         )
@@ -561,8 +602,8 @@ class TestIdempotency:
 
         payload = report.as_dict()
         assert isinstance(report, SeedReport)
-        assert payload["inserted"] == 42
-        assert payload["achievements_total"] == 42
+        assert payload["inserted"] == EXPECTED_ACHIEVEMENT_COUNT
+        assert payload["achievements_total"] == EXPECTED_ACHIEVEMENT_COUNT
         assert payload["seed_version"] == SEED_VERSION
 
 
@@ -573,19 +614,19 @@ class TestReset:
     """验证目标：reset 清理范围与顺序正确。"""
 
     async def test_reset_clears_seed_data(self, seed_session, verify_session, configured_director):
-        """reset 后成就与超管都被清掉，再灌又回到 42 条。"""
+        """reset 后成就与超管都被清掉，再灌又回到全量。"""
         await run_seed(seed_session)
         await seed_session.commit()
-        assert await count_achievements(verify_session) == 42
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
 
         report = await run_seed(seed_session, reset=True)
         await seed_session.commit()
 
         assert report.reset_performed is True
-        assert report.reset_deleted["achievements"] == 42
+        assert report.reset_deleted["achievements"] == EXPECTED_ACHIEVEMENT_COUNT
         assert report.reset_deleted["super_director"] == 1
-        assert report.inserted == 42, "reset 后应重新灌入全部成就"
-        assert await count_achievements(verify_session) == 42
+        assert report.inserted == EXPECTED_ACHIEVEMENT_COUNT, "reset 后应重新灌入全部成就"
+        assert await count_achievements(verify_session) == EXPECTED_ACHIEVEMENT_COUNT
 
     async def test_reset_removes_unlock_records(
         self, seed_session, verify_session, configured_director
@@ -623,7 +664,7 @@ class TestReset:
 
         assert report.reset_deleted["achievements"] == 0
         assert report.reset_deleted["super_director"] == 0
-        assert report.inserted == 42
+        assert report.inserted == EXPECTED_ACHIEVEMENT_COUNT
 
     async def test_reset_does_not_touch_other_users(
         self, seed_session, verify_session, configured_director
@@ -655,7 +696,7 @@ class TestDryRun:
         await seed_session.rollback()
 
         assert report.dry_run is True
-        assert report.inserted == 42, "应报告「将新增 42 条」"
+        assert report.inserted == EXPECTED_ACHIEVEMENT_COUNT, "应报告「将新增全部成就」"
         assert report.director_action == "created"
 
         assert await count_achievements(verify_session) == 0
@@ -664,7 +705,7 @@ class TestDryRun:
     async def test_dry_run_on_existing_data_reports_unchanged(
         self, seed_session, verify_session, configured_director
     ):
-        """已有数据时 dry-run 应报告「未变 42」。"""
+        """已有数据时 dry-run 应报告「未变全量」。"""
         await run_seed(seed_session)
         await seed_session.commit()
 
@@ -672,7 +713,7 @@ class TestDryRun:
         await seed_session.rollback()
 
         assert report.inserted == 0
-        assert report.unchanged == 42
+        assert report.unchanged == EXPECTED_ACHIEVEMENT_COUNT
         assert report.director_action == "unchanged"
 
 

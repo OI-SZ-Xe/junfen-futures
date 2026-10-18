@@ -50,6 +50,7 @@ try:
     from app.constants import (
         ACHIEVEMENTS,
         ACHIEVEMENT_TRIGGER_TYPES,
+        HIDDEN_ACHIEVEMENT_CODES,
         HIDDEN_ACHIEVEMENT_COUNT,
     )
     from app.services.achievement_condition import (
@@ -162,6 +163,22 @@ EXPECTED_BY_CODE: Dict[str, str] = {
     "insert_victim": "被导演插针导致爆仓时解锁",
     "news_victim": "根据新闻交易后亏损时解锁",
     "reverse_news": "根据新闻反向交易后盈利时解锁",
+    # ---------- 赛博量化（A303，12 条）----------
+    # ★ 这 12 条是**手写**的期望值（同一口径：不从被测代码反推）
+    "cyber_worker": "单个策略消耗算力超过 10000 点且累计亏损时解锁",
+    "reverse_money_printer": "单个策略消耗算力超过 5000 点且算力花得比赚得多时解锁",
+    "cyber_traitor": "单个策略消耗算力超过 5000 点、但累计盈亏几乎为 0（不赔不赚）时解锁",
+    "artificial_idiot": "策略仓爆仓时解锁",
+    "cyber_pawn": "策略因算力不足而停工，此时池子余额不足 100 点时解锁",
+    "cyber_kurumi": "策略仓爆仓时，且主账户余额不低于 10 万时解锁",
+    "passive_income": "单个策略连续运行超过 24 小时时解锁",
+    "full_stack_leek": "T1、T2、T3 引擎都创建过策略且各自运行超过 1 分钟时解锁",
+    "firepower_anxiety": "单次给策略池入金超过 100 万点时解锁",
+    "flesh_buji_cyber_shenzhen": (
+        "主账户离开鹏城实验（布吉）或上天台时，仍有策略在运行且盈利解锁"
+    ),
+    "top_hedge": "手动仓与策略仓方向相反、且两边同时亏损时解锁",
+    "foreseen": "黑天鹅事件触发前 1 分钟内手动暂停策略时解锁",
 }
 
 # ===========================================================================
@@ -237,6 +254,42 @@ EXPECTED_BY_TYPE: Dict[str, Tuple[Dict[str, Any], str]] = {
     "trade_2_5am": ({"type": "trade_2_5am"}, "在凌晨 2~5 点交易时解锁"),
     "news_loss": ({"type": "news_loss"}, "根据新闻交易后亏损时解锁"),
     "news_reverse_win": ({"type": "news_reverse_win"}, "根据新闻反向交易后盈利时解锁"),
+    # ---- AI 量化（A303）----
+    # ★ 注意 #1/#2/#3 只占一条（它们共用 `strategy_ai_cost_vs_pnl`）：
+    #   这张表的键是 **type**，所以这里必须与白名单严格一一对应（8 条）。
+    #   三条不同 mode 的文案由 B 段（逐成就）覆盖。
+    "strategy_ai_cost_vs_pnl": (
+        {"type": "strategy_ai_cost_vs_pnl", "mode": "negative", "min_cost": 10000},
+        "单个策略消耗算力超过 10000 点且累计亏损时解锁",
+    ),
+    "strategy_status": (
+        {"type": "strategy_status", "status": "liquidated"},
+        "策略仓爆仓时解锁",
+    ),
+    "strategy_running_hours": (
+        {"type": "strategy_running_hours", "hours": 24},
+        "单个策略连续运行超过 24 小时时解锁",
+    ),
+    "strategy_all_tiers": (
+        {"type": "strategy_all_tiers", "tiers": ["T1", "T2", "T3"], "min_seconds": 60},
+        "T1、T2、T3 引擎都创建过策略且各自运行超过 1 分钟时解锁",
+    ),
+    "strategy_deposit_large": (
+        {"type": "strategy_deposit_large", "min_amount": 1000000},
+        "单次给策略池入金超过 100 万点时解锁",
+    ),
+    "strategy_profit_after_ruin": (
+        {"type": "strategy_profit_after_ruin", "outcomes": ["buji", "rooftop"]},
+        "主账户离开鹏城实验（布吉）或上天台时，仍有策略在运行且盈利解锁",
+    ),
+    "strategy_hedge_both_losing": (
+        {"type": "strategy_hedge_both_losing"},
+        "手动仓与策略仓方向相反、且两边同时亏损时解锁",
+    ),
+    "strategy_pause_before_black_swan": (
+        {"type": "strategy_pause_before_black_swan", "seconds": 60},
+        "黑天鹅事件触发前 1 分钟内手动暂停策略时解锁",
+    ),
 }
 
 
@@ -312,35 +365,46 @@ def main() -> int:
     print(f"项目根目录：{PROJECT_ROOT}")
 
     # =====================================================================
-    section("A 段 · 覆盖度：34 个 trigger.type ↔ 翻译表一一对应")
+    section("A 段 · 覆盖度：全部 trigger.type ↔ 翻译表一一对应")
 
+    # ★ A1/A4/A6 不再写死 34 / 34 / 5（2026-10-18，A303 / S33）：
+    #   加 8 个策略 type + 5 条隐藏成就时，这三个数字会同时漂移。
+    #   而“数量本身对不对”没有独立价值 —— 真正的判据是下面几条**集合相等/**
+    #   **与真源对比**的断言。保留一个写死数字只会让维护者习惯性地跟着改。
+    #
+    #   但这里**不能**改成自比（A1 若写成 `len(X) == len(X)` 就是恒等式）：
+    #   所以 A1 改成断言“白名单非空且类型都是 str”，
+    #   真正的覆盖度交给 A2/A3/A4（集合双向比对）。
     check(
-        len(ACHIEVEMENT_TRIGGER_TYPES) == 34,
-        "A1 constants 里是 34 个 trigger.type",
-        f"实际 {len(ACHIEVEMENT_TRIGGER_TYPES)}",
+        len(ACHIEVEMENT_TRIGGER_TYPES) > 0
+        and all(isinstance(t, str) and t for t in ACHIEVEMENT_TRIGGER_TYPES),
+        "A1 constants 里的 trigger.type 集合非空且均为非空字符串",
+        f"实际 {len(ACHIEVEMENT_TRIGGER_TYPES)} 个",
     )
     missing = sorted(ACHIEVEMENT_TRIGGER_TYPES - set(_DESCRIBERS))
     extra = sorted(set(_DESCRIBERS) - ACHIEVEMENT_TRIGGER_TYPES)
     check(not missing, "A2 翻译表**没有遗漏**任何 type", f"缺：{missing}" if missing else "")
     check(not extra, "A3 翻译表**没有多余**的 type", f"多：{extra}" if extra else "")
     check(
-        len(EXPECTED_BY_TYPE) == 34 and set(EXPECTED_BY_TYPE) == set(ACHIEVEMENT_TRIGGER_TYPES),
-        "A4 本脚本的期望表也覆盖全部 34 个 type（防止脚本自己漏测）",
-        f"脚本表 {len(EXPECTED_BY_TYPE)} 项",
+        set(EXPECTED_BY_TYPE) == set(ACHIEVEMENT_TRIGGER_TYPES),
+        "A4 本脚本的期望表也覆盖全部 type（防止脚本自己漏测）",
+        f"脚本表 {len(EXPECTED_BY_TYPE)} 项 / 白名单 {len(ACHIEVEMENT_TRIGGER_TYPES)} 项",
     )
     check(
         len(EXPECTED_BY_CODE) == len(ACHIEVEMENTS),
         "A5 期望表覆盖全部成就定义（防止「脚本只测了一部分」）",
         f"期望 {len(EXPECTED_BY_CODE)} / 定义 {len(ACHIEVEMENTS)}",
     )
+    # ★ A6 从“数量 == 5”改成“数量与清单一致”：
+    #   数量只能告诉你“多了/少了”，清单能指到具体代号。
     check(
-        HIDDEN_ACHIEVEMENT_COUNT == 5,
-        "A6 隐藏成就仍是 5 条（本轮没动定义）",
-        f"实际 {HIDDEN_ACHIEVEMENT_COUNT}",
+        HIDDEN_ACHIEVEMENT_COUNT == len(HIDDEN_ACHIEVEMENT_CODES),
+        "A6 隐藏成就数量与清单一致（本轮新增了 5 条量化隐藏成就）",
+        f"实际 {HIDDEN_ACHIEVEMENT_COUNT} / 清单 {len(HIDDEN_ACHIEVEMENT_CODES)}",
     )
 
     # =====================================================================
-    section("B 段 · 42 条成就逐条翻译（任何一条走兜底都会变红）")
+    section("B 段 · 全部成就逐条翻译（任何一条走兜底都会变红）")
 
     bad: List[str] = []
     fallback_hits: List[str] = []
@@ -355,7 +419,7 @@ def main() -> int:
         if actual != expected:
             bad.append(f"{spec.code}：期望「{expected}」实际「{actual}」")
 
-    check(not bad, "B1 ★★ 42 条成就的文案全部与期望一致", "；".join(bad[:6]))
+    check(not bad, "B1 ★★ 全部成就的文案都与期望一致", "；".join(bad[:6]))
     check(
         not fallback_hits,
         "B2 ★ 没有任何一条成就落到「达成特定条件」兜底",
@@ -370,14 +434,14 @@ def main() -> int:
     check(not short, "B4 没有过短的文案（<7 字视为信息量不足）", "；".join(short))
 
     # =====================================================================
-    section("C 段 · 34 个 type 用合成 trigger 逐条验（含参数缺失时的默认值）")
+    section("C 段 · 全部 type 用合成 trigger 逐条验（含参数缺失时的默认值）")
 
     type_bad: List[str] = []
     for trigger_type, (trigger, expected) in EXPECTED_BY_TYPE.items():
         actual = describe_condition(trigger)
         if actual != expected:
             type_bad.append(f"{trigger_type}：期望「{expected}」实际「{actual}」")
-    check(not type_bad, "C1 ★ 34 个 type 全部翻译正确", "；".join(type_bad[:6]))
+    check(not type_bad, "C1 ★ 全部 type 翻译正确", "；".join(type_bad[:6]))
 
     # ---- 参数缺失的默认口径必须与判定 handler 一致 ----
     defaults: List[Tuple[Dict[str, Any], str, str]] = [
@@ -539,7 +603,15 @@ def main() -> int:
 
     # 真实定义上的交叉验证：5 条隐藏成就里，未解锁的全部 None、已解锁的全部有文案
     hidden_specs = [s for s in ACHIEVEMENTS if s.hidden]
-    check(len(hidden_specs) == 5, "E4 定义里有 5 条隐藏成就", str(len(hidden_specs)))
+    # ★ 不再写 `== 5`：数量从清单派生（S33）。
+    #   这里断言“定义里 marked hidden 的数量 == 清单长度”，
+    #   两边都是**独立产物**（一个是 spec.hidden 标记，一个是手写清单），
+    #   所以不是恒等式。
+    check(
+        len(hidden_specs) == HIDDEN_ACHIEVEMENT_COUNT,
+        "E4 定义里 hidden=True 的数量与 HIDDEN_ACHIEVEMENT_COUNT 一致",
+        str(len(hidden_specs)),
+    )
     locked_hidden_none = all(
         condition_text_for(s.trigger, hidden=True, unlocked=False) is None for s in hidden_specs
     )
@@ -548,8 +620,8 @@ def main() -> int:
         not in (None, CONDITION_FALLBACK_TEXT)
         for s in hidden_specs
     )
-    check(locked_hidden_none, "E5 ★ 5 条隐藏成就未解锁时全部为 None")
-    check(unlocked_hidden_text, "E6 ★ 5 条隐藏成就解锁后全部有具体文案（不是兜底）")
+    check(locked_hidden_none, "E5 ★ 全部隐藏成就未解锁时全部为 None")
+    check(unlocked_hidden_text, "E6 ★ 全部隐藏成就解锁后都有具体文案（不是兜底）")
 
     # =====================================================================
     section("F 段 · 源码接线（AST + 剥注释文本：防止「数据在写、只缺出口」）")

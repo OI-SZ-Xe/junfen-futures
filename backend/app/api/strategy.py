@@ -1,5 +1,6 @@
 # 文件路径: backend/app/api/strategy.py
-# 用途: AI 量化策略的 HTTP 接口 —— 市场 / 解锁 / 创建 / 详情 / 入金 / 出金 / 启动 / 暂停 / 恢复 / 停止 / 日志。
+# 用途: AI 量化策略的 HTTP 接口 —— 市场 / 解锁 / 创建 / 详情 / 入金 / 出金
+#       / 启动 / 暂停 / 恢复 / 停止 / **强制平仓** / 日志。
 #
 # 设计说明
 # ------------------------------------------------------------------
@@ -12,11 +13,15 @@
 #     哪些 ID 被占用。这与项目其它资源的处理一致。
 #
 # 【敏感操作二次密码】
-#   入金 / 出金 / 解锁 / 创建 都要求 body 里再传一次登录密码。
+#   入金 / 出金 / 解锁 / 创建 / **强制平仓** 都要求 body 里再传一次登录密码。
 #   ★ 为什么“创建”也要密码：创建会立刻从主账户扣掉初始入金。
 #     一个被窃取的令牌就能把钱搬进一个玩家看不见的池子。
+#   ★ 为什么“强制平仓”也要密码（2026-10-18，A302）：
+#     它会立即按市价兑现浮亏/浮盈，且**不可撤销**（没有任何“撤销平仓”的接口）。
+#     它不移动主账户的钱（钱只从策略池出来），但“把浮亏变成实亏”这个动作
+#     是不可逆的，敏感度与出金同级。
 #   ★ 为什么“暂停 / 恢复 / 停止”不要密码：
-#     它们不移动钱（停止时会先把仓平掉，钱回池子 —— 仍在本人的策略里）。
+#     它们不移动钱、也不产生已实现盈亏。
 #     要密码反而会让玩家对密码弹窗脱敏，真正危险的操作就被顺手点过了。
 #   ★ 密码**绝不写进任何日志**（与 api/director.py 同一条纪律）。
 #
@@ -52,7 +57,7 @@ from app.core.exceptions import (
     StrategyNotUnlockedError,
     StrategyParamsInvalidError,
 )
-from app.models.base import StrategyLogKind, StrategyStatus
+from app.models.base import SettlementReason, StrategyLogKind, StrategyStatus
 from app.models.position import Position
 from app.models.strategy import ACTIVE_STATUSES, Strategy, StrategyLog, StrategyUnlock
 from app.models.user import User
@@ -67,9 +72,21 @@ from app.schemas.strategy import (
     StrategyMarketResponse,
     StrategyOut,
     StrategyParamMeta,
+    StrategyPasswordRequest,
     StrategyUnlockRequest,
 )
-from app.services.position import fetch_open_positions_in_scope, money, open_only
+from app.services.position import (
+    close_position,
+    fetch_open_positions_in_scope,
+    money,
+    open_only,
+)
+from app.services.strategy_runner import log_event, sync_position_snapshot
+from app.services.strategy_achievements import (
+    notify_close,
+    notify_deposit,
+    notify_status_change,
+)
 from app.services.strategy_engine import (
     STRATEGY_CODES,
     StrategyParamError,
@@ -104,6 +121,19 @@ MIN_INITIAL_DEPOSIT_MULTIPLIER: Decimal = Decimal("10")
 # ===========================================================================
 # 内部工具
 # ===========================================================================
+def _now_utc() -> datetime:
+    """当前 UTC（naive）。
+
+    ★ 与 services/strategy_runner._now 同口径：项目所有 DATETIME 列都不带时区，
+      混用 aware/naive 会让 `started_at` 在比较时抛 TypeError（或更糟：偏 8 小时）。
+      这里不 import runner 的那个私有函数（下划线命名表示模块内部），
+      而是重复三行 —— 比跨模块引用私有符号安全。
+    """
+    from datetime import timezone
+
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _verify_password(user: User, password: str, *, action: str) -> None:
     """敏感操作的二次验证。
 
@@ -566,6 +596,9 @@ async def deposit(
     await add_pool(session, strategy, amount)
     strategy.deposited_total = money(strategy.deposited_total + amount)
     await session.flush()
+    # ★ 传入的是**本次**入金金额（不是 deposited_total）——
+    #   成就 #6 火力不足恐惧症的语义是“单次灌一大笔”。
+    await notify_deposit(session, user, strategy, amount)
     await session.commit()
 
     logger.info("用户 %s 向策略 %s 入金 %s", user.id, strategy.id, amount)
@@ -636,7 +669,12 @@ async def start(
     _assert_can_start(strategy, pool, cost)
 
     strategy.status = StrategyStatus.RUNNING
+    # ★ 记录本次运行的起点（A303）：成就「全自动睡后收入」（连续运行 24h）
+    #   与「全栈韭菜」（每个引擎跑过 1 分钟）都靠它算时长。
+    #   ⚠️ 必须写在 flush 之前。
+    strategy.started_at = _now_utc()
     await session.flush()
+    await notify_status_change(session, user, strategy)
     await session.commit()
     logger.info("用户 %s 启动策略 %s", user.id, strategy.id)
     return StrategyActionResponse(
@@ -662,6 +700,9 @@ async def pause(
         )
     strategy.status = StrategyStatus.PAUSED
     await session.flush()
+    # ★ manual_pause=True：只有玩家亲手按的暂停才去查「距上一次黑天鹅多少秒」
+    #   （成就 #12 我早有预料）。离线自动暂停不走这里，也不该算预判。
+    await notify_status_change(session, user, strategy, manual_pause=True)
     await session.commit()
     return StrategyActionResponse(
         strategy=await _build_out(session, strategy),
@@ -686,7 +727,12 @@ async def resume(
     _assert_can_start(strategy, pool, cost)
 
     strategy.status = StrategyStatus.RUNNING
+    # ★ resume 也要重写 started_at：它是**新的一次连续运行**。
+    #   若不清空/重写，昨晚跑了 20 小时、今天暂停 3 小时后恢复，
+    #   now - started_at 会包含那段暂停时间（21+ 小时），成就会提前解锁。
+    strategy.started_at = _now_utc()
     await session.flush()
+    await notify_status_change(session, user, strategy)
     await session.commit()
     return StrategyActionResponse(
         strategy=await _build_out(session, strategy),
@@ -700,13 +746,17 @@ async def stop(
 ) -> StrategyActionResponse:
     """停止（终态）。
 
+    更新日志
+
     :raises StrategyHasPositionError: 还有持仓
 
     ★ 为什么有持仓时不允许停止：
-      策略仓**禁止手动平仓**（AI 的仓玩家不能动）。若停止后仍留着仓，
-      它既没有 AI 来平（已停止）、玩家也平不了 —— 这笔仓会永久挂在账户里，
+      停止是终态，之后 AI 不再跑，也没有任何后续动作会去平这笔仓。
+      它既没有 AI 来平（已停止）、若玩家也不能平 —— 这笔仓会永久挂在账户里，
       保证金永远释放不出来。玩家会以为钱丢了，而且没有任何操作能救回来。
-      所以要么等 AI 自己平（它会在 sell 信号时平），要么先去面板等。
+      ⇒ **2026-10-18 A302 起玩家可以强制平仓**（ForceClose 按钮），
+         所以上面的死锁已经有了逃生口；但这条守卫仍然保留，
+         理由是“停止”应该是干净的终态，而不是一个会留下孤儿仓的动作。
     """
     strategy = await _get_owned_strategy(session, user, strategy_id)
     if strategy.status not in (StrategyStatus.RUNNING, StrategyStatus.PAUSED,
@@ -716,14 +766,155 @@ async def stop(
 
     if await _has_position(session, strategy):
         raise StrategyHasPositionError(
-            "策略还有未平的持仓，请等 AI 平仓后再停止（策略仓不支持手动平仓）"
+            "策略还有未平的持仓。请先点「强制平仓」或等 AI 平仓后再停止"
         )
 
     strategy.status = StrategyStatus.STOPPED
     strategy.position_snapshot = None
     await session.flush()
+    await notify_status_change(session, user, strategy)
     await session.commit()
     return StrategyActionResponse(
         strategy=await _build_out(session, strategy),
         message="策略已停止（终态，如需再做请新建策略）",
+    )
+
+
+# ===========================================================================
+# 强制平仓（2026-10-18，A302）
+# ===========================================================================
+@router.post(
+    "/{strategy_id}/force_close",
+    response_model=StrategyActionResponse,
+    summary="强制平仓（需二次密码）",
+)
+async def force_close(
+    strategy_id: int,
+    payload: StrategyPasswordRequest,
+    session: DbSession,
+    user: CurrentUser,
+) -> StrategyActionResponse:
+    """玩家强制平掉策略仓（推翻旧设定「策略仓不支持手动平仓」）。
+
+    【为什么现在需要这个功能（A302）】
+      旧设计的叙事是「AI 是玩家的代理，玩家不能插手它的仓」。听起来很酷，
+      但实测下来的实际后果是：AI 一旦扛单，玩家**只能干看**：
+        · 不能平仓（旧设定明确禁止）；
+        · 不能退圈（stop 要求无仓）；
+        · 不能出金（withdraw 要求无仓）。
+      ⇒ 资金被永久锁在一笔玩家完全无法干预的仓里，只能等 AI 自己想通。
+      三个动作全被同一个前置条件卡住，这不是“拟真”，是死锁。
+
+    【语义：“打断”而不是“接管”】
+      平仓只清**当前这一笔仓**，**不**改策略状态：
+        · running → 仍 running，AI 下一轮看到没仓，会按新信号重新开仓；
+        · paused / insufficient_funds → 仍是那个状态，玩家自己决定何时恢复。
+      为什么不自动把状态改成 paused：玩家按“强制平仓”的意图是「这笔我不想要」，
+      不一定想「停下 AI」。把两件事绑在一起，玩家会发现
+      “我只是想平个仓，它怎么自己停了”，而且还得再点一次启动。
+
+    【钱去哪了】
+      走 `close_position(to_pool=True)`：保证金 + 盈亏 − 手续费 **退回策略池**，
+      **不碰主账户**。这与 AI 自己平仓是同一条路径
+      （所以“强平”与“AI 平仓”的账完全一致，不会出现两套口径）。
+
+    :raises StrategyHasPositionError: 没有持仓时返回 400（而不是静默成功）
+    """
+    strategy = await _get_owned_strategy(session, user, strategy_id)
+    _verify_password(user, payload.password, action="strategy_force_close")
+
+    # ★ 取该策略下**未平**的持仓（真源是 positions 表，不是 position_snapshot）。
+    #   快照是冗余字段（见 model 注释），若用它开仓判定，一旦快照漏同步
+    #   就会出现“快照说有仓、实际没有”而平一个不存在的仓。
+    all_positions = await fetch_open_positions_in_scope(
+        session, user.id, None, strategy_id=strategy.id
+    )
+    positions = open_only(all_positions)
+    if not positions:
+        # ★ 为什么报错而不是返回“平了 0 笔”的成功：
+        #   前端按钮只在有仓时显示，走到这里说明状态已经变了
+        #   （比如 AI 刚好在同一秒自己平了）。返回 400 能让前端提示“当前没有持仓”，
+        #   比一个“成功平仓 0 笔”更不容易让人误以为自己的操作生效了。
+        raise StrategyHasPositionError("当前没有可平仓的策略仓")
+
+    closed: List[Dict[str, Any]] = []
+    total_pnl = Decimal("0")
+    total_fee = Decimal("0")
+
+    for position in positions:
+        # ★ 逐笔平仓，而不是只平第一笔：
+        #   当前阶段策略只开单品种单仓，但同一策略理论上可能有历史遗留的多笔。
+        #   只平一笔会留下“平了一半”的状态，而玩家以为全平了。
+        result = await close_position(
+            session,
+            user,
+            position,
+            # quantity 不传 = 全平（不做部分平仓：这个按钮的语义就是“清干净”）
+            reason=SettlementReason.MANUAL,
+            strategy_id=strategy.id,
+            # ★★ 钱回策略池 —— 与 AI 自己的平仓走同一条路径（见 docstring）
+            to_pool=True,
+        )
+        total_pnl += money(result.pnl)
+        total_fee += money(result.fee)
+        # ★★ 必须自己累加 cumulative_pnl —— `close_position(to_pool=True)` **只把钱
+        #   退回池子，不动 cumulative_pnl**（真实现在 strategy_runner 的 _do_sell 里）。
+        #   漏掉这一步的后果**不是报错，而是账单恒等式静默破裂**：
+        #       池子 += pnl − fee + 保证金
+        #       占用 −= 保证金
+        #       但 cumulative_pnl 不动 → “累计交易盈亏”永远停在旧值，
+        #       而面板上「入金 − 消耗 + 盈亏 − 占用」就会与池子对不上。
+        #   口径与 runner 完全一致（只减**平仓费**，开仓费在开仓那一刻已减过）。
+        strategy.cumulative_pnl = money(strategy.cumulative_pnl + result.pnl - result.fee)
+        closed.append(
+            {
+                "symbol": result.symbol,
+                "side": result.side,
+                "quantity": str(result.quantity),
+                "pnl": str(money(result.pnl)),
+                "fee": str(money(result.fee)),
+            }
+        )
+
+    # ★★ 用数据库结果**重算**快照，而不是手工置 None：
+    #   `close_position` 不会动 strategy.position_snapshot（它不知道这个冗余字段），
+    #   而快照错了的后果是 AI “以为自己还有仓” → 永远不再开仓（静默不动）。
+    #   重算走的是同一份真源（positions 表），所以哪怕上面循环只平了一部分，
+    #   快照也是对的。
+    sync_position_snapshot(session, strategy, all_positions)
+
+    # 写一条策略日志：让玩家（与下一个人排查时）在“AI 分析日志”里看到
+    # 这次平仓是**人**做的，而不是 AI 自己做的。
+    # ★ 用 log_event（strategy_runner 的单一日志写入点），不要在这里另写一份
+    #   StrategyLog(...) —— 两份写入路径必然漂移（S8）。
+    log_event(
+        session,
+        strategy.id,
+        StrategyLogKind.SYSTEM,
+        "玩家强制平仓"
+        + (f"（{len(closed)} 笔，合计盈亏 {money(total_pnl)}，手续费 {money(total_fee)}）"
+           if len(closed) > 1 else f"（盈亏 {money(total_pnl)}）"),
+        {
+            "trigger": "force_close",
+            "closed": closed,
+            "total_pnl": str(money(total_pnl)),
+            "total_fee": str(money(total_fee)),
+        },
+    )
+
+    await session.flush()
+
+    # ★ 成就判定（与 AI 自己平仓走同一个挂点，因此 #1/#2/#3 不会因“人平的”漏判）。
+    #   必须在 cumulative_pnl 已更新之后调（上面刚改完）。
+    await notify_close(session, user, strategy)
+    await notify_status_change(session, user, strategy)
+
+    await session.commit()
+
+    logger.info(
+        "用户 %s 强制平仓策略 %s：%s 笔，盈亏 %s", user.id, strategy.id, len(closed), total_pnl
+    )
+    return StrategyActionResponse(
+        strategy=await _build_out(session, strategy),
+        message=f"已强制平仓 {len(closed)} 笔，资金已退回策略池",
     )

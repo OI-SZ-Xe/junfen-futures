@@ -118,6 +118,19 @@ EVENT_INSERT: str = "insert"                  # 导演插针
 EVENT_NEWS: str = "news"                      # 新闻相关交易
 EVENT_BALANCE: str = "balance"                # 余额变动（分红 / 到账等）
 
+# ---- AI 量化（2026-10-18，A303）----
+# ★ 为什么不能复用 EVENT_TRADE / EVENT_SETTLEMENT：
+#   策略仓的「开仓 / 平仓」与玩家自己的手动单在业务上**不属于同一件事**。
+#   虽然 to_pool=True 时 close_position 自己已经跳过成就判定（见该函数注释），
+#   但若把策略事件混进 EVENT_SETTLEMENT，未来任何一处忘了加 `if not to_pool`
+#   就会让「十连跪」「韭菜的自我修养」被 AI 刷出来 —— 这是 S8 那类隐患。
+#   分开事件名后，「谁驱动谁」是**表里写死**的，不依赖调用点自觉。
+EVENT_STRATEGY_STATUS: str = "strategy_status"   # 策略状态跃迁（running/paused/insufficient/liquidated）
+EVENT_STRATEGY_DEPOSIT: str = "strategy_deposit" # 玩家给策略池入金
+EVENT_STRATEGY_RUN: str = "strategy_run"         # 策略周期性运行（时长类成就）
+EVENT_STRATEGY_OPEN: str = "strategy_open"       # 策略仓开仓完成
+EVENT_STRATEGY_CLOSE: str = "strategy_close"     # 策略仓平仓完成（含玩家强制平仓）
+
 ALL_EVENTS: frozenset[str] = frozenset(
     {
         EVENT_LIQUIDATION,
@@ -132,6 +145,11 @@ ALL_EVENTS: frozenset[str] = frozenset(
         EVENT_INSERT,
         EVENT_NEWS,
         EVENT_BALANCE,
+        EVENT_STRATEGY_STATUS,
+        EVENT_STRATEGY_DEPOSIT,
+        EVENT_STRATEGY_RUN,
+        EVENT_STRATEGY_OPEN,
+        EVENT_STRATEGY_CLOSE,
     }
 )
 
@@ -195,6 +213,39 @@ TRIGGER_EVENTS: Dict[str, frozenset[str]] = {
     # 新闻
     "news_loss": frozenset({EVENT_SETTLEMENT, EVENT_NEWS}),
     "news_reverse_win": frozenset({EVENT_SETTLEMENT, EVENT_NEWS}),
+
+    # ------------------------------------------------------------------
+    # AI 量化（2026-10-18，A303）
+    # ------------------------------------------------------------------
+    # ★ 这里的一条核心设计：**每个 type 只由 1 个事件驱动**（除了 #10）。
+    #   已有 type 常常挂 3~5 个事件（如 balance_double 挂了 5 个），
+    #   代价是“哪个事件会真的触发它”变得难以预测。策略类成就
+    #   都是**某个具体动作的直接后果**，所以能收窄就收窄 ——
+    #   将来排查“为什么没解锁”时，只需要看那一个事件有没有人发。
+
+    # 账单类：#1 赛博包身工 / #2 反向印钞机 / #3 赛博叛徒
+    #   只能在「策略仓平仓」时判 —— 平仓是唯一会刷新 cumulative_pnl 的动作。
+    "strategy_ai_cost_vs_pnl": frozenset({EVENT_STRATEGY_CLOSE}),
+    # 状态类：#4 人工智障 / #7 赛博卒子 / #9 赛博久留美
+    #   只在「状态跃迁」时判（爆仓、算力不足、暂停、启动……）。
+    "strategy_status": frozenset({EVENT_STRATEGY_STATUS}),
+    # 时长类：#5 全自动睡后收入
+    "strategy_running_hours": frozenset({EVENT_STRATEGY_RUN}),
+    # 三引擎：#8 全栈韭菜（也要周期性检查才能发现“第二个引擎也跑过”）
+    "strategy_all_tiers": frozenset({EVENT_STRATEGY_RUN}),
+    # 入金：#6 火力不足恐惧症
+    "strategy_deposit_large": frozenset({EVENT_STRATEGY_DEPOSIT}),
+    # 剧情彩蛋：#10 肉身布吉，赛博深圳
+    #   ★ 为什么用 EVENT_LIQUIDATION 而不是 strategy_*：
+    #     按拍板 Q4，它要在「主账户判为 buji/rooftop」的那一刻判，
+    #     而那个时刻**只存在于爆仓强平流程**里（finalize_liquidation 已算好 action）。
+    #     若改用 strategy_status 事件，就得在策略侧反向推断主账户结局 ——
+    #     而 buji/stay **不落库**（models/rooftop.py），根本推不出来。
+    "strategy_profit_after_ruin": frozenset({EVENT_LIQUIDATION}),
+    # 反向单：#11 顶级对冲（只在策略开仓后判）
+    "strategy_hedge_both_losing": frozenset({EVENT_STRATEGY_OPEN}),
+    # 黑天鹅预警：#12 我早有预料（只在策略状态跃迁时判，实际调用点是 pause）
+    "strategy_pause_before_black_swan": frozenset({EVENT_STRATEGY_STATUS}),
 }
 
 
@@ -249,6 +300,35 @@ def _num(context: Mapping[str, Any], key: str) -> Optional[Decimal]:
 def _flag(context: Mapping[str, Any], key: str) -> bool:
     """取一个布尔标记；只认真正的 True（避免 "false" 字符串被当真的）。"""
     return context.get(key) is True
+
+
+def _dec_or_none(value: Any) -> Optional[Decimal]:
+    """把 **trigger 里的参数** 转成 Decimal；缺失/无法解析返回 None。
+
+    ★ 与 `_num()` 的区别：`_num` 从 **ctx** 里按 key 取值（业务数据），
+      本函数直接接收一个值 —— 用于读 `trigger` 里的阀值
+      （如 `trig.get("min_cost")`）。
+
+    ★ 为何不直接 `Decimal(str(x))`：trigger 来自 JSONB，理论上可能被人
+      手工写成 `"abc"` / `null` / 嵌套 dict。成就判定**永不能抛异常**，
+      因此任何非法输入都返回 None，由 handler 判 False（宁可不发，不可乱发）。
+
+    ★ 为何拦掉 bool：`bool` 是 `int` 的子类，`True` 会被 `Decimal("True")` 前
+      当作 1 —— 那样 `min_cost: true` 这种错误配置会静默变成一个阀值 1。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        try:
+            return Decimal(str(value))
+        except (ArithmeticError, ValueError):
+            return None
+    if isinstance(value, str):
+        try:
+            return Decimal(value.strip())
+        except (ArithmeticError, ValueError):
+            return None
+    return None
 
 
 def _ge(context: Mapping[str, Any], key: str, threshold: Any) -> bool:
@@ -493,6 +573,189 @@ def _hit_news_reverse_win(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bo
     return _flag(ctx, "news_reverse_win")
 
 
+# ---------------------------------------------------------------------------
+# AI 量化（2026-10-18，A303）
+#
+# ★★ 全部保持**纯函数**（只读 ctx，不查库）。这不是洁癖，有三个实际好处：
+#   1) `test_empty_context_never_hits` 能逐条覆盖（那条断言要求空 ctx 一律 False）；
+#   2) 判定逻辑可脱离数据库单测（不需建表、不需会话）；
+#   3) 代价可控：每个调用点自己知道“这次发生了什么”，它算好一个原始值传进来
+#      比 handler 内部发 SQL 更便宜（策略 runner 每分钟对每个策略跑一次）。
+# ---------------------------------------------------------------------------
+def _hit_strategy_ai_cost_vs_pnl(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """账单类：#1 赛博包身工 / #2 反向印钞机 / #3 赛博叛徒。
+
+    三者本质是同一个谓词 `(ai_cost, pnl)` 的不同阀值，所以合用一个 type，
+    用 `mode` 区分（否则就是 3 份复制粘贴的 handler，改一处必漏另两处 = S8）。
+
+    ctx 需要：`ai_cost`（累计 AI 消耗，正数）、`strategy_pnl`（累计净盈亏，可负）
+    口径（Q2 拍板）：**单策略**，不是玩家全部策略汇总。
+
+    :param mode:
+      · ``negative``      —— cost > min_cost 且 pnl < 0            （#1）
+      · ``cost_over_pnl`` —— cost > pnl 且 cost > min_cost         （#2）
+      · ``small_loss``    —— |pnl| < max_abs_pnl 且 cost > min_cost（#3）
+                             ⚠ Q3 拍板：绝对值。若写成 `pnl > -100`，
+                             “赚了 50”也会命中，而成就叫“叛徒”（该亏不亏）。
+    """
+    cost = _num(ctx, "ai_cost")
+    pnl = _num(ctx, "strategy_pnl")
+    if cost is None or pnl is None:
+        return False
+
+    mode = str(trig.get("mode") or "negative")
+
+    # 所有 mode 都要求“花了不少算力”，否则新建策略的 0 消耗会直接命中 #3
+    min_cost = _dec_or_none(trig.get("min_cost"))
+    if min_cost is not None and cost <= min_cost:
+        return False
+
+    if mode == "negative":
+        return pnl < 0
+    if mode == "cost_over_pnl":
+        return cost > pnl
+    if mode == "small_loss":
+        max_abs = _dec_or_none(trig.get("max_abs_pnl"))
+        if max_abs is None:
+            return False
+        return abs(pnl) < max_abs
+    # 未知 mode：不猜，直接 False（宁可不解锁，也不乱发）
+    return False
+
+
+def _hit_strategy_status(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """状态类：#4 人工智障 / #7 赛博卒子 / #9 赛博久留美。
+
+    ctx 需要：`strategy_status`（字符串）；可选 `pool`、`balance`（由 build_context 补齐）。
+
+    ★ 为什么 #9 不单独加一个 type：它与 #4 是**同一个事件**（策略爆仓），
+      只多一个「主账户还有钱」的条件。而 `build_context` **本来就无条件写入
+      `ctx["balance"]`**（已有 42 条成就都要用它）→ 加个可选参数就够。
+    """
+    expected = trig.get("status")
+    if not expected:
+        return False
+    # 不比较枚举对象，统一比字符串：上下文可能来自 JSON
+    actual = ctx.get("strategy_status")
+    if actual is None:
+        return False
+    if str(getattr(actual, "value", actual)) != str(expected):
+        return False
+
+    # 可选条件：池子余额 ≤ max_pool（#7 赛博卒子）
+    if "max_pool" in trig:
+        if not _le(ctx, "pool", trig["max_pool"]):
+            return False
+
+    # 可选条件：主账户余额 ≥ min_balance（#9 赛博久留美）
+    if "min_balance" in trig:
+        if not _ge(ctx, "balance", trig["min_balance"]):
+            return False
+
+    return True
+
+
+def _hit_strategy_running_hours(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """#5 全自动睡后收入：单策略**连续**运行 ≥ hours 小时。
+
+    ctx 需要：`running_seconds`（本次连续运行秒数）。
+
+    ★ 为何不能直接拿 `now - created_at` 当运行时长：
+      创建后可能放三天才启动，且暂停/离线都不应该算作在跑。
+      真正的起点是 `strategies.started_at`（本轮新增的列，A303）。
+    ★ 为何取 `>=`：边界值（恰好 24 小时）也该发 —— 玩家掐着点看到的话，
+      差 1 秒不给会很别扭。
+    """
+    hours = _dec_or_none(trig.get("hours"))
+    if hours is None or hours <= 0:
+        return False
+    return _ge(ctx, "running_seconds", hours * Decimal("3600"))
+
+
+def _hit_strategy_all_tiers(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """#8 全栈韭菜：指定的每个 tier 都至少创建过策略并运行 ≥ min_seconds。
+
+    ctx 需要：`qualified_tiers`（已满足时长要求的 tier 字符串列表）。
+
+    ★ “运行 ≥ min_seconds”这个附加条件为何必要：
+      若只看“创建过”，玩家把三个策略都创建→立刻停止就能拿到成就，
+      那它就是一个「点了三次按钮」的成就，与“三种引擎都真正跑过”的叙事不符。
+    """
+    required = trig.get("tiers") or []
+    if not isinstance(required, (list, tuple, set, frozenset)) or not required:
+        return False
+    # 上下文里可能是 list / set / tuple，统一成集合比较
+    qualified = ctx.get("qualified_tiers")
+    if not isinstance(qualified, (list, tuple, set, frozenset)):
+        return False
+    return {str(t) for t in required} <= {str(t) for t in qualified}
+
+
+def _hit_strategy_deposit_large(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """#6 火力不足恐惧症：**单次**入金 ≥ min_amount。
+
+    ctx 需要：`deposit_amount`（本次入金金额，不是累计）。
+
+    ★ 为何是单次而不是累计：成就名里的“恐惧症”指的是“一次性灌一堆钱”这个动作，
+      而累计口径下玩家分 10 次各存 10 万也能凑够，那就不叫“单次入金”了。
+    """
+    min_amount = _dec_or_none(trig.get("min_amount"))
+    if min_amount is None:
+        return False
+    return _ge(ctx, "deposit_amount", min_amount)
+
+
+def _hit_strategy_profit_after_ruin(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """#10 肉身布吉，赛博深圳：主账户结局为 buji/rooftop 且**当前有策略在盈利地跑**。
+
+    ctx 需要：`outcome_code`（buji/stay/rooftop）、`profitable_running_count`（运行中且盈利的策略数）。
+
+    ★ 为何需要“还在 running”：若只看“有过盈利策略”，那么玩家三个月前赚过一笔、
+      现在全部停掉也能触发 —— 那就不是“赛博分身还在替你赚钱”了。
+    """
+    outcomes = trig.get("outcomes") or ["buji", "rooftop"]
+    if not isinstance(outcomes, (list, tuple, set, frozenset)):
+        return False
+    actual = ctx.get("outcome_code")
+    if actual is None or str(actual) not in {str(o) for o in outcomes}:
+        return False
+    return _ge(ctx, "profitable_running_count", 1)
+
+
+def _hit_strategy_hedge_both_losing(trig: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """#11 顶级对冲：手动单与策略仓方向相反，且两者都在亏。
+
+    ctx 需要：`hedge_both_losing`（布尔）—— 由**调用点**算好（要 join 持仓 + 现价）。
+
+    ★ 为何不在 handler 里查：handler 保持纯函数（见本节开头）。
+      而且这个判定需要「现价」与「两个域的钱包快照」，
+      调用点（trade 开仓后）恰好两样都已在手上，比在 handler 里重新取更便宜也更准。
+    """
+    return _flag(ctx, "hedge_both_losing")
+
+
+def _hit_strategy_pause_before_black_swan(
+    trig: Mapping[str, Any], ctx: Mapping[str, Any]
+) -> bool:
+    """#12 我早有预料：黑天鹅触发前 seconds 秒内有策略被**手动**暂停。
+
+    ctx 需要：`seconds_before_black_swan`（暂停时刻距上一次黑天鹅的秒数）。
+
+    ★ 必须要求 `>= 0`：若为负数，说明暂停发生在黑天鹅**之后** ——
+      那是“事后捶胸”，不是“早有预料”。只看 `<= seconds` 会把两者混为一谈。
+    ★ 为何“手动”：runner 的离线自动暂停不算 —— 人不在而自动暂停，
+      不可能“预料”到下一只黑天鹅，那是巧合而不是预知。
+      因此这个标记只由 API 层的 pause（玩家亲自点）传入。
+    """
+    seconds = _dec_or_none(trig.get("seconds", 60))
+    if seconds is None or seconds <= 0:
+        return False
+    actual = _num(ctx, "seconds_before_black_swan")
+    if actual is None:
+        return False
+    return Decimal("0") <= actual <= seconds
+
+
 #: type → 判定函数（与 constants.ACHIEVEMENT_TRIGGER_TYPES 必须一一对应）
 TRIGGER_HANDLERS: Dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], bool]] = {
     "liquidation": _hit_liquidation,
@@ -529,6 +792,16 @@ TRIGGER_HANDLERS: Dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], boo
     "insert_liquidation": _hit_insert_liquidation,
     "news_loss": _hit_news_loss,
     "news_reverse_win": _hit_news_reverse_win,
+
+    # ---- AI 量化（2026-10-18，A303）----
+    "strategy_ai_cost_vs_pnl": _hit_strategy_ai_cost_vs_pnl,
+    "strategy_status": _hit_strategy_status,
+    "strategy_running_hours": _hit_strategy_running_hours,
+    "strategy_all_tiers": _hit_strategy_all_tiers,
+    "strategy_deposit_large": _hit_strategy_deposit_large,
+    "strategy_profit_after_ruin": _hit_strategy_profit_after_ruin,
+    "strategy_hedge_both_losing": _hit_strategy_hedge_both_losing,
+    "strategy_pause_before_black_swan": _hit_strategy_pause_before_black_swan,
 }
 
 # 自检（导入期）：handler 表与白名单必须一致，否则「定义了但永远解锁不了」
@@ -667,10 +940,21 @@ async def build_context(
     session: AsyncSession,
     user: User,
     data: Optional[Mapping[str, Any]] = None,
+    *,
+    include_counters: bool = True,
 ) -> Dict[str, Any]:
     """组装判定上下文：**调用方 data 优先**，其次补齐 DB 计数器与账户信息。
 
     :param data: 业务写路径自己知道的数据（如 pnl / loss_pct / leverage / amount）
+    :param include_counters: 是否补 4 类 DB 计数器（爆仓 / 天台 / 贷款 / 导演强平）。
+        ★ 为什么需要这个开关（2026-10-18，A303）：
+          那 4 个计数器是 4 次 count 聚合，原本**无条件**执行（当时成就少、调用点也少）。
+          而 AI 量化成就一个都不用它们（它们看的是策略自己的字段），
+          却会由策略 runner 每分钟触发 —— 白白多 4 次查询 × N 个策略。
+          传 False 就跳过；默认 True 保持既有调用点行为不变。
+        ⚠️ 若将来某个策略类成就用到计数器，必须改成 True，否则它永远拿不到值。
+           （表现为“成就永远不解锁”，而不是报错 —— 所以这里只给一个开关、
+             而不是“自动判断”，避免引入“猜哪些 type 需要计数器”的隐式逻辑。）
     :return: 判定上下文 dict
 
     为什么要有 DB 补数这一步：
@@ -685,6 +969,10 @@ async def build_context(
     ctx.setdefault("initial_balance", settings.INITIAL_BALANCE)
     if user.reset_count is not None:
         ctx.setdefault("reset_count", user.reset_count)
+
+    if not include_counters:
+        # ★ 提前返回：4 个 count 聚合全跳过（策略类成就只用上面那三个账户字段）
+        return ctx
 
     # ---- DB 计数器（按需查询，避免无谓往返）----
     # 说明：这里只在「有未解锁成就可能用到该计数器」时才查，但为保持实现简单与可预测，
@@ -802,6 +1090,7 @@ async def safe_check_achievements(
     data: Optional[Mapping[str, Any]] = None,
     *,
     notify: bool = True,
+    include_counters: bool = True,
 ) -> List[UnlockedAchievement]:
     """check_achievements 的**永不抛异常**版本（业务写路径请用这个）。
 
@@ -814,7 +1103,9 @@ async def safe_check_achievements(
     :return: 新解锁的成就列表；异常时返回空列表
     """
     try:
-        return await check_achievements(session, user, event, data, notify=notify)
+        return await check_achievements(
+            session, user, event, data, notify=notify, include_counters=include_counters
+        )
     except Exception as exc:  # noqa: BLE001 - 成就失败不得影响主流程
         logger.warning("成就判定失败（已忽略，不影响本次操作）：%s", exc)
         return []
@@ -827,6 +1118,7 @@ async def check_achievements(
     data: Optional[Mapping[str, Any]] = None,
     *,
     notify: bool = True,
+    include_counters: bool = True,
 ) -> List[UnlockedAchievement]:
     """检查并解锁成就（业务写路径在动作完成后调用）。
 
@@ -835,6 +1127,7 @@ async def check_achievements(
     :param event:   业务事件名（EVENT_* 之一）
     :param data:    本次事件的数据（如 pnl / leverage / amount）
     :param notify:  是否通过 WebSocket 推送（测试 / 批处理可关掉）
+    :param include_counters: 是否补 4 类 DB 计数器（策略类成就传 False，见 build_context）
     :return: 本次**新解锁**的成就列表（已解锁的不再返回）
 
     流程：
@@ -866,7 +1159,7 @@ async def check_achievements(
     }
 
     # ---- 2. 上下文 ----
-    context = await build_context(session, user, data)
+    context = await build_context(session, user, data, include_counters=include_counters)
 
     # ---- 3. 逐条判定 ----
     newly: List[UnlockedAchievement] = []

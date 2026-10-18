@@ -495,6 +495,14 @@ async def finalize_liquidation(
             "closed_count": len(result.closed),
             "is_insolvent": result.is_insolvent,
             "action_code": action.code,
+            # ★ #10 肉身布吉，赛博深圳（A303）需要“主账户结局”与
+            #   “当前有无盈利的策略在跑”。两者在这里都是现成的：
+            #     · outcome_code = action.code（buji / stay / rooftop），
+            #       而 buji/stay **不落库**（models/rooftop.py），
+            #       所以只能在这一刻、在算出 action 的这个函数里传出去；
+            #     · profitable_running_count 由下面一行查（见 _count_profitable_running）。
+            "outcome_code": action.code,
+            "profitable_running_count": await _count_profitable_running(session, user.id),
         },
     )
     if action.code == "rooftop":
@@ -511,6 +519,32 @@ async def finalize_liquidation(
         )
 
     return result
+
+
+async def _count_profitable_running(session: AsyncSession, user_id: int) -> int:
+    """统计该用户“正在运行 且 累计盈亏 > 0”的策略数（成就 #10 用）。
+
+    ★ 为什么用 cumulative_pnl 而不是浮盈：
+      成就叙事是“AI 还在替你赚钱”，那是一个**已实现的战绩**；
+      用浮盈的话，一笔刚好在赚但还没平仓的单会把成就提前发出去，
+      而下一秒回落了也收不回来（成就不可撤销）。
+    ★ 只统计 running：玩家把策略停了就不叫“赛博分身还在赚钱”。
+    ★ 查询失败返回 0（= 不发成就），不影响爆仓主流程。
+    """
+    try:
+        from sqlalchemy import func, select
+
+        from app.models.strategy import Strategy, StrategyStatus
+
+        stmt = select(func.count(Strategy.id)).where(
+            Strategy.user_id == int(user_id),
+            Strategy.status == StrategyStatus.RUNNING,
+            Strategy.cumulative_pnl > 0,
+        )
+        return int((await session.execute(stmt)).scalar() or 0)
+    except Exception as exc:  # noqa: BLE001 - 成就是副作用，不能影响强平
+        logger.debug("统计盈利策略数失败（成就判定按 0 处理）：%s", exc)
+        return 0
 
 
 async def force_liquidate_for_loan(
@@ -980,4 +1014,20 @@ async def liquidate_strategy(
     #
     #   ⚠️ 仍只 flush、不 commit：事务边界由调用方（爆仓巡检任务）掌握。
     await session.flush()
+
+    # ---- 成就（2026-10-18，A303）----
+    #
+    #  #4 人工智障 / #9 赛博久留美：策略状态变成了 liquidated。
+    #    ⚠️ 必须在 flush **之后**：handler 读的是 ctx 里的值（这里显式传），
+    #      但 #9 要的 balance 来自 user 对象，与 flush 无关；
+    #      放后面是为了保证“先落库、再发奖”—— 万一后面抛异常，
+    #      事务回滚时成就也会一起回滚，不会出现“钱没平、成就先发了”。
+    #  ⚠️ 用 try 包住：成就失败绝不能把一次已完成的强平报成失败。
+    try:
+        from app.services.strategy_achievements import notify_status_change
+
+        await notify_status_change(session, user, strategy)
+    except Exception as exc:  # noqa: BLE001 - 成就失败不影响强平
+        logger.debug("策略 %s 的爆仓成就判定失败（已忽略）：%s", strategy.id, exc)
+
     return result

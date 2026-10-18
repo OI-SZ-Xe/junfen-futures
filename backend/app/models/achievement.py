@@ -9,14 +9,21 @@
 #       {"type": "liquidation", "count": 1}
 #       {"type": "loss_pct", "value": 0.5}
 #       {"type": "leverage", "value": 1000}
-#   已确认的 type 取值（设计文档 5.3.2 全部成就）：
+#   已确认的 type 取值（设计文档 5.3.2 全部成就 + 2026-10-18 A303 的 8 个量化 type）：
 #     liquidation, loan, negative, rooftop, loss_pct, balance_double, profit_pct,
 #     balance_zero, daily_profit_pct, daily_loss_pct, win_streak, loss_streak,
 #     loss_pct_continue, reopen_within, reset_3_no_buji_no_rooftop, reset_3_all_buji,
 #     reset_3_all_rooftop, leverage, leverage_win, leverage_loss, loan_repay_within,
 #     interest_over_principal, sell_lowest_3, buy_highest_3, stable_loss_10,
 #     no_trade_1h, trade_4h, trade_2_5am, reset, liquidation_within,
-#     director_liquidate, insert_liquidation, news_loss, news_reverse_win
+#     director_liquidate, insert_liquidation, news_loss, news_reverse_win,
+#     # ---- AI 量化（A303，2026-10-18）----
+#     strategy_ai_cost_vs_pnl, strategy_status, strategy_running_hours,
+#     strategy_all_tiers, strategy_deposit_large, strategy_profit_after_ruin,
+#     strategy_hedge_both_losing, strategy_pause_before_black_swan
+#   共 42 个（原 34 + 新增 8）。
+#   ⚠️ 上面的清单是**注释**，不是真源 —— 真源是 constants.ACHIEVEMENT_TRIGGER_TYPES，
+#      且导入期会与下列三张表做一致性自检（不同步直接报错，不会静默）。
 #   这些取值属于配置数据、未来还会扩充，故**不做成数据库枚举**，
 #   只在 app/constants.py 里维护常量集合，避免每次加成就都要写迁移。
 # - user_achievements 使用复合主键 (user_id, achievement_id)：

@@ -4,12 +4,12 @@
 # 测试策略
 # ------------------------------------------------------------------
 #   分三层：
-#     1) 常量与定义完整性 —— 42 条、8 类、白名单与 handler 一一对应
-#     2) check_trigger 纯函数 —— **42 条成就逐条判定**：
+#     1) 常量与定义完整性 —— 总条数、分类份数、白名单与 handler 一一对应
+#     2) check_trigger 纯函数 —— **每条成就逐条判定**：
 #        每条给一份「应命中」的数据 + 一份「空数据应不命中」
 #     3) 解锁流程（异步、内存 SQLite）—— 写 user_achievements、幂等、广播容错
 #
-# 【为什么 42 条要逐条测】
+# 【为什么每条都要逐条测】
 #   成就的坑不在「逻辑难」，而在「trigger.type 写了但没人实现」——
 #   那种情况玩家永远解不开该成就，而且**不报错**。
 #   逐条给数据能保证：每个 type 都有对应的 handler 且判定方向正确（该 True 时 True）。
@@ -27,6 +27,7 @@ from sqlalchemy import select
 from app.constants import (
     ACHIEVEMENTS,
     ACHIEVEMENT_TRIGGER_TYPES,
+    EXPECTED_ACHIEVEMENT_COUNT,
     HIDDEN_ACHIEVEMENT_COUNT,
 )
 from app.models.achievement import Achievement, UserAchievement
@@ -42,6 +43,12 @@ from app.services.achievement import (
     EVENT_RESET,
     EVENT_ROOFTOP,
     EVENT_SETTLEMENT,
+    # ---- AI 量化（A303）_----
+    EVENT_STRATEGY_CLOSE,
+    EVENT_STRATEGY_DEPOSIT,
+    EVENT_STRATEGY_OPEN,
+    EVENT_STRATEGY_RUN,
+    EVENT_STRATEGY_STATUS,
     TRIGGER_EVENTS,
     TRIGGER_HANDLERS,
     check_achievements,
@@ -55,7 +62,7 @@ from app.services.achievement import (
 
 
 # ===========================================================================
-# 42 条成就 × 「应命中」的数据
+# 每条成就 × 「应命中」的数据
 # ---------------------------------------------------------------------------
 # 结构：code → (event, data)
 # 说明：这里的数据是**精心构造的最小触发集**，用来逐条验证判定方向。
@@ -112,6 +119,42 @@ TRIGGER_CASES: Dict[str, Tuple[str, Dict[str, Any]]] = {
     "insert_victim": (EVENT_LIQUIDATION, {"insert_caused_liquidation": True}),
     "news_victim": (EVENT_SETTLEMENT, {"news_caused_loss": True}),
     "reverse_news": (EVENT_SETTLEMENT, {"news_reverse_win": True}),
+
+    # ---------- 赛博量化（A303，12 条）_----------
+    #
+    # ★ 这里的数据是“最小触发集”，数值取自 constants.py 里对应 trigger 的阀值。
+    # ★ 注意 #1/#2/#3 共用同一个 trigger.type（`strategy_ai_cost_vs_pnl`），
+    #   靠 `mode` 区分。三条各自给一份数据，所以两边只差一个参数就能覆盖：
+    #   “同一个 type 下不同 mode 的判定互不污染”这件事也被测到了。
+    # 账单类（单策略口径，拍板 Q2）
+    "cyber_worker": (EVENT_STRATEGY_CLOSE, {"ai_cost": 15000, "strategy_pnl": -500}),
+    "reverse_money_printer": (EVENT_STRATEGY_CLOSE, {"ai_cost": 8000, "strategy_pnl": 6000}),
+    # ★ pnl = -50（绝对值 < 100）—— Q3 拍板口径
+    "cyber_traitor": (EVENT_STRATEGY_CLOSE, {"ai_cost": 6000, "strategy_pnl": -50}),
+    # 状态类
+    "artificial_idiot": (EVENT_STRATEGY_STATUS, {"strategy_status": "liquidated"}),
+    "cyber_pawn": (
+        EVENT_STRATEGY_STATUS,
+        {"strategy_status": "insufficient_funds", "pool": 50},
+    ),
+    "cyber_kurumi": (
+        EVENT_STRATEGY_STATUS,
+        {"strategy_status": "liquidated", "balance": 200000},
+    ),
+    # 时长 / 入金
+    "passive_income": (EVENT_STRATEGY_RUN, {"running_seconds": 86400}),
+    "full_stack_leek": (EVENT_STRATEGY_RUN, {"qualified_tiers": ["T1", "T2", "T3"]}),
+    "firepower_anxiety": (EVENT_STRATEGY_DEPOSIT, {"deposit_amount": 1000000}),
+    # 剧情彩蛋
+    # ★ #10 用 EVENT_LIQUIDATION（不是 strategy_*）：判定时刻是“主账户被判为
+    #   buji/rooftop”那一刻，而那个信息只在 finalize_liquidation 里存在
+    #   （buji/stay 不落库）。
+    "flesh_buji_cyber_shenzhen": (
+        EVENT_LIQUIDATION,
+        {"outcome_code": "buji", "profitable_running_count": 1},
+    ),
+    "top_hedge": (EVENT_STRATEGY_OPEN, {"hedge_both_losing": True}),
+    "foreseen": (EVENT_STRATEGY_STATUS, {"seconds_before_black_swan": 30}),
 }
 
 
@@ -141,13 +184,15 @@ async def unlocked_codes(session, user_id: int) -> set[str]:
 # 组 1：常量与定义完整性
 # ===========================================================================
 class TestDefinitions:
-    """验证目标：42 条定义与 34 个 trigger.type 的映射关系完整、无遗漏。"""
+    """验证目标：全部成就定义与 trigger.type 的映射关系完整、无遗漏。"""
 
-    def test_all_42_specs_have_trigger_case(self):
+    def test_all_specs_have_trigger_case(self):
         """★ 测试覆盖度自检：每条成就都必须有对应的「应命中」用例。
 
         这条断言的价值：以后新增成就（往 constants.py 里加一条）而忘了加测试，
         它会立刻失败，而不是让新成就静默地没有测试。
+        ★ 本轮（A303）加了 12 条成就，它确实当场变红并点名了 12 个 code ——
+          这正是它应该做的事。
         """
         defined = {spec.code for spec in ACHIEVEMENTS}
         covered = set(TRIGGER_CASES)
@@ -161,7 +206,9 @@ class TestDefinitions:
         assert ACHIEVEMENT_TRIGGER_TYPES == set(TRIGGER_HANDLERS), (
             f"白名单与实现不一致：缺少 {sorted(ACHIEVEMENT_TRIGGER_TYPES - set(TRIGGER_HANDLERS))}"
         )
-        assert len(TRIGGER_HANDLERS) == 34
+        # ★ 不再写死 type 数量：数量从白名单派生（S33）。
+        #   “数量对得上”本身没有独立价值 —— 上面那条集合相等才是真判据。
+        assert len(TRIGGER_HANDLERS) == len(ACHIEVEMENT_TRIGGER_TYPES)
 
     def test_every_trigger_type_has_event_mapping(self):
         """每个 trigger.type 都必须声明「由哪些事件驱动」。"""
@@ -188,13 +235,13 @@ class TestDefinitions:
         visible = get_all_achievements()
         everything = get_all_achievements(include_hidden=True)
 
-        assert len(everything) == 42
-        assert len(visible) == 42 - HIDDEN_ACHIEVEMENT_COUNT
+        assert len(everything) == EXPECTED_ACHIEVEMENT_COUNT
+        assert len(visible) == EXPECTED_ACHIEVEMENT_COUNT - HIDDEN_ACHIEVEMENT_COUNT
         assert all(not spec.hidden for spec in visible)
 
 
 # ===========================================================================
-# 组 2：check_trigger 逐条判定（42 条 × 命中 / 不命中）
+# 组 2：check_trigger 逐条判定（每条 × 命中 / 不命中）
 # ===========================================================================
 class TestTriggerPositive:
     """验证目标：每条成就在「构造数据」下都能命中。"""
@@ -203,7 +250,7 @@ class TestTriggerPositive:
         "code", sorted(TRIGGER_CASES), ids=sorted(TRIGGER_CASES)
     )
     def test_trigger_hits(self, code):
-        """★ 42 条成就逐条：给定「应命中」数据 → True。"""
+        """★ 每条成就逐条：给定「应命中」数据 → True。"""
         event, data = TRIGGER_CASES[code]
         spec = next(s for s in ACHIEVEMENTS if s.code == code)
         assert check_trigger(spec.trigger, event, data) is True, (
@@ -216,7 +263,7 @@ class TestTriggerNegative:
 
     @pytest.mark.parametrize("code", sorted(TRIGGER_CASES), ids=sorted(TRIGGER_CASES))
     def test_empty_context_never_hits(self, code):
-        """★ 42 条成就逐条：空上下文 → 一律 False。
+        """★ 每条成就逐条：空上下文 → 一律 False。
 
         这条比「正向命中」更重要：它保证成就不会因为「缺少判断」而乱解锁。
         （例如 balance 取不到时，`None <= 0` 若没做防护就会 TypeError 或误判。）
@@ -229,7 +276,7 @@ class TestTriggerNegative:
 
     @pytest.mark.parametrize("code", sorted(TRIGGER_CASES), ids=sorted(TRIGGER_CASES))
     def test_wrong_event_never_hits(self, code):
-        """★ 42 条成就逐条：事件不对口 → False（防止「串味」）。
+        """★ 每条成就逐条：事件不对口 → False（防止「串味」）。
 
         例如平仓事件不应解锁「借款类」成就，即使数据里恰好带了 amount。
         """

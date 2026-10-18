@@ -34,6 +34,7 @@ __all__ = [
     "StrategyCreateRequest",
     "StrategyAmountRequest",
     "StrategyParamsUpdateRequest",
+    "StrategyPasswordRequest",
     "StrategyOut",
     "StrategyLogOut",
     "StrategyDetailResponse",
@@ -147,6 +148,22 @@ class StrategyParamsUpdateRequest(BaseModel):
     """
 
     params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class StrategyPasswordRequest(BaseModel):
+    """只需二次密码的操作（目前只有「强制平仓」）。
+
+    ★ 为什么强制平仓要密码（2026-10-18，A302）
+      它会**立即按市价兑现**策略仓的浮亏/浮盈，且会打乱 AI 的持仓节奏：
+      这是不可撤销的资金动作（没有任何“撤销平仓”的接口）。
+      与入金 / 出金 / 解锁 / 创建的敏感度同级 —— 而这四个都要密码。
+
+    ★ 为什么不复用 StrategyAmountRequest：那个的 amount 是必填且 gt=0。
+      若强行复用，前端为了发一个“平仓”请求得编一个假金额（例如 1），
+      而那个字段在后端根本不会被读 —— 下一个人会以为金额有意义。
+    """
+
+    password: str = Field(min_length=1, max_length=128, description="登录密码（二次确认）")
 
 
 # ===========================================================================

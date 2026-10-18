@@ -213,6 +213,32 @@ class Strategy(IdMixin, TimestampMixin, Base):
         comment="状态：idle/running/paused/stopped/liquidated/insufficient_funds",
     )
 
+    #: **本次**开始运行的时刻（进入 running 时写，离开 running 时不写）。
+    #:
+    #: ★★ 为什么必须有这一列（2026-10-18，A303）—— 现有三列都算不出「运行了多久」：
+    #:   · `created_at`  —— 是**创建**时刻，策略可能创建后放了三天才启动；
+    #:   · `last_run_at` —— 每轮 AI 分析都刷新，只有一个值、没有起点；
+    #:   · `updated_at`  —— 带 `onupdate=func.now()`，**任何**写都会刷新
+    #:     （池子变动、累计盈亏、last_run_at……）→ `now - updated_at` 恒 ≈ 0。
+    #:   而成就「全自动睡后收入」（连续运行 > 24h）与「全栈韭菜」
+    #:   （每个引擎都运行过 > 1 分钟）都依赖真正的运行时长。
+    #:
+    #: ★ 语义边界（很重要，决定成就判定是否可靠）：
+    #:   · **只在 idle/paused/insufficient_funds → running 时写**；
+    #:   · `pause` / `stop` / 爆仓 / 离线自动暂停 **都不清除**它 ——
+    #:     它表示「本次运行从什么时候开始」。玩家暂停再恢复会**重写**它
+    #:     （那是新的一次运行）；这样「连续运行时长」才不会把暂停期间算进去。
+    #:   · `resume` 也写（pause 之后继续跑 = 新的一次连续运行）。
+    #:   ⇒ 所以 `status='running'` 与 `started_at IS NOT NULL` 同时成立时，
+    #:     `now - started_at` 就是**本次连续运行**的时长，且不含暂停。
+    #:   ⚠️ 它与「离线自动暂停」的关系：离线暂停会把 status 改成 paused，
+    #:     于是时长判定自然失效（不会把离线时间算成运行），无需额外字段。
+    started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime,
+        nullable=True,
+        comment="本次开始运行的时刻（进入 running 时写；用于连续运行时长类成就）",
+    )
+
     #: 当前策略仓的快照（{position_id, symbol, side, quantity, entry_price} 或 NULL）。
     #:
     #: ★★ 它**不是真源** —— 真源是 `positions` 表里 strategy_id 匹配且 status='open' 的行。

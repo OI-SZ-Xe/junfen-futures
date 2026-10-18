@@ -48,7 +48,9 @@ import { createApp, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 import StrategyPanel from '../src/views/Strategy/StrategyPanel.vue'
+import { useStrategyStore } from '../src/stores/strategy'
 import {
+  calls,
   resetStrategyApiStub,
   setDetail,
   setLogs,
@@ -86,6 +88,22 @@ function textOf(node: any): string {
 /** 严格取文本（**不**压缩空白）：用于断言"数字列里没有任何符号" */
 function rawText(node: any): string {
   return (node?.textContent ?? '').trim()
+}
+
+/**
+ * 点一个节点（派发 click）。
+ *
+ * ★ 容 null：若某个回归把按钮改没了，前面的 check 已经报 ❌，
+ *   这里绝不能再抛 TypeError —— 崩溃会**中断后续断言**，
+ *   于是只能看到“第一条红”，真正的失败清单看不全（docs/09 坑 15）。
+ */
+async function click(node: any): Promise<void> {
+  if (!node) {
+    await flush()
+    return
+  }
+  node.dispatchEvent({ type: 'click', target: node })
+  await flush()
 }
 
 const ROOT = __PROJECT_ROOT__
@@ -144,6 +162,9 @@ async function mountPanel() {
 
   return {
     container,
+    // ★ 把 store 也交回去：有些断言（如“平仓后状态不变”）看 DOM 不可靠（面板没有 status 的 testid），
+    //   而 DOM 文本又会被其它文案干扰。
+    store: useStrategyStore(),
     unmount: () => {
       app.unmount()
       container.parentNode?.removeChild(container)
@@ -340,6 +361,157 @@ async function main(): Promise<void> {
       'B4 ★ 三个 Strategy 页面都能滚（本缺陷的成因就是它们与其余 23 页不一致）',
       `${scrollable.length}/${pages.length}：${scrollable.map((p) => p.split('/').pop()).join(', ')}`,
     )
+  }
+
+  // ==========================================================================
+  section('C 组 · 强制平仓（A302）：按钮可见 / 密码确认 / 钱回池子')
+  // ==========================================================================
+  //
+  // ★★ 这组测试盯的是一个**推翻旧设定**的功能：
+  //   以前“策略仓不支持手动平仓”导致 AI 扛单时玩家三个动作全被卡死
+  //   （不能平、不能停、不能出金）。现在放开平仓，最需要防的回归是：
+  //     · 按钮又变回置灰/消失，或者旧文案又回来（玩家又不知道怎么救资金）；
+  //     · 平仓误改策略状态（running 被改成 paused —— 那就不是“打断”而是“接管”）；
+  //     · 平仓不写日志（玩家点完看不到任何回馈，会以为没生效）。
+  {
+    // ---- C1~C3：有持仓时的静态契约（读真实组件源码） ----
+    const panelSrc = readFileSync(join(ROOT, 'src/views/Strategy/StrategyPanel.vue'), 'utf8')
+    // ★ 判断“旧文案已删”必须**先剔掉 HTML 注释**：
+    //   本次改动的说明性注释里就写着旧文案（“旧设计写的是「策略仓不支持手动平仓」”），
+    //   不剔注释就会假红 —— 而这正是 docs/09 坑 9 那一类
+    //   （注释里提到某个词，被当成了代码里在用那个词）。
+    const panelTemplate = panelSrc
+      .slice(panelSrc.indexOf('<template>'))
+      .replace(/<!--[\s\S]*?-->/g, '')
+    check(
+      panelSrc.includes('data-testid="strategy-force-close"'),
+      'C1 ★ 面板里有「强制平仓」按钮',
+    )
+    check(
+      !panelTemplate.includes('不支持手动平仓'),
+      'C2 ★★ 旧文案「策略仓不支持手动平仓」已从模板删干净（它正是这次要去掉的死锁来源）',
+    )
+    check(
+      panelTemplate.includes('强制平仓会打断 AI 交易节奏，平仓后释放的资金将退回池子。'),
+      'C3 警告文案存在且一字不差',
+    )
+
+    // ---- 挂真实组件（有持仓） ----
+    resetStrategyApiStub()
+    setDetail(detailPayload(SCREENSHOT_INCOME))
+    setLogs([])
+    const { container, store: panelStore, unmount } = await mountPanel()
+
+    const btn = container.querySelector('[data-testid="strategy-force-close"]')
+    check(btn !== null, 'C4 有持仓时按钮**真的渲染出来**了（不是只有源码里写着）')
+    check(
+      btn !== null && !btn.hasAttribute('disabled'),
+      'C5 按钮初始可用（不是 disabled 状态）',
+    )
+    check(
+      textOf(btn).includes('强制平仓'),
+      'C6 按钮文案是「强制平仓」',
+      `"${textOf(btn)}"`,
+    )
+    // ★ 警告文案要在页面上（不是只在源码注释里）
+    check(
+      textOf(container).includes('强制平仓会打断 AI 交易节奏'),
+      'C7 页面正文里能看到警告文案',
+    )
+    // ★ 旧文案必须从渲染结果里消失（不只源码）
+    check(
+      !textOf(container).includes('不支持手动平仓'),
+      'C8 ★ 渲染结果里也不再有「不支持手动平仓」',
+    )
+
+    // ---- C9~C10：点按钮 → 弹密码窗，且不显示金额输入 ----
+    await click(btn)
+    const modalText = textOf(document.body)
+    check(
+      modalText.includes('确认强制平仓'),
+      'C9 点击后弹出密码确认窗（标题为「确认强制平仓」）',
+    )
+    check(
+      container.querySelector('[data-testid="strategy-amount-input"]') === null &&
+        document.body.querySelector('[data-testid="strategy-amount-input"]') === null,
+      'C10 ★ 弹窗里**没有**金额输入框（强制平仓 = 全部，给了金额框会让人以为能部分平）',
+    )
+
+    // ---- C11~C13：确认 → 调接口 → 状态不变、占用保证金归零、日志出现 ----
+    // ★ 用 data-testid 而不是 `input[type="password"]`：
+    //   本项目 DOM 桩（scripts/dom-shim.mjs）只实现了简易选择器，
+    //   “标签名 + 属性”的复合选择器会返回 null（会得到一条**假失败**）。
+    const input = document.body.querySelector('[data-testid="strategy-password-input"]')
+    check(input !== null, 'C11 密码输入框存在')
+    if (input) {
+      input.value = 'correct-password'
+      input.dispatchEvent({ type: 'input', target: input })
+      await flush()
+    }
+    // 点弹窗里的确认按钮
+    const confirmBtn = document.body.querySelector('[data-testid="strategy-password-confirm"]')
+    await click(confirmBtn)
+
+    check(
+      calls.filter((c: any) => c.fn === 'forceClose').length === 1,
+      'C12 ★ 真正调了 forceClose 接口一次',
+      JSON.stringify(calls.map((c: any) => c.fn)),
+    )
+
+    // ★★ 关键：平仓后策略**仍然是 running**（这是“打断而不是接管”的核心语义）
+    //
+    //   ★ 为何用两条判据而不是只看 DOM 文案：
+    //     面板没有 status 的 data-testid，DOM 文字又会被其它文案干扰。
+    //   ★ 为何还要看 `calls`（只断言最终 status 不够）：
+    //     有一种很常见的“好心回归” —— 实现里先调 forceClose、再“顺便”调 pause
+    //     （“平了仓当然应该停一下”）。真后端会把 status 改成 paused，
+    //     那时最终状态断言也会红；但**在替身里**只能靠“有没有发过 pause”看出来。
+    //     （替身的 forceClose 刻意不改 status，就是为了让这条判据有效。）
+    check(
+      panelStore.strategy?.status === 'running',
+      'C13a ★★ 平仓后策略状态仍是 running',
+      `status=${panelStore.strategy?.status}`,
+    )
+    const statusCalls = calls
+      .map((c: any) => c.fn)
+      .filter((f: string) => ['start', 'pause', 'resume', 'stop'].includes(f))
+    check(
+      statusCalls.length === 0,
+      'C13b ★★ 强制平仓**没有偷发**状态流转请求（不把“打断”做成“接管”）',
+      statusCalls.length ? JSON.stringify(statusCalls) : '无 start/pause/resume/stop',
+    )
+
+    // 占用保证金归零 + 池子变大（钱回池子）
+    const afterMargin = container.querySelector('[data-testid="strategy-income-margin"]')
+    check(
+      afterMargin !== null && !rawText(afterMargin).includes('49,617,498.12'),
+      'C14 ★ 平仓后占用保证金不再是原来的 4961 万',
+      afterMargin ? `"${rawText(afterMargin)}"` : 'node=null',
+    )
+
+    const logList = container.querySelector('[data-testid="strategy-logs"]')
+    check(
+      logList !== null && textOf(logList).includes('玩家强制平仓'),
+      'C15 ★ 日志里出现「玩家强制平仓」（否则玩家看不到回馈，会以为没生效）',
+      logList ? `"${textOf(logList).slice(0, 80)}"` : 'node=null',
+    )
+
+    unmount()
+
+    // ---- C16：无持仓时按钮不显示 ----
+    // ★ 为什么这条重要：若按钮在无仓时也显示，玩家点下去会拿到 400“当前没有可平仓的策略仓”，
+    //   看起来就像“功能坏了”（而且他刚刚什么都没做错）。
+    resetStrategyApiStub()
+    setDetail(
+      detailPayload({ ...SCREENSHOT_INCOME, occupied_margin: 0, pool_balance: 49612536.46 }),
+    )
+    setLogs([])
+    const second = await mountPanel()
+    check(
+      second.container.querySelector('[data-testid="strategy-force-close"]') === null,
+      'C16 ★ 无持仓时按钮**不渲染**（避免点了必然失败的按钮）',
+    )
+    second.unmount()
   }
 
   finish()

@@ -41,6 +41,12 @@ from app.models.position import Position
 from app.models.strategy import Strategy, StrategyLog
 from app.models.user import User
 from app.services import market
+from app.services.strategy_achievements import (
+    notify_close,
+    notify_open,
+    notify_run,
+    notify_status_change,
+)
 from app.services.position import close_position, money, open_only
 from app.services.strategy_engine import (
     Signal,
@@ -272,6 +278,9 @@ async def _run_strategy_once(
             "你离线了，策略已自动暂停（重新上线后点「恢复」继续）",
             {"reason": "offline"},
         )
+        # ★ 状态跃迁成就（A303）。这里**必须** manual_pause=False：
+        #   离线自动暂停不算「我早有预料」——人不在，谈不上预判黑天鹅。
+        await _notify_status_safe(session, strategy)
         return None
 
     # ---- 2. 算力是否够（预检）----
@@ -286,6 +295,8 @@ async def _run_strategy_once(
             {"pool": str(pool), "cost": str(cost)},
         )
         await _notify_insufficient(strategy)
+        # ★ 成就 #7 赛博卒子（“算力不足且池子 < 100”）就挂在这里。
+        await _notify_status_safe(session, strategy)
         return None
 
     # ---- 3. 取 K 线（★ 在扣费之前，见文件头的顺序说明）----
@@ -390,6 +401,13 @@ async def _do_buy(
     pool: Decimal,
 ) -> None:
     """按信号开仓。"""
+    # ★ 成就 #11 需要 User 对象（safe_check_achievements 的签名要求）。
+    #   这**不是**多一次查询：place_order 内部已经 `session.get(User, ...)`，
+    #   而 AsyncSession 的 identity map 会把同一个主键的第二次 get 变成内存命中。
+    user = await session.get(User, strategy.user_id)
+    if user is None:  # pragma: no cover - 策略不可能属于一个不存在的用户
+        return
+
     qty = compute_target_quantity(pool, price, signal.target_pct)
     if qty <= 0:
         log_event(
@@ -462,6 +480,14 @@ async def _do_buy(
         },
     )
 
+    # ★ 成就：#11 顶级对冲（A303）。
+    #   挂在**开仓之后**：这个成就需要“策略仓存在”才有意义，
+    #   而开仓是它出现的唯一时刻。
+    #   为此每次开仓会多一次查询（取该用户全部持仓）——
+    #   开仓本身已经写了好几张表（order / trade / position），
+    #   多一次索引查询在这里不是瓶颈（且“开仓”是稀疏事件，不是每 tick）。
+    await notify_open(session, user, strategy)
+
 
 async def _do_sell(
     session: AsyncSession,
@@ -516,17 +542,32 @@ async def _do_sell(
         },
     )
 
+    # ★ 成就：#1 赛博包身工 / #2 反向印钞机 / #3 赛博叛徒（A303）。
+    #   ★ 必须在 cumulative_pnl 已更新之后（上面循环里刚改完）。
+    #   ★ 只平了 0 笔时不判：那说明没有仓，盈亏没变，判了也是白查两次。
+    if closed_qty > 0:
+        await notify_close(session, user, strategy)
+
 
 # ===========================================================================
 # 批量运行
 # ===========================================================================
 async def run_all_strategies(session: AsyncSession) -> int:
-    """跑一遍所有 running 的策略。
+    """跑一遍所有 running 的策略，并在结尾按**用户**巡检一次时长类成就。
 
     :return: 实际执行过的策略数（不含被跳过/失败的）
 
     ★ 单条策略的异常在这里被吞掉并写日志：
       一条坏掉的策略不能让别人家的 AI 一起停摆。
+
+    ★★ 为什么时长类成就（#5 / #8）放在这里、而**不**放在 run_strategy 里：
+      run_strategy 对**每条策略**跑一次（每分钟 N 次），
+      而这两个成就的判定对象是“玩家”与“他全部策略的集合”。
+      放进去 = N 个策略 × 每分钟各判一次，而结果完全重复。
+      这里聚合后按 user 去重，每分钟每个玩家只判一次。
+
+    ★ 为何**不**放进 tick：tick 是 500ms（每秒 2 次），
+      而成就判定含 2 次数据库查询 —— 那会是每秒 4 次无意义查询。
     """
     stmt = select(Strategy).where(Strategy.status == StrategyStatus.RUNNING)
     strategies: List[Strategy] = list((await session.execute(stmt)).scalars().all())
@@ -534,7 +575,13 @@ async def run_all_strategies(session: AsyncSession) -> int:
         return 0
 
     ran = 0
+    # ★ 收集本次真正跑过的 user_id（而不是全部 running 的）——
+    #   被跳过的策略（离线/异常）也属于该玩家，时长巡检仍应跑；
+    #   但连一次都没跑过的玩家没必要查。
+    touched_user_ids: List[int] = []
     for strategy in strategies:
+        if int(strategy.user_id) not in touched_user_ids:
+            touched_user_ids.append(int(strategy.user_id))
         try:
             await run_strategy(session, strategy)
             ran += 1
@@ -554,7 +601,32 @@ async def run_all_strategies(session: AsyncSession) -> int:
                 )
             except Exception:  # noqa: BLE001 - 日志失败绝不外抛
                 logger.exception("策略 %s 的异常日志写入失败", strategy.id)
+
+    # ---- 时长类成就巡检（每个玩家一次）----
+    #   ⚠️ 单独包 try：巡检失败绝不能把这一轮已完成的策略运行回报成失败
+    #      （调度器会据此写 degraded 日志，见 tick_task）。
+    try:
+        await _check_run_achievements(session, touched_user_ids)
+    except Exception as exc:  # noqa: BLE001 - 成就失败不影响策略运行
+        logger.debug("时长类成就巡检失败（已忽略）：%s", exc)
+
     return ran
+
+
+async def _check_run_achievements(session: AsyncSession, user_ids: Sequence[int]) -> None:
+    """按 user 聚合运行时长类成就（#5 全自动睡后收入 / #8 全栈韭菜）。
+
+    ★ 为什么要重查该玩家**全部**策略（而不是复用上面的 running 列表）：
+      「全栈韭菜」要算“曾经跑过”的 tier —— 已停止/暂停的策略也算，
+      只看 running 的会永远凑不齐三个引擎。
+    """
+    for user_id in user_ids:
+        user = await session.get(User, int(user_id))
+        if user is None:  # pragma: no cover
+            continue
+        stmt = select(Strategy).where(Strategy.user_id == int(user_id))
+        owned: List[Strategy] = list((await session.execute(stmt)).scalars().all())
+        await notify_run(session, user, owned)
 
 
 # ===========================================================================
@@ -567,6 +639,23 @@ async def _strategy_positions(session: AsyncSession, strategy: Strategy) -> List
     return await fetch_open_positions_in_scope(
         session, strategy.user_id, None, strategy_id=strategy.id
     )
+
+
+async def _notify_status_safe(session: AsyncSession, strategy: Strategy) -> None:
+    """runner 内部的「状态跃迁 → 成就判定」小封装。
+
+    ★ 为什么要包一层而不是直接调 notify_status_change：
+      它需要 `User` 对象，而 runner 里的两个早退点（离线 / 算力不足）
+      都是“能少查一次就少查一次”的热路径。包一层之后：
+        · User 用 session.get（place_order / 其它地方已加载 → identity map 命中）；
+        · 取不到 User 就安静跳过（成就是副作用，不能因此改变策略行为）。
+
+    ★ 这里**永远 manual_pause=False**（runner 里没有“玩家亲手暂停”这回事）。
+    """
+    user = await session.get(User, strategy.user_id)
+    if user is None:  # pragma: no cover
+        return
+    await notify_status_change(session, user, strategy)
 
 
 async def _notify_insufficient(strategy: Strategy) -> None:

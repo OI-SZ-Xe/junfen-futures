@@ -60,7 +60,7 @@ const store = useStrategyStore()
 const strategyId = computed(() => Number(route.params.id))
 
 /** 密码弹窗的用途（null = 关闭） */
-const dialog = ref<'deposit' | 'withdraw' | null>(null)
+const dialog = ref<'deposit' | 'withdraw' | 'force_close' | null>(null)
 /** 入金/出金金额 */
 const amount = ref<number>(100)
 
@@ -173,6 +173,19 @@ function openDialog(kind: 'deposit' | 'withdraw'): void {
 async function confirmAmount(password: string): Promise<void> {
   const kind = dialog.value
   if (!kind || !strategy.value) return
+
+  // ★ 强制平仓不需要金额（且金额输入框在弹窗里是不渲染的），
+  //   所以必须在下面那道“金额必须为正”的守卫**之前**分流 ——
+  //   否则会因为 amount 无意义而被 return，按钮看起来像“点了没反应”。
+  if (kind === 'force_close') {
+    const closed = await store.forceClose(strategy.value.id, password)
+    if (closed) {
+      dialog.value = null
+      syncTalkTimer()
+    }
+    return
+  }
+
   const value = Number(amount.value)
   if (!Number.isFinite(value) || value <= 0) return
 
@@ -607,9 +620,38 @@ function pnlClass(value: number): string {
             <span class="num-mono">{{ formatMoney(strategy.occupied_margin) }}</span>
             点。
           </p>
+
+          <!--
+            ★★ 「强制平仓」与警告文案（2026-10-18 A302）
+
+            旧设计写的是「策略仓不支持手动平仓」。它的本意是“AI 是玩家的代理，
+            玩家不插手它的仓”，但实测后果是：AI 一旦扛单，玩家
+            **三个动作全部被同一个前置条件卡死** ——
+              平仓（旧设定禁止）、停止（要求无仓）、出金（要求无仓）。
+            资金被永久锁在一笔无法干预的仓里，只能等 AI 自己想通。
+            这不是拟真，是死锁。
+
+            按钮用 danger 色：它是一个**不可撤销**的资金动作
+            （没有任何“撤销平仓”接口），且会立即把浮亏变成实亏。
+          -->
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="min-h-touch rounded-btn border border-danger px-3 text-body font-medium text-danger disabled:opacity-50"
+              data-testid="strategy-force-close"
+              :disabled="store.pendingAction !== null"
+              @click="dialog = 'force_close'"
+            >
+              强制平仓
+            </button>
+            <span class="text-caption text-warning">
+              强制平仓会打断 AI 交易节奏，平仓后释放的资金将退回池子。
+            </span>
+          </div>
+
           <p class="mt-1 text-caption text-text-secondary">
-            策略仓<span class="text-text-primary">不支持手动平仓</span>：平仓只能由 AI 自己发出卖出信号。
-            （手动平仓会让 AI 与自己判断不一致，下一分钟的信号就会算错。）
+            AI 下一轮分析会发现没有持仓，并按新信号重新开仓。
+            平仓不会改变策略的运行状态。
           </p>
         </div>
         <p v-else class="text-body text-text-secondary">当前无持仓。</p>
@@ -667,17 +709,27 @@ function pnlClass(value: number): string {
       </section>
     </template>
 
-    <!-- ================= 入金 / 出金密码确认 ================= -->
+    <!-- ================= 入金 / 出金 / 强制平仓 密码确认 ================= -->
     <PasswordConfirm
       :model-value="dialog !== null"
-      :title="dialog === 'deposit' ? '确认入金' : '确认出金'"
+      :title="
+        dialog === 'deposit' ? '确认入金' : dialog === 'withdraw' ? '确认出金' : '确认强制平仓'
+      "
       :description="
         dialog === 'deposit'
           ? '将从主账户转入策略池。策略池与手动仓完全隔离。'
-          : '将把资金从策略池转回主账户。还有持仓时无法出金。'
+          : dialog === 'withdraw'
+            ? '将把资金从策略池转回主账户。还有持仓时无法出金。'
+            : '将按当前市价立即平掉策略仓，浮亏将变成实亏，且无法撤销。释放的资金退回策略池。'
       "
-      :confirm-text="dialog === 'deposit' ? '入金' : '出金'"
-      :loading="store.pendingAction === 'deposit' || store.pendingAction === 'withdraw'"
+      :confirm-text="
+        dialog === 'deposit' ? '入金' : dialog === 'withdraw' ? '出金' : '强制平仓'
+      "
+      :loading="
+        store.pendingAction === 'deposit' ||
+        store.pendingAction === 'withdraw' ||
+        store.pendingAction === 'forceClose'
+      "
       :error="store.error"
       @update:model-value="(open: boolean) => { if (!open) dialog = null }"
       @confirm="confirmAmount"
@@ -687,8 +739,12 @@ function pnlClass(value: number): string {
           金额与密码是同一个决策的两半，玩家需要看着金额输密码。
           放外面会被遮罩盖住（z-index 必然低于弹窗）；
           抬到弹窗上面又会变成不可键盘导航的叠层。
+
+        ★ 强制平仓没有金额：这个动件的“数量”就是“全部”。
+          若也渲染一个金额框，玩家会以为可以部分平仓
+          （而后端不传 quantity = 全平，两边的理解会错开）。
       -->
-      <template #extra>
+      <template v-if="dialog !== 'force_close'" #extra>
         <label class="mb-1 block text-caption text-text-secondary">
           {{ dialog === 'deposit' ? '入金金额（点）' : '出金金额（点）' }}
         </label>

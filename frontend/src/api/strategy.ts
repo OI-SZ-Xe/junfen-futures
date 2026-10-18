@@ -11,6 +11,7 @@
  *   POST /api/strategy/{id}/deposit      入金（需二次密码）
  *   POST /api/strategy/{id}/withdraw     出金（需二次密码）
  *   POST /api/strategy/{id}/start|pause|resume|stop   状态流转
+ *   POST /api/strategy/{id}/force_close  强制平仓（需二次密码，2026-10-18 A302）
  *
  * ★★ 三个必须知道的契约点
  *
@@ -148,11 +149,39 @@ export function resumeStrategy(id: number): Promise<StrategyActionResponse> {
 /**
  * 停止（终态）。
  *
- * ★ 有持仓时后端拒绝（`STRATEGY_HAS_POSITION`），因为策略仓**禁止手动平仓**：
- *   停止后既没有 AI 来平、玩家也平不了，那笔仓会永久卡在账户里。
+ * ★ 有持仓时后端拒绝（`STRATEGY_HAS_POSITION`），因为停止是终态：
+ *   停止后 AI 不再跑，也没有任何后续动作会去平这笔仓。
+ *   ⇒ 提示文案应引导玩家先点「强制平仓」（A302 起可用）。
  */
 export function stopStrategy(id: number): Promise<StrategyActionResponse> {
   return request.post<StrategyActionResponse>(`/strategy/${id}/stop`, {})
+}
+
+/**
+ * 强制平仓：玩家亲手平掉策略仓（需二次密码）。
+ *
+ * ★★ 语义是「打断」，不是「接管」（2026-10-18 A302）
+ *   · 只平**当前这一笔仓**，**不改策略状态**：
+ *       running → 仍 running，AI 下一轮看到没仓会按新信号重新开仓；
+ *       paused / insufficient_funds → 仍是那个状态，由玩家决定何时恢复。
+ *   · 钱走 `to_pool=True`：保证金 + 盈亏 − 手续费退回**策略池**，
+ *     不碰主账户（与 AI 自己平仓同一条路径）。
+ *
+ * ★ 为什么“强制”：旧的叙事是“AI 是代理，玩家不能插手它的仓”，
+ *   但实际后果是 AI 扛单时玩家**什么都做不了**（不能平、不能停、不能出金），
+ *   资金被永久锁在仓里。三个动作被同一个前置条件卡住 = 死锁。
+ *
+ * ★ 没持仓时后端返回 400（`STRATEGY_HAS_POSITION`）而不是“平了 0 笔”：
+ *   按钮只在有仓时显示，走到那里说明状态已经变了（如 AI 刚好同一秒自己平了），
+ *   提示“当前没有持仓”比一个假成功更不容易让人误解。
+ */
+export function forceCloseStrategy(
+  id: number,
+  password: string,
+): Promise<StrategyActionResponse> {
+  return request.post<StrategyActionResponse>(`/strategy/${id}/force_close`, {
+    password,
+  })
 }
 
 // ===========================================================================
@@ -211,8 +240,12 @@ export function describeStrategyError(error: unknown): string {
       return apiError.message || '当前状态不允许该操作'
 
     case ERROR_CODES.STRATEGY_HAS_POSITION:
-      // ★ 必须说“等什么”，否则玩家会以为是自己操作错了
-      return '策略还有未平的持仓，请等 AI 平仓后再操作'
+      // ★ 必须说“等什么/先做什么”，否则玩家会以为是自己操作错了。
+      //   注意两种情况共用同一个 code：
+      //     · withdraw / stop → “先强制平仓或等 AI 平仓”
+      //     · force_close 本身 → “当前没有持仓”（后端 message 已写准，直接用它）
+      //   后端 message 区分了这两种，所以这里优先回传它。
+      return apiError.message || '策略还有未平的持仓，请先强制平仓或等 AI 平仓'
 
     case ERROR_CODES.INSUFFICIENT_BALANCE:
       return '主账户余额不足'

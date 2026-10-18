@@ -35,6 +35,7 @@ import {
   fetchStrategyMarket as apiFetchMarket,
   fetchStrategyLogs as apiFetchLogs,
   pauseStrategy as apiPause,
+  forceCloseStrategy as apiForceClose,
   resumeStrategy as apiResume,
   startStrategy as apiStart,
   stopStrategy as apiStop,
@@ -304,6 +305,40 @@ export const useStrategyStore = defineStore('strategy', () => {
   const resume = (id: number) => transition('resume', id, apiResume)
   const stop = (id: number) => transition('stop', id, apiStop)
 
+  /**
+   * 强制平仓（需密码，2026-10-18 A302）。
+   *
+   * ★★ 为什么不复用 `transition()`
+   *   `transition` 只做 `applyStrategy`（同步持仓/池子/占用保证金）
+   *   + 刷新市场。但强制平仓还多做了一件事：**后端写了一条策略日志**
+   *   （“玩家强制平仓”）。若不重新拉详情，玩家点完平仓后
+   *   「AI 分析日志」里不会出现这条 —— 他会以为没生效（或者以为是 AI 平的）。
+   *   而日志是他说服自己“钱确实回来了”的主要依据。
+   *
+   * ★ 为什么不等下一次 10 秒轮询：面板本来就会定时刷新，但那最多 10 秒的
+   *   空窗里玩家会反复点按钮（而后端第二次会返回 400“当前没有可平仓的策略仓”），
+   *   看起来就像“点了没反应、再点就报错”。立即重拉一次最便宜。
+   */
+  async function forceClose(id: number, password: string): Promise<boolean> {
+    const result = await run('forceClose', async () => {
+      const data = await apiForceClose(id, password)
+      applyStrategy(data.strategy)
+      // 先重拉详情（拿新的 occupied_margin + 新的 income）
+      await fetchDetail(id)
+      // ★★ 再重拉日志：面板的日志列表绑的是 `store.logs`（由 fetchLogs 填），
+      //   **不是** `current.logs` —— 只刷详情的话，后端刚写的那条
+      //   “玩家强制平仓”不会出现在界面上。
+      //   而本页**没有定时轮询日志**（只在 onMounted 与状态流转后拉），
+      //   所以漏这一步的后果是：玩家点完平仓，日志里永远看不到任何回馈，
+      //   只能看到数字变了 —— 而“钱确实回来了”这件事他主要是靠日志确认的。
+      //   （这条是 test:strategy-panel 的 C15 抓出来的，不是我先想到的。）
+      await fetchLogs(id, 100)
+      void fetchMarket()
+      return true as const
+    })
+    return result !== false
+  }
+
   // =========================================================================
   // 内部：把新策略对象写回详情
   // =========================================================================
@@ -373,6 +408,7 @@ export const useStrategyStore = defineStore('strategy', () => {
     pause,
     resume,
     stop,
+    forceClose,
     clearError,
     resetCurrent,
   }
