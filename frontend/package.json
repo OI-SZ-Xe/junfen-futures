@@ -47,7 +47,8 @@
     "test:broadcast-scope": "node scripts/run-test-broadcast-scope.mjs",
     "test:director-script": "node scripts/run-test-director-script.mjs",
     "test:strategy-nav": "node scripts/run-test-strategy-nav.mjs",
-    "test:settlement-list": "node scripts/run-test-settlement-list.mjs"
+    "test:settlement-list": "node scripts/run-test-settlement-list.mjs",
+    "test:strategy-panel": "node scripts/run-test-strategy-panel.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

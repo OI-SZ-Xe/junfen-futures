@@ -136,6 +136,10 @@ const STEPS = [
     label: '结算单列表（50 条渲染进 DOM / null 字段安全 / 高度链不塌陷）',
   },
   {
+    script: 'test:strategy-panel',
+    label: '策略面板（页面可滚 / 账单数字列纯数字 / 盈亏恒等式 + 差额警告）',
+  },
+  {
     script: 'test:strategy-nav',
     label: '策略页导航（活跃策略卡片可点 / 入金出金暂停停止可达 / 终态能取回余额）',
   },

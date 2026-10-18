@@ -134,7 +134,14 @@ function unlockCostText(item: StrategyMarketItem): string {
 </script>
 
 <template>
-  <div class="mx-auto w-full px-3 py-4 desktop:px-6">
+    <!--
+    ★ 根容器必须自带 h-full + overflow-y-auto（2026-10-18，A301）
+      本页与 StrategyPanel 是同一批写的，一起漏了 —— 全项目 26 个页面里
+      **只有这 3 个**没有 h-full/overflow，其余 23 个都有。
+      后果：页面被挂在 App.vue 的 <main class="... overflow-hidden"> 里，
+      内容超过可视区就被**直接剪掉**，且没有滚动条、不报错。
+  -->
+  <div class="scrollbar-thin mx-auto h-full w-full overflow-y-auto px-3 py-4 desktop:px-6">
     <!-- ================= 标题 ================= -->
     <header class="mb-4">
       <h1 class="text-title-lg text-text-primary">AI 量化策略</h1>

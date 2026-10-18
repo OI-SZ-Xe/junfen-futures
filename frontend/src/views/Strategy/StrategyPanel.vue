@@ -218,6 +218,22 @@ function timeText(value: string | null | undefined): string {
   }
 }
 
+/**
+ * 总权益 = 池子可用 + 占用保证金。
+ *
+ * ★★ 为什么必须多显示这一个数（2026-10-18，A301）
+ *   玩家看到「入金 1 亿、池子余额 4900 万」时的第一反应是**钱丢了**：
+ *   因为界面上只有“可用”一个数，而“占用”那个数被一个装饰性的“−”
+ *   前缀弄成了看起来像**负数**的 `−49,617,498.12`。
+ *   实际上钱没丢：4900 万可用 + 4961 万占用 ≈ 9923 万权益（另 77 万是亏的）。
+ *   ⇒ 把“可用 / 占用 / 合计”三个数放在一起，才能回答“钱去哪了”。
+ */
+const totalEquity = computed(() => {
+  const data = store.income
+  if (!data) return 0
+  return data.pool_balance + data.occupied_margin
+})
+
 /** 盈亏上色（红涨绿跌，与项目口径一致） */
 function pnlClass(value: number): string {
   if (value > 0) return 'text-up'
@@ -227,7 +243,32 @@ function pnlClass(value: number): string {
 </script>
 
 <template>
-  <div class="mx-auto w-full px-3 py-4 desktop:px-6">
+  <!--
+    ★★★ 根容器必须自己滚（2026-10-18，A301）
+
+    【症状】面板底部的「AI 分析日志」被页面底部直接截断，也**没有滚动条**。
+
+    【根因】本页面是路由组件，直接被挂在 App.vue 的
+        <main class="min-h-0 flex-1 overflow-hidden">
+      里。`main` 的 `overflow-hidden` 是故意的（它给内部页面一个**确定高度**）。
+      但本页旧的根 div 只有 `mx-auto w-full px-3 py-4 desktop:px-6`：
+        · 没有 `h-full`   → 高度=内容高（日志一多就长出 main）
+        · 没有 `overflow` → 没有任何元素能在内部滚
+      ⇒ 长出去的部分被 main 的 `overflow-hidden` **直接剪掉**，而且**不报错**。
+
+    【为什么它是孤例】全项目 26 个页面里，**只有 3 个 Strategy 页**是
+      `mx-auto w-full px-3 py-4`（其余 23 个都带 `h-full`，
+      大部分还带 `overflow-y-auto`）。它们是在同一批里写的，一起漏了。
+
+    【修法：整页滚动】本页内容（状态 → 账单 → 按钮 → 参数 → 策略仓 → 日志）
+      是一条**纵向阅读流**，没有需要独立滚动的子区块 → 整页滚最自然。
+        · `h-full`      给一个确定高度（否则 overflow 不会生效 —— 同 S9）
+        · `overflow-y-auto` 内容超过可视区时在本元素内部滚
+        · `scrollbar-thin` 与 Profile / SettlementList 同一套滚动条样式
+    ⚠️ 这里**不能**只给某个子卡片（如日志列表）加 `h-[400px]`：
+      日志条数不定，固定高会让短日志时留大片空白、长日志时又需要两次滚动。
+  -->
+  <div class="scrollbar-thin mx-auto h-full w-full overflow-y-auto px-3 py-4 desktop:px-6">
     <button
       type="button"
       class="mb-3 text-body text-accent hover:underline"
@@ -314,57 +355,172 @@ function pnlClass(value: number): string {
         {{ store.error }}
       </div>
 
-      <!-- ================= 数值卡片（含合计校验） ================= -->
+      <!--
+        ================= 数值卡片（含合计校验） =================
+
+        ★★★ 这份账单的展示规则（2026-10-18，A301）
+
+        【旧展示为什么会被误读】
+          旧模板写的是 `−{{ formatMoney(occupied) }}`。那个“−”是**装饰性前缀**
+          （意思是“这项从池子扣出”），但和数字连在一起后就变成“−49,617,498.12”，
+          任何人都会读成**负数**。玩家因此得出“占用保证金是负数，数学崩了”的结论。
+
+          而实际数据是：
+              入金     100,000,000.00
+            − 消耗            27.00
+            + 盈亏      −769,938.42
+            − 占用    49,617,498.12    ← 正数，约占入金 49.6%（就是 50% 仓位）
+            = 池子余额  49,612,536.46    ← 恒等式精确成立（差额 0.0000000000）
+
+          也就是说：**账是对的，界面在骗人。**
+
+        【新展示的三条规则】
+          1. 运算符放进**独立窄列**（w-3），数字列只放**纯数字**。
+             这样“−”永远不会被读成符号 —— 与会计表格同一做法。
+          2. 金额一律用 `formatMoney(Math.abs(x))`：正负由运算符列表达，
+             不靠数字自带符号。否则“负数项”会变成 `−-769,938.42`（双重负号）。
+          3. 多一行**总权益**（可用 + 占用）与一行**显式等式**：
+             直接回答“钱去哪了”，而不是让玩家自己做减法。
+      -->
       <section
         v-if="store.income"
         class="mb-3 rounded-card border border-border bg-bg-secondary p-4"
         data-testid="strategy-income"
       >
-        <div class="mb-2 flex items-baseline justify-between">
-          <span class="text-body text-text-secondary">池子余额</span>
-          <span class="num-mono text-num-md text-text-primary">
+        <!-- 顶部：可用 / 合计（两个大数） -->
+        <div class="mb-1 flex items-baseline justify-between">
+          <span class="text-body text-text-secondary">
+            池子可用
+            <span class="text-[11px] text-text-disabled">（平仓后退回）</span>
+          </span>
+          <span
+            class="num-mono text-num-md text-text-primary"
+            data-testid="strategy-pool-balance"
+          >
             {{ formatMoney(store.income.pool_balance) }} 点
           </span>
         </div>
+        <div class="mb-2 flex items-baseline justify-between">
+          <span class="text-caption text-text-secondary">
+            总权益
+            <span class="text-[11px] text-text-disabled">（可用 + 占用）</span>
+          </span>
+          <span
+            class="num-mono text-body text-text-primary"
+            data-testid="strategy-total-equity"
+          >
+            {{ formatMoney(totalEquity) }} 点
+          </span>
+        </div>
 
-        <dl class="space-y-1 text-caption">
-          <div class="flex justify-between">
-            <dt class="text-text-secondary">入金</dt>
-            <dd class="num-mono text-text-primary">
-              {{ formatMoney(store.income.deposited_total) }}
+        <dl class="space-y-1 border-t border-border/60 pt-2 text-caption">
+          <!-- 入金 -->
+          <div
+            class="flex items-center justify-between gap-2"
+            :aria-label="`入金 加上 ${formatMoney(Math.abs(store.income.deposited_total))}`"
+          >
+            <dt class="flex-1 text-text-secondary">入金</dt>
+            <span class="w-3 shrink-0 text-right text-text-disabled">+&nbsp;</span>
+            <dd
+              class="num-mono w-32 shrink-0 text-right text-text-primary"
+              data-testid="strategy-income-deposited"
+            >
+              {{ formatMoney(Math.abs(store.income.deposited_total)) }}
             </dd>
           </div>
-          <div class="flex justify-between">
-            <dt class="text-text-secondary">累计 AI 消耗</dt>
-            <dd class="num-mono text-text-primary">
-              −{{ formatMoney(store.income.ai_cost) }}
+
+          <!-- 累计 AI 消耗 -->
+          <div
+            class="flex items-center justify-between gap-2"
+            :aria-label="`累计 AI 消耗 减去 ${formatMoney(Math.abs(store.income.ai_cost))}`"
+          >
+            <dt class="flex-1 text-text-secondary">累计 AI 消耗</dt>
+            <span class="w-3 shrink-0 text-right text-text-disabled">−&nbsp;</span>
+            <dd
+              class="num-mono w-32 shrink-0 text-right text-text-primary"
+              data-testid="strategy-income-ai-cost"
+            >
+              {{ formatMoney(Math.abs(store.income.ai_cost)) }}
             </dd>
           </div>
-          <div class="flex justify-between">
-            <dt class="text-text-secondary">累计交易盈亏</dt>
-            <dd class="num-mono" :class="pnlClass(store.income.trading_pnl)">
+
+          <!-- 累计交易盈亏（本身可正可负 → 符号跟着真实值，运算符列留空） -->
+          <div
+            class="flex items-center justify-between gap-2"
+            :aria-label="`累计交易盈亏 ${formatSigned(store.income.trading_pnl)}`"
+          >
+            <dt class="flex-1 text-text-secondary">累计交易盈亏</dt>
+            <span class="w-3 shrink-0 text-right text-text-disabled">
+              {{ store.income.trading_pnl < 0 ? '\u00a0' : '+\u00a0' }}
+            </span>
+            <dd
+              class="num-mono w-32 shrink-0 text-right"
+              :class="pnlClass(store.income.trading_pnl)"
+              data-testid="strategy-income-pnl"
+            >
               {{ formatSigned(store.income.trading_pnl) }}
             </dd>
           </div>
-          <div class="flex justify-between">
-            <dt class="text-text-secondary">占用保证金</dt>
-            <dd class="num-mono text-text-primary">
-              −{{ formatMoney(store.income.occupied_margin) }}
+
+          <!-- 占用保证金（★ 正数 + 明确说明它去哪了） -->
+          <div
+            class="flex items-center justify-between gap-2"
+            :aria-label="`占用保证金 减去 ${formatMoney(Math.abs(store.income.occupied_margin))}`"
+          >
+            <dt class="flex-1 text-text-secondary">
+              占用保证金
+              <span class="text-[11px] text-text-disabled">（已从池子划出）</span>
+            </dt>
+            <span class="w-3 shrink-0 text-right text-text-disabled">−&nbsp;</span>
+            <dd
+              class="num-mono w-32 shrink-0 text-right text-text-primary"
+              data-testid="strategy-income-margin"
+            >
+              {{ formatMoney(Math.abs(store.income.occupied_margin)) }}
             </dd>
           </div>
         </dl>
 
         <!--
+          显式等式（而不是让玩家自己做减法）。
+          ★ 值与前面各行**同源**（都读 store.income）—— 不能在这里另算一份，
+            否则等式与上面几行可能不一致（S8：同一个量两套口径）。
+        -->
+        <p
+          class="mt-2 border-t border-border/60 pt-2 text-[11px] leading-relaxed text-text-disabled"
+          data-testid="strategy-income-equation"
+        >
+          校验：可用 = 入金 − 消耗 {{ store.income.trading_pnl < 0 ? '−' : '+' }} 盈亏 −
+          占用<br />
+          <span class="num-mono">
+            {{ formatMoney(Math.abs(store.income.deposited_total)) }} −
+            {{ formatMoney(Math.abs(store.income.ai_cost)) }}
+            {{ store.income.trading_pnl < 0 ? '−' : '+' }}
+            {{ formatMoney(Math.abs(store.income.trading_pnl)) }} −
+            {{ formatMoney(Math.abs(store.income.occupied_margin)) }}
+            = {{ formatMoney(store.income.pool_balance) }}
+          </span>
+        </p>
+
+        <!--
           ★ 合计校验：只有五项来自后端时它才有意义（见文件头说明）。
             不一致时**只提示，不阻断** —— 它的价值是让人看到异常，
             而不是替玩家做决定（他可能正需要立刻平仓）。
+          ★ 这条提示**必须带上差额**：只说“有差异”等于让玩家自己去对账，
+            而他正因为对不上才来看这里。
+          ★ 实测：正常数据（用户截的那组）差额为 **0.0000000000**。
         -->
         <p
           v-if="!store.incomeBalanced"
-          class="mt-2 text-[11px] text-warning"
+          class="mt-2 rounded-btn bg-warning/10 px-2 py-1.5 text-[11px] text-warning"
           data-testid="strategy-income-mismatch"
         >
-          对账不一致：入金 − AI 消耗 + 盈亏 − 保证金 与池子余额有差异，请刷新页面。
+          对账不一致：等式右边与池子可用相差
+          <span class="num-mono" data-testid="strategy-income-delta">
+            {{ formatSigned(store.incomeDelta) }}
+          </span>
+          点。这通常意味着有一笔资金变动没有同步到账单（例如刚成交/刚平仓），
+          刷新页面可重新拉取；若持续存在请联系管理员。
         </p>
       </section>
 

@@ -112,21 +112,43 @@ export const useStrategyStore = defineStore('strategy', () => {
   const income = computed(() => current.value?.income ?? null)
 
   /**
-   * 合计校验是否通过。
+   * 合计校验的**差额**（expected − pool_balance）；无数据时为 null。
    *
    * 入金 − AI 消耗 + 交易盈亏 − 占用保证金 == 池子余额
    *
-   * ★ 精度：金额是浮点数，用 0.01 作为容差（4 位小数口径下足够）。
+   * ★★ 为什么把差额单独暴露（2026-10-18，A301）
+   *   旧实现只有一个布尔，不一致时界面只能写“有差异，请刷新页面”——
+   *   但玩家看到的实际问题是“钱就在那里，你说错了那错在哪？”
+   *   而差额本身就能回答他（例如正好等于一笔没退还的保证金）。
+   *   布尔 + 差额必须来自**同一个计算**：前端不得在页面里另算一份（那是 S8）。
+   *
    * ★ 这个校验**有意义**：五项里有三项来自不同来源（字段 / 实时查询），
-   *   不一致就说明某处口径错了 —— 它不是一个自我满足的恒等式
+   *   不一致就说明某处口径错了 —— 它不是个自我满足的恒等式
    *   （见 backend/app/schemas/strategy.py 的 StrategyIncomeSummary 说明）。
+   */
+  const incomeDelta = computed<number | null>(() => {
+    const data = income.value
+    if (!data) return null
+    const expected =
+      data.deposited_total - data.ai_cost + data.trading_pnl - data.occupied_margin
+    return expected - data.pool_balance
+  })
+
+  /**
+   * 合计校验是否通过。
+   *
+   * ★ 容差为什么是**相对感知**的（2026-10-18，A301）：
+   *   金额量级可达 1e8，而 JS 的 Number 是 float64（约 15~16 位有效数字）。
+   *   在 1e8 量级下“分”级的浮点噪声约 1e-8，绝对容差 0.01 仍然够用；
+   *   但量级再抬（或后端改更高精度序列化）就可能**误报**。
+   *   因此取 max(0.01, |池子| × 1e-9)——正常情况仍是 0.01（比分更严）。
    */
   const incomeBalanced = computed<boolean>(() => {
     const data = income.value
-    if (!data) return true
-    const expected =
-      data.deposited_total - data.ai_cost + data.trading_pnl - data.occupied_margin
-    return Math.abs(expected - data.pool_balance) < 0.01
+    const delta = incomeDelta.value
+    if (!data || delta === null) return true
+    const tolerance = Math.max(0.01, Math.abs(data.pool_balance) * 1e-9)
+    return Math.abs(delta) <= tolerance
   })
 
   // =========================================================================
@@ -337,6 +359,7 @@ export const useStrategyStore = defineStore('strategy', () => {
     activeStrategyCode,
     strategy,
     income,
+    incomeDelta,
     incomeBalanced,
     // actions
     fetchMarket,
