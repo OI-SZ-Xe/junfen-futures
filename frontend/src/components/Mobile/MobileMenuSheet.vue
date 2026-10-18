@@ -285,6 +285,7 @@ async function handleLogout(): Promise<void> {
           v-for="item in mainItems"
           :key="item.name + item.label"
           :to="{ name: item.name, params: item.params, query: item.query }"
+          :data-tour="item.mobileTour ?? item.tour"
           class="flex min-h-touch items-center gap-3 rounded-btn px-3 transition-colors"
           :class="
             isActive(item)

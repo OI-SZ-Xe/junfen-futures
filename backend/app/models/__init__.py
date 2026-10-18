@@ -50,6 +50,8 @@ from app.models.base import (
     PositionStatus,
     RooftopReason,
     SettlementReason,
+    StrategyLogKind,
+    StrategyStatus,
     TimestampMixin,
     UpdatedAtMixin,
     UserRole,
@@ -67,6 +69,7 @@ from app.models.order import Order
 from app.models.position import Position
 from app.models.rooftop import RooftopRecord
 from app.models.settlement import Settlement
+from app.models.strategy import Strategy, StrategyLog, StrategyUnlock
 from app.models.tick import Tick
 from app.models.trade import Trade
 from app.models.user import User
@@ -95,6 +98,8 @@ __all__ = [
     "EventType",
     "RooftopReason",
     "DirectorApplicationStatus",
+    "StrategyStatus",
+    "StrategyLogKind",
     # ---- 数据表 ----
     "User",
     "Channel",
@@ -114,4 +119,8 @@ __all__ = [
     "RooftopRecord",
     "DirectorLog",
     "DirectorApplication",
+    # ---- AI 量化策略（2026-10-16）----
+    "Strategy",
+    "StrategyUnlock",
+    "StrategyLog",
 ]

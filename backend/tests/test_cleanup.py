@@ -563,12 +563,27 @@ class TestSchedulerWiring:
         assert "ticks" in job.name  # 名字里看得见是干什么的
 
     def test_registered_job_count_matches_reality(self):
-        """日志里的任务数量必须与实际注册数一致（不能写死数字）。
+        """已注册的任务集合必须与模块声明的 JOB_* 常量集合**完全相同**。
 
         ★ 这是一个真实的历史缺陷：`register_jobs` 之前的日志写死了 `7`，
           而实际注册的任务数已经变了 —— 日志会**静默说谎**，
           而它正是排查「任务到底挂上没有」时第一眼看的东西。
-          现在改成 `len(target.get_jobs())`，这条断言把这点钉住。
+          产品侧已改成 `len(target.get_jobs())`，本用例把这点钉住。
+
+        ★★ 2026-10-18 为什么从 `== 8` 改成集合比对
+          旧写法本身就是它 docstring 里反对的东西：写死了数字。
+          AI 策略那轮加了 `JOB_STRATEGY`（→ 9 个），这里没跟着改，于是变红。
+
+          为什么不直接改成 `== 9`：
+          数字只能告诉你数量对不对，**说不了是哪一个**。下面两种真实缺陷
+          数量都是 9，`== 9` 全部放行：
+            · 声明了 `JOB_STRATEGY` 却忘了 `add_job`（漏挂一个任务）；
+            · 挂了任务却漏写常量（名字对不上，其它地方 `get_job()` 取不到）。
+          集合双向比对则两边都能抓到，且**新增任务时不用改测试**。
+
+          这刚好也是“数量又硬编码一遍 = 错”的一个例子：
+          调度器里已经有一份真源（`scheduler.__all__` 里的 JOB_* 名字），
+          测试里再写一个数字等于把同一信息拷了一份，必然漂。
         """
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -577,9 +592,21 @@ class TestSchedulerWiring:
         s = AsyncIOScheduler()
         sched.register_jobs(s)
         source = inspect.getsource(sched.register_jobs)
-        # 断言不再对数量写死（用 get_jobs() 现算）
+        # 产品侧日志不得写死数量（用 get_jobs() 现算）
         assert "len(target.get_jobs())" in source
-        assert len(s.get_jobs()) == 8, f"预期 8 个任务，实际 {len(s.get_jobs())}"
+
+        # ★ 真源 1：模块声明的任务 id 常量（JOB_*）
+        declared = {
+            getattr(sched, name) for name in sched.__all__ if name.startswith("JOB_")
+        }
+        # ★ 真源 2：调度器里实际注册的 job id
+        registered = {job.id for job in s.get_jobs()}
+
+        assert registered == declared, (
+            f"调度器与 JOB_* 常量不一致：\n"
+            f"  声明了但没注册: {declared - registered}\n"
+            f"  注册了但没声明: {registered - declared}"
+        )
 
     def test_task_exports_are_wired(self):
         """包出口也能拿到清理任务（`from app.tasks import run_tick_cleanup`）。"""

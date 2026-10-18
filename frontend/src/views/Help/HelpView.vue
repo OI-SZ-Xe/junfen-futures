@@ -51,6 +51,10 @@ const chapters: Chapter[] = [
   { id: 'leverage', icon: '⚖️', title: '杠杆是什么' },
   { id: 'liquidation', icon: '💥', title: '什么时候会爆仓' },
   { id: 'loan', icon: '🏦', title: '贷款规则' },
+  // ★ AI 量化策略（2026-10-16）：插在「贷款规则」之后、「三种结局」之前。
+  //   放在这里的理由：它排在“钱”的几章（杠杆/爆仓/贷款）之后、
+  //   结局之前 —— 玩家已经知道怎么亏钱了，再看一个“会自己亏钱的东西”才看得懂。
+  { id: 'ai-strategy', icon: '🤖', title: 'AI 量化策略' },
   { id: 'endings', icon: '🚪', title: '三种结局' },
   // ★ 新增：考试事件（插在「三种结局」与「常见问题」之间，见模板里的 help-events 段）
   { id: 'events', icon: '📝', title: '考试事件' },
@@ -495,7 +499,181 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 7. 三种结局 ================= -->
+          <!-- ================= 7. AI 量化策略 ================= -->
+          <section :id="'help-ai-strategy'">
+            <h2 class="mb-3 text-title text-text-primary">🤖 AI 量化策略</h2>
+
+            <!-- 7.1 什么是 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">什么是 AI 量化策略</h3>
+              <p>
+                你不需要自己盯盘。AI 策略会每分钟分析一次行情，
+                在它认为合适的时机自动开仓、平仓。你只需要选择策略、配置参数、投入算力点。
+              </p>
+              <p class="help-src">
+                注意：AI 分析的是<b>模拟行情</b>，它不会真的替你考试，也不会提高你的成绩。
+                它只是一个把「规则」写成代码的工具。
+              </p>
+            </div>
+
+            <!-- 7.2 三种引擎 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">三种 AI 引擎</h3>
+              <div class="mt-3 overflow-hidden rounded-card border border-border"><table class="help-table">
+                <thead>
+                  <tr>
+                    <th>引擎</th>
+                    <th>适合行情</th>
+                    <th class="text-right">单次算力</th>
+                    <th class="text-right">解锁价</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>T1 · AI 趋势感知引擎</td>
+                    <td>单边行情</td>
+                    <td class="num-mono text-right">1 点/分钟</td>
+                    <td class="num-mono text-right">免费</td>
+                  </tr>
+                  <tr>
+                    <td>T2 · AI 波动套利引擎</td>
+                    <td>震荡行情</td>
+                    <td class="num-mono text-right">3 点/分钟</td>
+                    <td class="num-mono text-right">1,000 币</td>
+                  </tr>
+                  <tr>
+                    <td>T3 · AI 多因子融合引擎</td>
+                    <td>各类行情</td>
+                    <td class="num-mono text-right">10 点/分钟</td>
+                    <td class="num-mono text-right">5,000 币</td>
+                  </tr>
+                </tbody>
+              </table></div>
+
+              <!-- 三段 AI 自述（与策略市场卡片上的文案**逐字一致**） -->
+              <ul class="help-list-plain mt-3">
+                <li>
+                  <b>T1</b> ——
+                  <span class="italic text-text-secondary">
+                    “我擅长在趋势启动时跟进。但如果你在横盘里用我，
+                    我会频繁误判——别怪我，是你的行情太无聊。”
+                  </span>
+                </li>
+                <li>
+                  <b>T2</b> ——
+                  <span class="italic text-text-secondary">
+                    “我擅长在价格偏离均值时反向布局。但如果遇到单边暴跌，
+                    我会过早抄底——那时候，你最好手动接管。”
+                  </span>
+                </li>
+                <li>
+                  <b>T3</b> ——
+                  <span class="italic text-text-secondary">
+                    “我同时看三个维度，只在它们意见一致时才出手。
+                    所以我出手少、错得少。但我的参数需要你耐心调——
+                    调不好，我等于不存在。”
+                  </span>
+                </li>
+              </ul>
+            </div>
+
+            <!-- 7.3 算力计费 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">算力计费</h3>
+              <p>
+                AI 每 <b>60 秒</b>分析一次行情，每次扣除相应算力点（<b>1 点 = 1 币</b>）。
+                算力点要从你的主账户转入策略池，策略只花池子里的钱。
+              </p>
+              <div class="mt-3 overflow-hidden rounded-card border border-border"><table class="help-table">
+                <thead>
+                  <tr>
+                    <th>策略</th>
+                    <th class="text-right">每分钟</th>
+                    <th class="text-right">投 10,000 点可跑</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>T1</td>
+                    <td class="num-mono text-right">1 点</td>
+                    <td class="num-mono text-right">约 7 天</td>
+                  </tr>
+                  <tr>
+                    <td>T2</td>
+                    <td class="num-mono text-right">3 点</td>
+                    <td class="num-mono text-right">约 2.3 天</td>
+                  </tr>
+                  <tr>
+                    <td>T3</td>
+                    <td class="num-mono text-right">10 点</td>
+                    <td class="num-mono text-right">约 16 小时</td>
+                  </tr>
+                </tbody>
+              </table></div>
+              <p class="help-src">
+                池子算力耗尽时，AI 会自动暂停（状态变成「算力不足」）。
+                这时候按「恢复」是没用的 —— 必须先入金。
+              </p>
+            </div>
+
+            <!-- 7.4 独立保证金池 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">独立保证金池</h3>
+              <p>
+                策略的钱和手动仓<b>完全隔离</b>。策略爆仓只亏池子里的钱，不影响主账户。
+                池子的钱随时可以转出（需要密码），但<b>还有持仓时不能出金</b>
+                —— 得等 AI 自己平仓，否则那笔仓会没人管。
+              </p>
+              <p>
+                同样地，<b>策略仓不能手动平仓</b>。在持仓页里它们会单独列出，
+                显示「AI 持有」而不是平仓按钮。
+              </p>
+            </div>
+
+            <!-- 7.5 AI 不是必胜的 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">AI 不是必胜的</h3>
+              <p>
+                策略基于历史价格，遇到极端行情会失效。
+                趋势策略在震荡市频繁误判；波动策略在单边市过早反向；
+                多因子策略参数复杂，调不好等于没有。
+              </p>
+              <p class="help-warn">
+                AI 是工具，不是答案。它不会替你考试，也不会让成绩变好 ——
+                <b>成绩请靠踏实努力获得。</b>
+              </p>
+            </div>
+
+            <!-- 7.6 常见问题 -->
+            <div class="help-card">
+              <h3 class="mb-2 text-title-sm text-text-primary">常见问题</h3>
+              <ul class="help-list-plain">
+                <li>
+                  <b>为什么策略没下单？</b>
+                  —— 可能没信号、可能算力不足、可能你离线了（离线会自动暂停策略）。
+                </li>
+                <li>
+                  <b>为什么策略亏钱？</b>
+                  —— AI 不是必胜，行情和策略不匹配时它就会亏。
+                  这也是为什么参数需要调。
+                </li>
+                <li>
+                  <b>能同时跑两个策略吗？</b>
+                  —— 不能。每人同时最多 1 个活跃策略。
+                </li>
+                <li>
+                  <b>策略仓会被强平吗？</b>
+                  —— 会，和手动仓一样的规则。爆仓后池子清零，策略停止。
+                </li>
+                <li>
+                  <b>策略仓会吃分红吗？</b>
+                  —— 不会。分红是长期持有的奖励，策略高频进出不参与。
+                </li>
+              </ul>
+            </div>
+          </section>
+
+          <!-- ================= 8. 三种结局 ================= -->
           <section :id="'help-endings'">
             <h2 class="mb-3 text-title text-text-primary">🚪 三种结局</h2>
             <div class="help-card">
@@ -529,7 +707,7 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 8. 考试事件 ================= -->
+          <!-- ================= 9. 考试事件 ================= -->
           <!--
             ★ 本章为什么存在：考试事件是玩家「莫名其妙就亏了」的第一现场，
               而它的频率与幅度又**不能凭玩家自己猜**（只能看到顶部的倒计时）。
@@ -664,7 +842,7 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 9. 常见问题 ================= -->
+          <!-- ================= 10. 常见问题 ================= -->
           <section :id="'help-faq'">
             <h2 class="mb-3 text-title text-text-primary">❓ 常见问题</h2>
             <div class="flex flex-col gap-2">
@@ -675,7 +853,7 @@ const faqs = [
             </div>
           </section>
 
-          <!-- ================= 10. 成为导演（申请入口） ================= -->
+          <!-- ================= 11. 成为导演（申请入口） ================= -->
           <!--
             ★ 为什么这一段不只是文字，而是真的放了一个可点链接：
               帮助页是玩家“找答案”的地方，“怎么当导演”必然会被问到，

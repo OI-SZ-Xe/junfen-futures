@@ -30,6 +30,41 @@
 #     · server_default 用 sa.func.now()：按方言编译，两边都得到 CURRENT_TIMESTAMP；
 #     · 枚举 CHECK 约束只有一条：迁移生成时已由 scripts/gen_migration.py 去重。
 #   这三条也正是 scripts/gen_migration.py 存在的原因（详见该文件头注释）。
+#
+# ==================================================================
+# ★★★ 新增一张表时，维护者必须改哪几处？（给下一个人看的）
+# ==================================================================
+# 【必须手动改】—— 下面三处是**人工写的独立清单**，不会自己变
+#   1. EXPECTED_TABLES          加表名。这是本文件的核心「第二意见」：
+#                               它故意不从 Base.metadata 推导 —— 如果推导，
+#                               test_same_table_set 就变成 A == A 的恒等式，
+#                               永远绿，等于没测。
+#   2. INITIAL_INCREMENTAL_TABLES
+#                               若新表是由**增量迁移**创建的，加进这里；
+#                               若合并进了首个迁移，则不加（保持「首个迁移
+#                               只建 16 张」这个不变量的含义）。
+#   3. EXPECTED_JSONB_COLUMNS   若新表有 JSONB 列，加 (表名, 列名)。
+#
+# 【自动派生，不用改】—— 改错了反而会掩盖问题
+#   · CHECK / 索引 / 主键 / 外键 / 列属性的「总数」断言
+#     → 都从 Base.metadata 现算，与迁移侧指纹对比（见 test_same_check_constraints）
+#   · test_target_metadata_is_shared_base 的表数
+#     → 用 len(EXPECTED_TABLES)，不写死数字
+#   · test_registered_job_count_matches_reality 的任务数
+#     → 用 scheduler 模块的 JOB_* 常量集合现算，不写死数字
+#
+# 【历史教训（真实发生过）】
+#   · 加 AI 策略功能时新增了 3 张表 + 2 个枚举 CHECK + 3 个 JSONB 列，
+#     但上面的清单没同步 → 5 个迁移用例当场变红。
+#   · 更隐蔽的是：test_same_check_constraints 原本**只遍历 EXPECTED_TABLES**，
+#     所以「新表漏写进清单」时它不是变红，而是**静默跳过新表**——
+#     测试全绿，但新表的 CHECK 从未被检查过。现已改为遍历 Base.metadata 全库。
+#
+# 【为什么不用「写死一个总数」】
+#   写死 17 → 改成 19，下次加枚举列还是会红，维护者就会习惯性地「跟着改数字」，
+#   而这个动作**不需要想**，于是它退化成一个无意义的仪式。
+#   动态派生之后，红只可能意味着「模型与迁移真的不一致」——那才值得看。
+# ==================================================================
 
 from __future__ import annotations
 
@@ -49,13 +84,17 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 VERSIONS_DIR = BACKEND_ROOT / "alembic" / "versions"
 ALEMBIC_INI = BACKEND_ROOT / "alembic.ini"
 
-# 期望的表清单（18 张，与 app/models 一致；不含 alembic 自己的版本表）
+# 期望的表清单（21 张，与 app/models 一致；不含 alembic 自己的版本表）
 # 注：前 16 张在首个迁移（initial_schema）里创建；
 #     director_applications 是后续的增量迁移（P24 导演申请审批）；
 #     channel_accounts 是第二批增量迁移（频道资金独立改造：频道内独立钱包，
-#                       与 users.balance 并行）。
+#                       与 users.balance 并行）；
+#     strategies / strategy_unlocks / strategy_logs 是第三批增量迁移
+#                       （AI 量化策略，20261018_0608）。
 # ⚠️ 新增表时必须同步本集合 —— 否则 test_same_table_set / test_same_columns
 #    等用例会当场变红（这是**刻意**的：它就是“模型改了但忘了写迁移”的永久防线）。
+# ★ 本集合必须**人工维护**，不能改成 set(Base.metadata.tables)：
+#   那样 test_same_table_set 就退化成 A == A 的恒等式，永远绿、等于没测。
 EXPECTED_TABLES: Set[str] = {
     "users",
     "channels",
@@ -76,6 +115,13 @@ EXPECTED_TABLES: Set[str] = {
     "director_logs",
     # P24：导演申请与审批历史（含 status 一个枚举列 → 全库 CHECK 数 16 → 17）
     "director_applications",
+    # AI 量化策略：策略实例 / 解锁记录 / 运行日志
+    #   strategies.status        → 枚举 CHECK
+    #   strategy_logs.kind       → 枚举 CHECK
+    #   ⇒ 全库 CHECK 数 17 → 19
+    "strategies",
+    "strategy_unlocks",
+    "strategy_logs",
 }
 
 # 首个迁移（initial_schema）负责建的表。
@@ -83,17 +129,35 @@ EXPECTED_TABLES: Set[str] = {
 # （建表 / 删表）必须与 EXPECTED_TABLES 区分开 ——
 # 否则每次新增一个增量迁移，这两个用例都会假失败。
 #   · director_applications —— P24 导演申请审批
-#   · channel_accounts     —— 频道资金独立改造（第二批增量迁移）
-INITIAL_INCREMENTAL_TABLES: Set[str] = {"director_applications", "channel_accounts"}
+#   · channel_accounts —— 频道资金独立改造（第二批增量迁移）
+#   · strategies / strategy_unlocks / strategy_logs —— AI 量化策略（第三批）
+INITIAL_INCREMENTAL_TABLES: Set[str] = {
+    "director_applications",
+    "channel_accounts",
+    "strategies",
+    "strategy_unlocks",
+    "strategy_logs",
+}
 INITIAL_MIGRATION_TABLES: Set[str] = EXPECTED_TABLES - INITIAL_INCREMENTAL_TABLES
 
 # 期望使用 JSONB 的列（表名, 列名）
+#
+# ⚠️ 这是**全量**清单（跨所有迁移），不只看首个迁移：
+#    2026-10-18 之前这里只列了首个迁移的 5 列，于是后来增量迁移加进来的
+#    channels.scripts 以及策略三列从未被检查过 —— 写错类型也不会红。
 EXPECTED_JSONB_COLUMNS: Set[Tuple[str, str]] = {
+    # 首个迁移
     ("achievements", "trigger"),
     ("audit_logs", "detail"),
     ("channel_events", "symbols"),
     ("channels", "script"),
     ("director_logs", "detail"),
+    # 增量迁移：channel_scripts（20261015_1052）
+    ("channels", "scripts"),
+    # 增量迁移：AI 量化策略（20261018_0608）
+    ("strategies", "params"),
+    ("strategies", "position_snapshot"),
+    ("strategy_logs", "detail"),
 }
 
 # 期望的复合主键
@@ -109,6 +173,85 @@ EXPECTED_COMPOSITE_PKS: Dict[str, Set[str]] = {
 def migration_files() -> List[Path]:
     """所有迁移脚本（排除 __pycache__ 与 .gitkeep）。"""
     return sorted(p for p in VERSIONS_DIR.glob("*.py") if p.name != "__init__.py")
+
+
+def all_migration_code() -> str:
+    """所有迁移文件的**可执行代码**拼接（逐文件剥离注释/docstring）。
+
+    ★ 为什么要“全量”而不是只看首个迁移：
+      增量迁移里的结构（后来的 JSONB 列、新增表的 CHECK）如果只看首个迁移，
+      就会**静默漏检** —— 测试全绿，但那些列从未被看过。
+
+    ★ 为什么是「逐文件 code_only 再拼」而不是「拼了再 code_only」：
+      `code_only()` 只剥**最前面**那个模块 docstring（count=1）。
+      拼接后再剥，第 2 个及以后文件的 docstring 会原样留着，
+      而它们里有 `ALEMBIC_DATABASE_URL=...` 这类说明文字，
+      容易让“不得包含某字符串”的断言误伤（这正是 code_only 存在的第一个理由）。
+    """
+    return "\n".join(code_only(p.read_text(encoding="utf-8")) for p in migration_files())
+
+
+def metadata_check_count() -> int:
+    """从 `Base.metadata`（模型定义）数出**数据库实际会生成**的 CHECK 约束条数。
+
+    ★★ 为什么不用“写死一个数”（比如 19）
+      写死的话，下次加一个枚举列 → 红 → 维护者“跟着改数字”。
+      而这个动作**不需要想**，于是退化成无意义的仪式；
+      更糟的是，它会让人形成“红了就改数字”的习惯，
+      真正的不一致（模型与迁移真的不同）反而被这种习惯掩盖。
+      动态派生之后，红只可能意味着「模型与迁移真的不一致」—— 那才值得看。
+
+    ★ 为什么不能只数 `table.constraints` 里的 CheckConstraint
+      `string_enum()` 用的是 `Enum(..., create_constraint=True)`。
+      这类约束在不同 SQLAlchemy 版本里**是否作为 CheckConstraint 对象
+      挂在 `table.constraints` 上**并不稳定（有的版本只到 DDL 编译期才产出）。
+      只数一种会得到 0（假红）或 38（重复计数）。
+
+    ★ 本实现的稳定性来自「**按名字去重**」：
+      · 表级 CheckConstraint 的名字已由命名规范生成为 `ck_<表>_<约束名>`；
+      · Enum 列将来生成的约束名同样由命名规范拼成 `ck_<表>_<enum.name>`
+        （NAMING_CONVENTION 的 ck 模板：`ck_%(table_name)s_%(constraint_name)s`）。
+      两者拼出来是**同一个名字**，所以不管 SQLAlchemy 用哪种表示，
+      集合大小都不变。
+    """
+    from sqlalchemy import CheckConstraint, Enum
+
+    from app.core.database import Base
+
+    names: Set[str] = set()
+    for table in Base.metadata.tables.values():
+        # ① 显式声明的表级 CHECK（本项目目前没有，但保留以免将来漏掉）
+        for constraint in table.constraints:
+            if isinstance(constraint, CheckConstraint):
+                names.add(constraint.name or f"ck_{table.name}_<unnamed>")
+        # ② 枚举列自带的那一条（native_enum=False + create_constraint=True）
+        for column in table.columns:
+            column_type = column.type
+            if isinstance(column_type, Enum) and getattr(
+                column_type, "create_constraint", False
+            ):
+                names.add(f"ck_{table.name}_{column_type.name}")
+    return len(names)
+
+
+def metadata_jsonb_count() -> int:
+    """从 `Base.metadata` 数出 JSONB 列的数量（用于与迁移侧交叉核对）。
+
+    ⚠️ 这里必须判 `isinstance(col.type, JSONB)` 而不是“名字里有 JSON”：
+       `sa.JSON` 在 SQLite 上降级为 TEXT、在 PG 上是 JSON（不是 JSONB），
+       **JSONB 索引与查询性能全丢**，而一切照常能跑。
+       （需求侧明确要求：这是隐患，不是“反正能跑”。）
+    """
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    from app.core.database import Base
+
+    return sum(
+        1
+        for table in Base.metadata.tables.values()
+        for column in table.columns
+        if isinstance(column.type, JSONB)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -376,23 +519,55 @@ class TestMigrationSource:
         assert len(drops) == len(INITIAL_MIGRATION_TABLES)
 
     def test_jsonb_columns_use_postgresql_jsonb(self, initial_migration_source):
-        """5 个 JSONB 列必须用 postgresql.JSONB，且嵌套类型带 sa. 前缀。
+        """全部 JSONB 列必须用 postgresql.JSONB，且嵌套类型带 sa. 前缀。
 
         带 sa. 前缀是必须的：Alembic 渲染 dialects 下的类型时用 repr()，
         嵌套类型拿不到模块前缀，会生成 `Text()` 而 Text 并未导入 →
         迁移一执行就 NameError（这是实测踩到的真 bug）。
-        """
-        code = code_only(initial_migration_source)
 
+        ★ 2026-10-18 从「只看首个迁移的 5 列」改为「跨全部迁移的 9 列」：
+          旧写法下，增量迁移加进来的 channels.scripts 与策略三列**从未被检查过**。
+          如果当初写成了 `sa.JSON`，测试依然全绿，而 JSONB 索引/查询性能已经没了。
+        """
+        # ① 首个迁移自己的性质（保持不变）
+        initial_code = code_only(initial_migration_source)
+        assert "astext_type=Text()" not in initial_code
+        assert initial_code.count("astext_type=sa.Text()") == 5
+
+        # ② 全量：每个期望的列都必须是 postgresql.JSONB
+        all_code = all_migration_code()
         for table, column in EXPECTED_JSONB_COLUMNS:
             pattern = rf"sa\.Column\('{column}',\s*postgresql\.JSONB\("
-            assert re.search(pattern, code), f"{table}.{column} 未使用 postgresql.JSONB"
+            assert re.search(pattern, all_code), (
+                f"{table}.{column} 未使用 postgresql.JSONB（疑似写成了 sa.JSON）"
+            )
 
-        # 不得出现裸 `Text()`（会 NameError）
-        assert "astext_type=Text()" not in code
-        assert "astext_type=sa.Text()" in code
-        # 五个 JSONB 列都带前缀
-        assert code.count("astext_type=sa.Text()") == 5
+        # ③ ★ 不得出现“裸 JSON”（后者在 PG 上是 JSON 而非 JSONB → 降级隐患）
+        for bad in ("sa.JSON(", "sqlalchemy.JSON(", "sa.types.JSON("):
+            assert bad not in all_code, (
+                f"迁移里出现了 {bad} —— 应该用 postgresql.JSONB。"
+                "sa.JSON 在 PG 上是 JSON（不是 JSONB），索引与查询性能会丢掉；"
+                "在 SQLite 上还会降级成 TEXT。这是隐患，不是“反正能跑”。"
+            )
+
+        # ④ ★ 动态交叉核对：模型侧 JSONB 列数 == 迁移侧 postgresql.JSONB 出现次数
+        #    这一条能同时抓两种漂移：
+        #    · 模型加了 JSONB 列但迁移没加（或写成了别的类型）
+        #    · 迁移有 JSONB 但模型删了
+        #    ★ 不写死 9：下次加列时它自己会变，不会变成“红了就改数字”的仪式
+        model_count = metadata_jsonb_count()
+        migration_count = all_code.count("postgresql.JSONB(")
+        assert migration_count == model_count, (
+            f"JSONB 列数不一致：模型 {model_count} 个，迁移 {migration_count} 个。"
+            "模型多了 → 迁移漏写；迁移多了 → 模型删了但迁移没跟。"
+        )
+        assert model_count == len(EXPECTED_JSONB_COLUMNS), (
+            f"EXPECTED_JSONB_COLUMNS 漏了：模型有 {model_count} 个 JSONB 列，"
+            f"清单只列了 {len(EXPECTED_JSONB_COLUMNS)} 个"
+        )
+
+        # ⑤ 每个 JSONB 都要带 astext_type=sa.Text()（与 JSONB 出现次数一致）
+        assert all_code.count("astext_type=sa.Text()") == model_count
 
     def test_money_columns_use_numeric_18_4(self, initial_migration_source):
         """金额/价格/数量列必须是 Numeric(18, 4)。
@@ -797,15 +972,43 @@ class TestSchemaParity:
             assert expected == actual, f"{table} 外键不一致：\n模型={expected}\n迁移={actual}"
 
     def test_same_check_constraints(self, create_all_fingerprint, migration_fingerprint):
-        """CHECK 约束（名字 + 表达式）完全一致 —— 这条能抓出重复约束问题。"""
+        """CHECK 约束（名字 + 表达式）完全一致 —— 这条能抓出重复约束问题。
+
+        ★★ 2026-10-18 两个改动（对应 A 类第 7 个失败）
+
+        【改动 1：遍历范围从 EXPECTED_TABLES 改为 Base.metadata 全库】
+          旧写法只遍历清单。后果不是“变红”，而是**静默跳过新表**：
+          加 AI 策略那轮新增了 strategies / strategy_unlocks / strategy_logs，
+          但清单没同步 → 这 3 张表的 CHECK 从未被检查过，测试却全绿。
+          “清单漏项时测试静默”是最坏的一种失效，所以改成全库遍历。
+
+        【改动 2：总数从写死 17 改为从 Base.metadata 现算】
+          旧注释写「16 张表共 16 个枚举列；director_applications.status 是第 17 个」。
+          策略功能加了 2 个枚举列（strategies.status / strategy_logs.kind）→ 19。
+          但直接把 17 改成 19 是错的：下次再加枚举列又会红，
+          而“红了就改数字”这个动作**不需要想**，久了就没人看它守的是什么了。
+          详见 metadata_check_count() 的 docstring（含为何按名字去重）。
+        """
+        from app.core.database import Base
+
         total = 0
-        for table in sorted(EXPECTED_TABLES):
+        # ★ 遍历**全库**而不是 EXPECTED_TABLES：清单漏项时也不会静默跳过
+        for table in sorted(Base.metadata.tables):
             expected = create_all_fingerprint[table]["checks"]
             actual = migration_fingerprint[table]["checks"]
             assert expected == actual, f"{table} CHECK 约束不一致：\n模型={expected}\n迁移={actual}"
             total += len(actual)
-        # 16 张表共 16 个枚举列；director_applications.status 是第 17 个
-        assert total == 17
+
+        # ★ 与模型定义现算的数量对比（不是恒等式：total 来自迁移后的库，
+        #   metadata_check_count() 来自模型定义）
+        model_total = metadata_check_count()
+        assert total == model_total, (
+            f"全库 CHECK 约束数不一致：迁移后的库 {total} 条，模型定义 {model_total} 条。"
+            "迁移少了 → 有枚举列没生成约束（或 CHECK 被 gen_migration 误删）；"
+            "迁移多了 → 有重复约束。"
+        )
+        # 不得 vaccously 通过：至少要有一条
+        assert total > 0
 
     def test_same_indexes(self, create_all_fingerprint, migration_fingerprint):
         """索引（名字 / 列 / 唯一性）完全一致。"""
@@ -930,8 +1133,13 @@ class TestAlembicEnv:
 
         env_source = (BACKEND_ROOT / "alembic" / "env.py").read_text(encoding="utf-8")
         assert "target_metadata = Base.metadata" in env_source
-        # 18 张业务表（16 张初始 + director_applications + channel_accounts，见 EXPECTED_TABLES 注释）
-        assert len(Base.metadata.tables) == 18
+        # ★ 不再写死 18：与 EXPECTED_TABLES 交叉对比。
+        #   与迁移清单互相约束，两边任一漏项都会红；
+        #   同时又不像 `len(Base.metadata.tables) == len(Base.metadata.tables)` 那样是恒等式。
+        assert len(Base.metadata.tables) == len(EXPECTED_TABLES), (
+            f"模型有 {len(Base.metadata.tables)} 张表，清单 EXPECTED_TABLES 有 "
+            f"{len(EXPECTED_TABLES)} 张 —— 新增表时必须同步清单"
+        )
 
     def test_env_py_registers_sqlite_hooks(self):
         """env.py 必须在连引擎前注册 SQLite 类型降级钩子（否则本地无法迁移）。"""

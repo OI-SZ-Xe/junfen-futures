@@ -84,6 +84,40 @@ export const routes: RouteRecordRaw[] = [
   },
 
   // -------------------------------------------------------------------------
+  // AI 量化策略（2026-10-16）
+  //
+  // ★ 三个页面**都要登录**：策略是「我的」资产（池子里的钱、我的策略实例），
+  //   未登录时它们全部为空，而空白页很容易被当成 bug。
+  //
+  // ★ 为什么配置页用 query（?code=）而不是路径参数：
+  //   配置页在**创建之前**就存在，那时还没有 strategy_id；
+  //   用 code 也符合直觉——地址里看到的就是玩家在买哪个策略。
+  //   面板页反过来，用的是路径参数 /strategy/:id（有实体 ID，可分享/回退）。
+  //
+  // ⚠️ /strategy/:id/config 这个路径**不用**，要求原文写的
+  //   “/strategy/:id/config”与它自己的流程矛盾（创建前没有 id）。
+  //   已改成 /strategy/config?code=xxx，并在交付说明里如实报告。
+  // -------------------------------------------------------------------------
+  {
+    path: '/strategy',
+    name: 'strategy',
+    component: () => import('@/views/Strategy/StrategyMarket.vue'),
+    meta: { title: 'AI 策略', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/strategy/config',
+    name: 'strategy-config',
+    component: () => import('@/views/Strategy/StrategyConfig.vue'),
+    meta: { title: '策略配置', requiresAuth: true, layout: 'default' },
+  },
+  {
+    path: '/strategy/:id(\\d+)',
+    name: 'strategy-panel',
+    component: () => import('@/views/Strategy/StrategyPanel.vue'),
+    meta: { title: '策略面板', requiresAuth: true, layout: 'default' },
+  },
+
+  // -------------------------------------------------------------------------
   // 个人中心（需登录）
   //
   // ★ 路径放在 /profile 而不是 /game/profile：

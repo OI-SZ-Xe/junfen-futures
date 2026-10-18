@@ -215,6 +215,7 @@ watch(
         v-for="item in navItems"
         :key="item.name"
         :to="{ name: item.name, params: item.params, query: item.query }"
+        :data-tour="item.tour"
         class="group flex items-center gap-2 rounded-btn px-2 py-1.5 text-caption transition-colors"
         :class="
           isActive(item)

@@ -51,6 +51,20 @@ class PositionOut(OrmModel):
     opened_at: datetime
     closed_at: Optional[datetime] = None
 
+    # ★ AI 策略仓标识（2026-10-16）：null = 玩家手动仓；非 null = 某条策略开的仓。
+    #
+    # ★★ 为什么必须下发给前端（而不是让前端自己猜）
+    #   持仓页要把「手动仓」与「AI 策略仓」**分组显示**，且策略仓**不能手动平仓**。
+    #   而仅仅看品种/杠杆/开仓时间**推不出来** —— 策略仓与手动仓在其它字段上
+    #   完全可以一模一样（同一个品种、1 倍杠杆）。
+    #   不给这个字段的话，前端只能一律当成手动仓 → 于是出现
+    #   “玩家把 AI 的仓平了，AI 下一分钟还在以为自己有仓”。
+    #   而那个 bug 在接口层看起来完全正常（平仓返回 200）。
+    strategy_id: Optional[int] = Field(
+        default=None,
+        description="所属 AI 策略；null = 手动仓（策略仓禁止手动平仓）",
+    )
+
     # ---- 实时计算字段（不落库） ----
     current_price: Money = Field(description="该品种当前价")
     unrealized_pnl: Money = Field(description="浮动盈亏（不含手续费）")
@@ -83,6 +97,10 @@ class PositionOut(OrmModel):
             status=position.status,
             opened_at=position.opened_at,
             closed_at=position.closed_at,
+            # ★ 取 ORM 上的值（可能是 None）；不要用 getattr 默认值掩盖缺失 ——
+            #   若将来模型重命名了该字段，这里应该**报错**，而不是静默返回 None
+            #   （静默返回 None 会让所有策略仓在一夜之间变成“手动仓”）。
+            strategy_id=position.strategy_id,
             current_price=current_price,
             unrealized_pnl=pnl.quantize(Decimal("0.0001")),
             roe=roe,

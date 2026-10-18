@@ -56,6 +56,7 @@ from app.models.order import Order  # noqa: E402
 from app.models.position import Position  # noqa: E402
 from app.models.rooftop import RooftopRecord  # noqa: E402
 from app.models.settlement import Settlement  # noqa: E402
+from app.models.strategy import Strategy, StrategyLog, StrategyUnlock  # noqa: E402
 from app.models.tick import Tick  # noqa: E402
 from app.models.trade import Trade  # noqa: E402
 from app.models.user import User  # noqa: E402
@@ -102,6 +103,15 @@ SQLITE_TABLES = [
     #   这张表**只写不读**（K 线走 Redis，见 tasks/cleanup_task.py 的说明），
     #   但清理任务（DELETE + COUNT）必须能建表才能测。
     Tick.__table__,
+    # ★ AI 量化策略的三张表（2026-10-16）。
+    #   不加的话，任何走过策略的测试都会报 `no such table: strategies` 而无法定位；
+    #   更阴的是：trade.place_order 新增了 strategy_id 外键列，
+    #   **即使不跑策略**，只要建了 positions 表而没建 strategies 表，
+    #   SQLite 会在插入时校验外键（若开了 PRAGMA foreign_keys）而失败 ——
+    #   因此这三张表对所有交易类用例都是必需品。
+    Strategy.__table__,
+    StrategyUnlock.__table__,
+    StrategyLog.__table__,
 ]
 
 

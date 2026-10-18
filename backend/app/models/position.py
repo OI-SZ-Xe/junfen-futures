@@ -120,6 +120,30 @@ class Position(IdMixin, Base):
         comment="开仓时锁定的维持保证金率（爆仓线）；NULL=改制前旧持仓，按 0.5% 处理",
     )
 
+    # ★ AI 策略仓标识（2026-10-16）：NULL = 玩家手动仓；非 NULL = 某条策略开的仓。
+    #
+    # 【为什么这个字段是「资金隔离」的关键】
+    #   策略池（strategies.margin_pool）与 users.balance 是两套钱。
+    #   而这两套钱对应的**持仓**混在同一张表里 —— 如果不加标记，
+    #   下面这些地方就会拿别人的钱去算你的风险（而且**不会报错**）：
+    #     · 账户权益 = 余额 + Σ保证金 + Σ浮盈 —— 策略仓的保证金不是从余额扣的，
+    #       把它算进去等于凭空多出一笔钱 → 玩家的保证金率被抬高 → 该爆的不爆；
+    #     · 爆仓巡检遍历用户全部持仓 → 策略仓会被用 users.balance 判死，
+    #       而且平仓的钱会回到**主账户**而不是池子（钱凭空转移）；
+    #     · 持仓页把策略仓当手动仓，玩家可以手动平掉 AI 的仓。
+    #   三处都必须按 strategy_id 分流。
+    #
+    # 【为什么是 SET NULL 而不是 CASCADE】
+    #   需求：策略删除后历史记录保留，视作“手动仓”的归档。
+    #   CASCADE 会把玩家的历史持仓一起删掉 —— 那是数据丢失，不是归档。
+    strategy_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        ForeignKey("strategies.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属 AI 策略（NULL = 手动仓）",
+    )
+
     # open / closed（爆仓强平后同样为 closed）
     status: Mapped[PositionStatus] = mapped_column(
         string_enum(PositionStatus, length=16, name="position_status"),

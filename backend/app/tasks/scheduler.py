@@ -12,6 +12,7 @@
 #   presence  每 15 秒                           在线状态巡检（断线冻结资金 / 重连解冻）
 #   channel_tick 每 TICK_INTERVAL_MS（频道版）      推进 Mode B / C 频道行情（每频道一个引擎）
 #   cleanup   每 TICK_CLEANUP_INTERVAL_S（1 小时）  ticks 表保留策略（删过期行情）
+#   strategy  每 60 秒                             AI 策略分析（计费 + 信号 + 自动下单）
 #
 # 【单实例 + 合并 + 宽限】（job_defaults）
 #   max_instances=1    上一轮没跑完就不开新的一轮，避免 500ms 任务自我堆叠
@@ -65,6 +66,7 @@ __all__ = [
     "JOB_PRESENCE",
     "JOB_CHANNEL_TICK",
     "JOB_CLEANUP",
+    "JOB_STRATEGY",
     "EVENT_CHECK_INTERVAL_S",
     "DIVIDEND_CHECK_INTERVAL_S",
     "LOAN_TICK_INTERVAL_S",
@@ -100,6 +102,14 @@ JOB_CHANNEL_TICK: str = "channel_tick"
 #   保留 48h 时，每小时只需删掉约一个小时的 7900 行 —— 开销可忽略。
 JOB_CLEANUP: str = "cleanup"
 
+# AI 量化策略分析（2026-10-16）。
+#
+# ★★ 60 秒不是一个“取个整数”的选择，而是**计费口径本身**：
+#   算力单价是「点/分钟」，每跑一轮扣一次。改这个周期而不改单价，
+#   等价于静默涨价/降价（比如改成 30 秒 = 每分钟扣 2 次）。
+#   因此它与 services/strategy_runner 的计价逻辑是**同一个数的两面**。
+JOB_STRATEGY: str = "strategy"
+
 # tick 间隔直接来自配置（TICK_INTERVAL_MS = 500）
 TICK_INTERVAL_MS: int = settings.TICK_INTERVAL_MS
 
@@ -124,6 +134,11 @@ PRESENCE_SWEEP_INTERVAL_S: int = settings.WS_PRESENCE_SWEEP_INTERVAL_S
 
 # ticks 表清理间隔（秒）：来自配置 TICK_CLEANUP_INTERVAL_S（默认 3600 = 1 小时）。
 CLEANUP_INTERVAL_S: int = settings.TICK_CLEANUP_INTERVAL_S
+
+# AI 策略分析周期（秒）。
+# ★★ 它与「单次算力」共同决定花费速度（1 点/分钟 ⇔ 每 60s 扣 1 点），
+#   两边必须一起改，否则就是静默调价。见 tasks/strategy_task 文件头。
+STRATEGY_INTERVAL_S: int = 60
 
 
 # ===========================================================================
@@ -268,6 +283,17 @@ async def _job_cleanup() -> Any:
     return await run_job_guarded(JOB_CLEANUP, run_tick_cleanup)
 
 
+async def _job_strategy() -> Any:
+    """跑一遍所有 running 的 AI 策略（计费 + 分析 + 自动下单）。
+
+    惰性导入：strategy_task → strategy_runner → trade/position（一大片），
+    模块级导入会把调度器也拖进这条依赖链（与 _job_channel_tick 同理）。
+    """
+    from app.tasks.strategy_task import run_strategy_task
+
+    return await run_job_guarded(JOB_STRATEGY, run_strategy_task)
+
+
 # ===========================================================================
 # 任务注册
 # ===========================================================================
@@ -357,6 +383,20 @@ def register_jobs(scheduler: Optional[AsyncIOScheduler] = None) -> AsyncIOSchedu
         id=JOB_CLEANUP,
         name=f"ticks 表清理（{CLEANUP_INTERVAL_S}s）",
         misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+    # AI 量化策略：每 60 秒分析一次（★ 周期即计费口径，见 JOB_STRATEGY 的说明）。
+    #
+    # ★ 宽限给 30 秒（与其他 60s 任务一致）：迟太多就跳过这一轮。
+    #   ⚠️ 但要注意：coalesce=True 已经炸掉了“补跑多轮”的可能，
+    #      否则一次卡顿恢复会连续扣好几次算力。
+    target.add_job(
+        _job_strategy,
+        trigger=IntervalTrigger(seconds=STRATEGY_INTERVAL_S),
+        id=JOB_STRATEGY,
+        name=f"AI 策略分析（{STRATEGY_INTERVAL_S}s）",
+        misfire_grace_time=30,
         replace_existing=True,
     )
 

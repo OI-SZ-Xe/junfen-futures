@@ -58,6 +58,16 @@ class Trade(IdMixin, Base):
         comment="品种代码",
     )
 
+    # ★ AI 策略标识（2026-10-16）：NULL = 手动成交；非 NULL = 策略自动成交。
+    #   与 orders.strategy_id 同一语义（两处都要写，否则“订单有主、成交无主”）。
+    strategy_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        ForeignKey("strategies.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属 AI 策略（NULL = 手动成交）",
+    )
+
     # 成交方向：buy / sell（与订单一致）
     side: Mapped[OrderSide] = mapped_column(
         string_enum(OrderSide, length=8, name="trade_side"),

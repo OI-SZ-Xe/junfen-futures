@@ -54,6 +54,7 @@ from app.core.exceptions import (
     InvalidQuantityError,
     LeverageExceededError,
     LiquidationImminentError,
+    StrategyNotFoundError,
     SymbolLockedError,
     SymbolNotFoundError,
     UserBannedError,
@@ -63,6 +64,7 @@ from app.models.base import LoanStatus, OrderSide, OrderStatus, OrderType, Posit
 from app.models.loan import Loan
 from app.models.order import Order
 from app.models.position import Position
+from app.models.strategy import Strategy
 from app.models.trade import Trade
 from app.models.user import User
 from app.services.achievement import (
@@ -317,7 +319,15 @@ async def get_pure_capital(
     scope_positions = (
         positions
         if positions is not None
-        else await fetch_open_positions_in_scope(session, user.id, channel_id)
+        else await fetch_open_positions_in_scope(
+            session,
+            user.id,
+            channel_id,
+            # ★★ Mode A 的纯资金必须只看**手动仓**：策略仓的保证金不是从余额扣的，
+            #   它的浮盈也不属于主账户 —— 算进来会让杠杆上限凭空变化。
+            #   频道域不存在策略仓（策略只跑 Mode A），传 False 也无影响。
+            manual_only=channel_id is None,
+        )
     )
 
     floating_pnl = total_unrealized_pnl(scope_positions)   # 浮盈为正、浮亏为负
@@ -449,6 +459,8 @@ async def place_order(
     order_type: str | OrderType = OrderType.MARKET,
     price: Any = None,
     channel_id: Optional[int] = None,
+    strategy_id: Optional[int] = None,
+    from_pool: bool = False,
 ) -> OrderResult:
     """下单：校验 + 撮合（设计文档 8.1）。
 
@@ -461,6 +473,27 @@ async def place_order(
     :param order_type: market 市价（立即成交）/ limit 限价（挂单，3 分钟有效）
     :param price:      限价单的委托价（必填且为正）；市价单忽略此参数
     :param channel_id: 所属频道（Mode A 为 None）
+    :param strategy_id: ★ AI 策略 ID（None = 手动单）。仅用于**标记**与反查，
+        不决定资金从哪里扣（那是 `from_pool` 的事）。
+        两个参数分开是刻意的：将来可能出现“手动帮策略平仓”这类操作，
+        那时只需 strategy_id 而不要 from_pool。
+    :param from_pool:  ★★ 是否从**策略池**扣保证金与手续费。
+        · False（默认）—— 原有行为完全不变（从 users.balance / 频道钱包扣）；
+        · True          —— 从 strategies.margin_pool 扣，**┩ users.balance 一行不动**。
+        启用时必须同时给 strategy_id，且杠杆被强制为 1 倍（见下方说明）。
+
+    ★★【杠杆为何强制 1 倍】
+      策略是“自动跑、无人盯”的，而且每分钟可能反手。若允许它上杠杆，
+      一次参数不当（比如 position_pct=100 + 100 倍）就能在一分钟内把池子清零。
+      玩家看不到中间过程，只会看到“钱没了”。固定 1 倍把策略的失败方式
+      限制在“缓慢亏光”而不是“瞬间爆掉”—— 这两种对玩家的教育意义完全不同。
+
+    ★★【为什么策略单不判成就】
+      成就是给**玩家操作**的反馈（“小赌怡情”、“十连跪”）。
+      AI 自动下单拿去解成就，等于把玩家的战绩归功于一个滑动条。
+      因此 from_pool=True 时**整个成就判定段落跳过**。
+      （对应的代价：策略盈利不会计入任何玩家成就 —— 这是刻意的，已报告。）
+
     :return: OrderResult
 
     校验顺序（先便宜后昂贵，先致命后次要）：
@@ -528,11 +561,33 @@ async def place_order(
             },
         )
 
+    # ---- 2.6 资金域：策略池 or 用户钱包（AI 量化策略，2026-10-16）----
+    #
+    # ★★ 为什么要在这里就确定并锁定资金域，而不是到最后扣款时再分：
+    #   下面第 5 步（杠杆档位）与第 8 步（够不够）都是「基于读到的余额做判断」。
+    #   若判断用的是 A 钱包、扣款用的是 B 钱包，会出现：
+    #     · 用 10 万主账户余额通过了校验，然后去扣一个只有 100 点的策略池；
+    #     · 或者反过来：池子明明够，却因为主账户没钱而被拒。
+    #   两种都**不会报错**，只是一个看起来“钱凭空多了”/“钱明明够却下不了单”。
+    #   因此资金域在**任何余额读之前**就固定下来。
+    strategy: Optional[Strategy] = None
+    if from_pool:
+        if strategy_id is None:
+            # 纯编程错误（调用方漏传），早报早好；不用 AppException 是因为它不是业务错误。
+            raise ValueError("from_pool=True 时必须提供 strategy_id")
+        strategy = await session.get(Strategy, int(strategy_id))
+        # 归属校验：不是自己的策略一律当作不存在（不暴露存在性）
+        if strategy is None or strategy.user_id != user.id:
+            raise StrategyNotFoundError(
+                "策略不存在", detail={"strategy_id": strategy_id}
+            )
+        # 杠杆强制 1 倍（见函数 docstring 的说明）
+        leverage = 1
+
     # ---- 3. 方向 / 类型 / 数量 ----
     order_side = _coerce_side(side)
     order_type_value = _coerce_order_type(order_type)
     qty = validate_quantity(quantity)
-
     # ---- 4. 取行情（先取一次，全程沿用，避免同一单用到两个价格）----
     current_price = get_current_price(symbol)
 
@@ -553,13 +608,33 @@ async def place_order(
     #      那种环境里靠的是最后一步 `deduct_balance` 的条件 UPDATE。
     from app.services.wallet import lock_wallet_row  # 延迟导入：与 _resolve_balance 同一理由
 
-    await lock_wallet_row(session, user, channel_id)
-    positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
-    balance = await _resolve_balance(session, user, channel_id)
-    pure_capital = await get_pure_capital(
-        session, user, positions, channel_id=channel_id, balance=balance
-    )
-    leverage_value = validate_leverage(leverage, pure_capital)
+    if strategy is not None:
+        # ---- 策略单：只看这条策略自己的仓与它自己的池子 ----
+        #   ① 必须只取**该策略**的持仓：把玩家手动仓算进来，会用玩家的仓去影响
+        #      AI 的手数/爆仓判定（反之亦然）—— 两者本该互不可见；
+        #   ② 余额用池子：这是策略能动的唯一一笔钱。
+        from app.services.strategy_pool import get_pool_balance, lock_pool_row
+
+        await lock_pool_row(session, strategy)
+        positions = await fetch_open_positions_in_scope(
+            session, user.id, None, strategy_id=strategy.id
+        )
+        balance = await get_pool_balance(session, strategy)
+        # 杠杆固定 1：不做档位校验（任何纯资金都允许 1 倍，校验只会增加噪音）
+        leverage_value = 1
+    else:
+        await lock_wallet_row(session, user, channel_id)
+        # ② 手动单：必须**排除策略仓**。
+        #    否则策略仓的保证金（不是从余额扣的）会被算进纯资金，
+        #    凭空抬高玩家的杠杆上限 —— 而玩家什么都没做。
+        positions = await fetch_open_positions_in_scope(
+            session, user.id, channel_id, manual_only=True
+        )
+        balance = await _resolve_balance(session, user, channel_id)
+        pure_capital = await get_pure_capital(
+            session, user, positions, channel_id=channel_id, balance=balance
+        )
+        leverage_value = validate_leverage(leverage, pure_capital)
 
     # ---- 6. 价格：市价用当前价，限价用委托价 ----
     if order_type_value == OrderType.MARKET:
@@ -626,6 +701,7 @@ async def place_order(
         symbol=symbol,
         side=order_side,
         type=order_type_value,
+        strategy_id=strategy.id if strategy is not None else None,
         # 市价单的 price 列按设计文档 DDL 语义留空（成交价以成交瞬间行情为准），
         # 成交价记录在 trades.price 里；限价单记录委托价
         price=None if is_market else exec_price,
@@ -683,6 +759,7 @@ async def place_order(
         price=exec_price,
         quantity=qty,
         fee=fee,
+        strategy_id=strategy.id if strategy is not None else None,
     )
     session.add(trade)
 
@@ -700,18 +777,34 @@ async def place_order(
     #   ★ 这是本流程**真正拦住超扣**的那一步（不依赖行锁，SQLite/PG 都成立）。
     from app.services.wallet import deduct_balance, InsufficientWalletBalanceError
 
-    try:
-        balance = await deduct_balance(session, user, required, channel_id=channel_id)
-    except InsufficientWalletBalanceError as exc:
-        # 到了这里说明：第 8 步校验通过后、扣款前，钱被并发请求用掉了。
-        # 对外必须报**同一个** InsufficientMarginError（前端的错误文案/错误码不变），
-        # 否则前端会看到一个陌生的错误码而不知怎么处理。
-        available_now = (exc.detail or {}).get("available")
-        raise InsufficientMarginError(
-            f"保证金不足：需要 {required}，当前余额 {available_now}（并发扣款）",
-            required=float(required),
-            available=float(available_now or 0),
-        ) from exc
+    if strategy is not None:
+        # ---- 策略单：从池子扣（原子 + 守卫）----
+        #   ★ 这里不再转成 InsufficientMarginError：
+        #     两者提示完全不同 ——「主账户保证金不足」该去充值，
+        #     「策略池不足」该去给策略入金。而前端按 code 分支。
+        from app.services.strategy_pool import InsufficientPoolError, deduct_pool
+
+        try:
+            balance = await deduct_pool(session, strategy, required)
+        except InsufficientPoolError as exc:
+            raise InsufficientMarginError(
+                f"策略池余额不足：需要 {required}",
+                required=float(required),
+                available=float((exc.detail or {}).get("available") or 0),
+            ) from exc
+    else:
+        try:
+            balance = await deduct_balance(session, user, required, channel_id=channel_id)
+        except InsufficientWalletBalanceError as exc:
+            # 到了这里说明：第 8 步校验通过后、扣款前，钱被并发请求用掉了。
+            # 对外必须报**同一个** InsufficientMarginError（前端的错误文案/错误码不变），
+            # 否则前端会看到一个陌生的错误码而不知怎么处理。
+            available_now = (exc.detail or {}).get("available")
+            raise InsufficientMarginError(
+                f"保证金不足：需要 {required}，当前余额 {available_now}（并发扣款）",
+                required=float(required),
+                available=float(available_now or 0),
+            ) from exc
 
     # 建仓：方向 buy→long / sell→short（设计文档 8.1）
     position = Position(
@@ -737,6 +830,8 @@ async def place_order(
         maintenance_margin_rate=maintenance_margin_for_leverage(leverage_value),
         status=PositionStatus.OPEN,
         opened_at=now_utc(),
+        # ★ AI 策略仓标识：持仓页靠它把策略仓单独分组（策略仓禁止手动平仓）
+        strategy_id=strategy.id if strategy is not None else None,
     )
     session.add(position)
 
@@ -771,22 +866,26 @@ async def place_order(
     # 用**有效杠杆**（0 倍按 1 倍处理，见 ZERO_LEVERAGE_EFFECTIVE）而不是原始入参：
     # 玩家提交 0 倍时实际就是全额保证金（无杠杆），不应因原始值而误判。
     # 成就判定失败绝不影响下单（safe_check_achievements 内部已兜住异常）。
-    await safe_check_achievements(
-        session,
-        user,
-        EVENT_LEVERAGE,
-        {
-            "leverage": effective_leverage(leverage_value),
-            "leverage_raw": leverage_value,
-            "pnl": Decimal("0"),  # 开仓这一刻还没有浮盈（leverage_win 用不到）
-            "symbol": symbol,
-            "notional": money(exec_price * qty),
-            "position_id": position.id,
-            # ★ 余额也用**本域**的（频道下单时不该拿大厅余额去判定成就）
-            #   Mode A 下 balance == user.balance，与改制前完全一致。
-            "balance": balance,
-        },
-    )
+    #
+    # ★★ 策略单跳过：成就是给**玩家操作**的反馈。AI 自动下单解成就，
+    #    等于把玩家的战绩归功于一个滑动条。
+    if strategy is None:
+        await safe_check_achievements(
+            session,
+            user,
+            EVENT_LEVERAGE,
+            {
+                "leverage": effective_leverage(leverage_value),
+                "leverage_raw": leverage_value,
+                "pnl": Decimal("0"),  # 开仓这一刻还没有浮盈（leverage_win 用不到）
+                "symbol": symbol,
+                "notional": money(exec_price * qty),
+                "position_id": position.id,
+                # ★ 余额也用**本域**的（频道下单时不该拿大厅余额去判定成就）
+                #   Mode A 下 balance == user.balance，与改制前完全一致。
+                "balance": balance,
+            },
+        )
 
     return OrderResult(
         order=order,

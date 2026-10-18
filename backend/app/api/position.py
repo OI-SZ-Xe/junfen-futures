@@ -175,20 +175,27 @@ async def list_positions(
 
     # 账户汇总只基于未平仓持仓（见 docstring 说明）
     open_positions = [position for position in rows if position.is_open]
+    # ★★ 汇总必须**排除策略仓**（2026-10-16）：
+    #   策略仓的保证金是从 strategies.margin_pool 扣的，**没有从余额扣过**。
+    #   把它加进「余额 + Σ保证金 + Σ浮盈」等于凭空多出一笔钱，
+    #   而这个虚高的权益会被用来算保证金率 —— 结果是“该爆的不爆”，
+    #   而且整份响应里每一个数字都看起来很正常。
+    #   列表本身仍然返回全部（前端要分组展示“AI 策略仓”）。
+    summary_positions = [p for p in open_positions if p.strategy_id is None]
     # ★★ 余额与权益都用**本域钱包**：
     #   account_equity 默认读 user.balance；不传 balance 的话，
     #   频道页会显示“频道持仓 + 大厅余额”的混合权益（不报错，只是没意义）。
     balance = await get_balance(session, user, channel_id)
-    equity = account_equity(user, open_positions, balance=balance)
+    equity = account_equity(user, summary_positions, balance=balance)
     margin_ratio_value = (
-        calc_margin_ratio(user, open_positions, balance=balance) if open_positions else None
+        calc_margin_ratio(user, summary_positions, balance=balance) if summary_positions else None
     )
 
     return PositionListResponse(
         items=items,
         count=len(items),
-        total_margin=total_margin(open_positions),
-        total_unrealized_pnl=total_unrealized_pnl(open_positions),
+        total_margin=total_margin(summary_positions),
+        total_unrealized_pnl=total_unrealized_pnl(summary_positions),
         balance=balance,
         account_equity=equity,
         margin_ratio=margin_ratio_value,

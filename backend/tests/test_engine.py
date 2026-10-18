@@ -606,8 +606,16 @@ class TestModeA:
         """
         import random as _random
 
-        from app.services.engine.score_limits import ScoreLimitParams
-        from app.services.engine.symbols import CLASS_TOTALS
+        from app.services.engine.score_limits import (
+            ScoreLimitParams,
+            # ★ 2026-10-18 补导：下面两个名字在此方法（含嵌套 run_group）里被直接调用，
+            #   但原先只导了 ScoreLimitParams → NameError。
+            #   根因是“局部 import 散落在各方法里”：同一文件的另一个方法
+            #   （test_mean_reversion_prevents_drift）导对了，这里没对照。
+            configure_score_limits,
+            reset_params,
+        )
+        from app.services.engine.symbols import CLASS_CODES, CLASS_TOTALS
         from app.services.engine.symbols import SUBJECT_AVERAGES as ENGINE_AVERAGES
         from scripts.mc_score_drift import build_plan, run_trial
 

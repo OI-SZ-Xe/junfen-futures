@@ -67,6 +67,15 @@ const props = withDefaults(
     maintenanceMargin?: number
     /** 是否禁用操作（全局提交中） */
     disabled?: boolean
+    /**
+     * 是否允许手动平仓（默认 true）。
+     *
+     * ★★ `false` 时把「平仓」按钮换成「AI 持有中」标签，而**不是**置灰按钮：
+     *   置灰的按钮会让人反复点（以为“等一会儿就好了”），
+     *   而真相是“这笔仓就轮不到你平”（策略仓）。
+     *   一个不会变可点的按钮比一个禁用的按钮诚实。
+     */
+    closable?: boolean
   }>(),
   {
     balance: null,
@@ -75,6 +84,7 @@ const props = withDefaults(
     // 正常调用方都会传每笔自己的门槛（见 props 注释）
     maintenanceMargin: 0.005,
     disabled: false,
+    closable: true,
   },
 )
 
@@ -256,6 +266,7 @@ function toggle(): void {
         导致弹确认框的同时行还展开了（视觉上很乱）。
       -->
       <button
+        v-if="closable"
         type="button"
         class="shrink-0 rounded-btn border border-border px-1.5 py-0.5 text-[10px] text-text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"
         :disabled="disabled"
@@ -264,6 +275,19 @@ function toggle(): void {
       >
         平仓
       </button>
+      <!--
+        ★ 策略仓：显示一个**标签**而不是禁用按钮。
+          禁用按钮会让玩家反复点（以为等一会儿就能平），
+          而真相是这笔仓轮不到他平（只能由 AI 发出卖出信号）。
+      -->
+      <span
+        v-else
+        class="shrink-0 rounded-tag border border-accent/40 px-1.5 py-0.5 text-[10px] text-accent"
+        data-testid="position-strategy-hold"
+        title="AI 策略仓：不能手动平仓，只能等 AI 自己平"
+      >
+        AI 持有
+      </span>
     </div>
 
     <!-- ================= 展开：细节 ================= -->

@@ -440,23 +440,29 @@ async def fetch_open_positions_in_scope(
     session: AsyncSession,
     user_id: int,
     channel_id: Optional[int] = None,
+    *,
+    manual_only: bool = False,
+    strategy_id: Optional[int] = None,
 ) -> list[Position]:
     """查询某用户**在指定钱包域内**的未平仓持仓。
 
     :param channel_id: None = Mode A（`channel_id IS NULL`）；数字 = 该频道
+    :param manual_only: 只返回**手动仓**（strategy_id IS NULL）
+    :param strategy_id: 只返回**该策略**的仓（与 manual_only 互斥）
 
-    ★★ 为什么必须有这个函数（而不是让调用方自己加 where）
-       「哪个钱包 ↔ 哪些持仓」是一对**不可拆**的约定：
-         Mode A 的权益 = users.balance + Mode A 持仓的保证金与浮盈
-         频道的权益 = channel_accounts.balance + 该频道持仓的保证金与浮盈
-       如果某处用「Mode A 的余额 + 全部持仓」去算保证金率，
-       分子分母来自两个域 —— 结果**不会报错**，只是一个没意义的数，
-       而它会被用来决定“要不要爆仓”（把钱平掉）。
-       因此把配对关系固定在这里，调用方只说“我在哪个域”。
+    ★★ 为什么必须能按 strategy_id 过滤（2026-10-16 新增）
+      “哪个钱包 ↔ 哪些持仓”的对应关系现在有**三套**而非两套：
+        主账户余额 ↔ 手动仓（strategy_id IS NULL）
+        频道余额   ↔ 该频道仓
+        策略池余额 ↔ 该策略的仓
+      如果把策略仓混进前两套里算，结果是：
+        · 策略仓的保证金不是从余额扣的，却会被加进“账户权益” → 凭空多出钱；
+        · 玩家手动仓的保证金率会被 AI 的仓抬高 → 该爆的不爆；
+        · 反过来，AI 的仓也会被玩家的主账户余额“鹍着”而永不爆仓。
+      三者都是**不报错**的错误，且都直接决定「要不要把钱平掉」。
 
-    ★ 为什么用 `IS NULL` 的两种写法：
-      SQLAlchemy 的 `== None` 会被编译成 `IS NULL`，但对**可为空的
-      外键列**显式写 `is_(None)` 更不易误读（与 `== None` 语义相同）。
+    ★ manual_only 与 strategy_id 同时传时以 manual_only 为准（避免调用方写出歧义查询）；
+      实际上两个都传是调用方写错了，这里不做异常（查询本身会返回空集，很容易发现）。
     """
     scope_condition = (
         Position.channel_id.is_(None) if channel_id is None else Position.channel_id == channel_id
@@ -466,6 +472,12 @@ async def fetch_open_positions_in_scope(
         Position.status == PositionStatus.OPEN,
         scope_condition,
     )
+    if manual_only:
+        stmt = stmt.where(Position.strategy_id.is_(None))
+    elif strategy_id is not None:
+        stmt = stmt.where(Position.strategy_id == int(strategy_id))
+    stmt = stmt.order_by(Position.id)
+
     result = await session.execute(stmt)
     return list(result.scalars().all())
 
@@ -815,6 +827,8 @@ async def close_position(
     position: Position,
     quantity: Any = None,
     reason: str | SettlementReason = SettlementReason.MANUAL,
+    strategy_id: Optional[int] = None,
+    to_pool: bool = False,
 ) -> CloseResult:
     """平仓（支持全平 / 部分平），设计文档 8.2。
 
@@ -823,6 +837,11 @@ async def close_position(
     :param position: 待平仓的持仓
     :param quantity: 平仓数量；None 表示全平
     :param reason:   manual 手动平仓 / liquidated 爆仓或导演强平
+    :param strategy_id: ★ AI 策略标识（仅落库到 settlements 用，供“累计盈亏”口径分流）
+    :param to_pool:  ★★ 是否把「保证金 + 盈亏 − 手续费」退回**策略池**
+        而不是退给 users.balance / 频道钱包。
+        启用时：不碰任何钱包、不判成就，且 strategy_id 必须给出。
+        （AI 的盈亏不该算到玩家头上；详见 place_order 的同类说明。）
     :return: CloseResult
 
     余额变化 = pnl − fee + 释放保证金（设计文档 8.2 伪代码）。
@@ -848,7 +867,10 @@ async def close_position(
     #   锁的粒度是「这个用户 + 这个钱包域」，不影响其他玩家。
     from app.services.wallet import lock_wallet_row
 
-    await lock_wallet_row(session, user, position.channel_id)
+    # ★ 策略仓不走用户钱包锁：它的钱在策略池里（见下方第 7 步）。
+    #   锁钱包反而会误导后人以为“策略仓也动 users.balance”。
+    if not to_pool:
+        await lock_wallet_row(session, user, position.channel_id)
 
     # ---- 2. 规范化平仓数量 ----
     qty = position.quantity if quantity is None else to_decimal(quantity)
@@ -907,9 +929,26 @@ async def close_position(
     #      平仓的钱回到哪个钱包，只取决于这笔仓属于哪个域。
     #   ⚠️ 下面所有需要余额的地方都用 new_balance（返回值），
     #      不再读 user.balance —— 频道域下那是 Mode A 的钱。
-    new_balance = await add_balance(
-        session, user, pnl - fee + released_margin, channel_id=position.channel_id
-    )
+    # ---- 7. 更新余额 ----
+    # ★★ 策略仓（to_pool=True）：钱回**策略池**，不碰任何用户钱包。
+    #   若错写成 add_balance，后果是：策略亏的钱由玩家主账户承担、
+    #   赚的钱进了玩家余额 —— 等于把策略池与主账户偷偷连通了，
+    #   而两个数字都“合法”，完全不报错。
+    if to_pool:
+        from app.models.strategy import Strategy
+        from app.services.strategy_pool import add_pool
+
+        if strategy_id is None:
+            # 钱没有口袋可以回：宁可报错，也不要默默退回主账户
+            raise PositionNotFoundError("策略仓平仓必须指定 strategy_id")
+        strategy = await session.get(Strategy, int(strategy_id))
+        if strategy is None:
+            raise PositionNotFoundError(f"策略 {strategy_id} 不存在")
+        new_balance = await add_pool(session, strategy, pnl - fee + released_margin)
+    else:
+        new_balance = await add_balance(
+            session, user, pnl - fee + released_margin, channel_id=position.channel_id
+        )
 
     # ---- 8. 更新持仓 ----
     is_full_close = qty == position.quantity
@@ -943,6 +982,8 @@ async def close_position(
         #    加列就要写迁移，而这个是纯展示口径，推导即可）。
         #    `fee` 保持原语义 = 平仓手续费（结算单的历史语义不变）。
         reason=coerce_settlement_reason(reason_value),
+        # ★ 策略标识：让「累计盈亏」能只算策略自己的单（见 settlement.py 模型注释）
+        strategy_id=strategy_id if strategy_id is not None else position.strategy_id,
         # 显式写入时间：不用 server_default，便于对象创建后立刻可读（测试与广播都需要）
         settled_at=now_utc(),
     )
@@ -955,29 +996,36 @@ async def close_position(
     # 为什么挂在 position 层：平仓是唯一产生「已实现盈亏」的地方，
     # 而 loss_pct / profit_pct / leverage_win / leverage_loss 都依赖这个数字。
     # ⚠️ 成就失败不影响平仓（safe_check_achievements 内部已兜住异常）。
-    await safe_check_achievements(
-        session,
-        user,
-        EVENT_SETTLEMENT,
-        {
-            "pnl": pnl,
-            # 盈利比例 / 亏损比例（正数，相对**本次平仓释放的保证金**计算）：
-            #   用保证金做分母而不是名义价值，理由见 pnl_ratio() 的 docstring。
-            #   gain=True 取盈利侧，gain=False 取亏损侧（取绝对值，保证是正数）。
-            "profit_pct": max(pnl_ratio(pnl, released_margin), Decimal("0.0000")),
-            "loss_pct": max(-pnl_ratio(pnl, released_margin), Decimal("0.0000")),
-            "leverage": position.leverage,
-            # ★ 用**本域**的新余额（见第 7 步）：
-            #   频道平仓的盈亏影响的是频道余额，成就不应该拿大厅的钱去判。
-            #   Mode A 下 new_balance == user.balance，与改制前完全一致。
-            "balance": new_balance,
-            "symbol": position.symbol,
-            "side": side_value,
-            "reason": reason_value,
-            "is_full_close": is_full_close,
-            "position_id": position.id,
-        },
-    )
+    #
+    # ★★ 策略仓（to_pool=True）**不判成就**：
+    #   成就是给玩家操作的反馈（“韭菜的自我修养”、“十连跪”）。
+    #   AI 自动平仓拿去解成就，等于把玩家的战绩归功于一个滑动条；
+    #   更实际的问题是：把 AI 的盈亏计入 loss_pct/profit_pct 会让
+    #   “十连跪”这类连续成就被机器刷出来。
+    if not to_pool:
+        await safe_check_achievements(
+            session,
+            user,
+            EVENT_SETTLEMENT,
+            {
+                "pnl": pnl,
+                # 盈利比例 / 亏损比例（正数，相对**本次平仓释放的保证金**计算）：
+                #   用保证金做分母而不是名义价值，理由见 pnl_ratio() 的 docstring。
+                #   gain=True 取盈利侧，gain=False 取亏损侧（取绝对值，保证是正数）。
+                "profit_pct": max(pnl_ratio(pnl, released_margin), Decimal("0.0000")),
+                "loss_pct": max(-pnl_ratio(pnl, released_margin), Decimal("0.0000")),
+                "leverage": position.leverage,
+                # ★ 用**本域**的新余额（见第 7 步）：
+                #   频道平仓的盈亏影响的是频道余额，成就不应该拿大厅的钱去判。
+                #   Mode A 下 new_balance == user.balance，与改制前完全一致。
+                "balance": new_balance,
+                "symbol": position.symbol,
+                "side": side_value,
+                "reason": reason_value,
+                "is_full_close": is_full_close,
+                "position_id": position.id,
+            },
+        )
 
     return CloseResult(
         position_id=position.id,

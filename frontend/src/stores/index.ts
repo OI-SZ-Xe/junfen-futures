@@ -67,6 +67,10 @@ export { useEndingStore } from './ending'
 // 新手引导（首登自动开始；侧边栏/帮助页可重播）
 export { useTourStore } from './tour'
 
+// AI 量化策略（策略市场 / 解锁 / 创建 / 入金出金 / 状态流转）
+// ★ 密码只作为参数传入、**不存 state**（Pinia devtools 会完整打印 state）。
+export { useStrategyStore } from './strategy'
+
 // 信号通知（新闻按信号强度分级：Toast / 全屏弹窗）
 // ★ 它是 news 消息的**唯一消费者** —— 别在其它地方再 watch 一次，
 //   否则会出现「同一条弹两次」或「谁先注册谁先消费」的时序竞争（见 docs/08 F11）。

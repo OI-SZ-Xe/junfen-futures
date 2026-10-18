@@ -113,6 +113,15 @@ class WsMessageType(str, Enum):
     # ★ **不含黑天鹅**（它在事件表里就不是“按间隔”的，给倒计时等于泄题）。
     SCHEDULE_UPDATE = "schedule_update"
 
+    # ---- AI 量化策略（2026-10-16）----
+    # 载荷：{strategy_id, status, message}。
+    # ★ 为什么需要它：策略暂停/爆仓是**玩家看不见的时候**发生的
+    #   （后台每分钟跑一次）。不推的话，玩家会以为 AI 一直在工作。
+    # ★ 只推给**策略所有者本人**（manager.send_to_user），
+    #   而不是广播——别人的策略停了与他无关。
+    STRATEGY_INSUFFICIENT = "strategy_insufficient"
+    STRATEGY_LIQUIDATED = "strategy_liquidated"
+
 
 # 允许「队列满时丢弃」的消息类型。
 # 行情是可再生的：丢一帧 tick，500ms 后就又来一帧，不影响正确性；

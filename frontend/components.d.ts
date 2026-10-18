@@ -52,6 +52,7 @@ declare module 'vue' {
     OperationPanel: typeof import('./src/components/Director/OperationPanel.vue')['default']
     OrderPanel: typeof import('./src/components/OrderPanel/OrderPanel.vue')['default']
     OrderTypeTabs: typeof import('./src/components/OrderPanel/OrderTypeTabs.vue')['default']
+    PasswordConfirm: typeof import('./src/components/Strategy/PasswordConfirm.vue')['default']
     PlayerTable: typeof import('./src/components/Director/PlayerTable.vue')['default']
     PositionItem: typeof import('./src/components/Position/PositionItem.vue')['default']
     PositionList: typeof import('./src/components/Position/PositionList.vue')['default']

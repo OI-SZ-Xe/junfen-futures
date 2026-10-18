@@ -61,6 +61,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import AppException, ErrorCode
 from app.core.logging import get_logger
 from app.models.base import RooftopReason, SettlementReason
 from app.models.position import Position
@@ -102,6 +103,8 @@ __all__ = [
     "handle_after_liquidation",
     "trigger_rooftop",
     "sort_by_loss_desc",
+    "check_strategy_liquidation",
+    "liquidate_strategy",
 ]
 
 # ===========================================================================
@@ -539,7 +542,12 @@ async def force_liquidate_for_loan(
          并想清楚“钱不够还债时怎么办”。
     """
     if positions is None:
-        positions = await fetch_open_positions(session, user.id)
+        # ★ 排除策略仓：逾期还钱靠的是**玩家自己的**资产。
+        #   策略池里的钱不是玩家能拿来还贷的（它甚至不能直接提出到余额 ——
+        #   要先出金），把策略仓平掉去还债等于绕过了那条隔离规则。
+        positions = [
+            p for p in await fetch_open_positions(session, user.id) if p.strategy_id is None
+        ]
 
     balance = money(user.balance)  # 逾期强平只走 Mode A，直接读大厅余额
     open_positions = open_only(positions)
@@ -596,7 +604,13 @@ async def check_liquidation(
     """
     # 无持仓时直接返回：没有仓位就不可能爆仓，也避免对空集求保证金率
     if positions is None:
-        positions = await fetch_open_positions_in_scope(session, user.id, channel_id)
+        # ★★ `manual_only=True`：本函数的默认路径只服务**手动仓**。
+        #   策略仓的保证金在 strategies.margin_pool 里，拿 users.balance 去判它,
+        #   会把它“当成用户的钱” —— 而它的钱完全不在那里。
+        #   策略仓由 check_strategy_liquidation() 单独巡检（见本文件末尾）。
+        positions = await fetch_open_positions_in_scope(
+            session, user.id, channel_id, manual_only=channel_id is None
+        )
 
     open_positions = open_only(positions)
     if not open_positions:
@@ -778,3 +792,192 @@ async def trigger_rooftop(
     session.add(record)
     await session.flush()
     return record
+
+# ===========================================================================
+# AI 策略仓爆仓（2026-10-16）
+# ===========================================================================
+# ★★ 为什么策略仓必须有**自己的一套**爆仓巡检，而不能塞进用户巡检里
+#
+#   策略仓的保证金是从 strategies.margin_pool 扣的，**从未从 users.balance 扣过**。
+#   如果把它交给普通的 check_liquidation（拿 users.balance 去算），会出现：
+#     · 玩家主账户钱多 → 策略仓的保证金率被算得很高 → **永远不爆**；
+#     · 主账户钱少 → 一开仓就判爆 → 平仓的钱回**主账户**（钱凭空转移）。
+#   两者都不报错，只会让“策略池独立”这个核心规则在代码里 quietly 失效。
+#
+#   所以：
+#     · 判定用 strategies.margin_pool 作余额、只看该策略自己的仓；
+#     · 平仓走 close_position(to_pool=True)，钱回池子；
+#     · 爆完如果池子 ≤ 0 → status='liquidated'（终态，见 models/base.StrategyStatus）。
+async def check_strategy_liquidation(
+    session: AsyncSession,
+    strategy: Any,
+    positions: Optional[Sequence[Position]] = None,
+) -> Optional[LiquidationResult]:
+    """策略仓爆仓巡检：保证金率 ≤ 门槛时把该策略的仓全部平掉。
+
+    :param positions: 已查出的该策略持仓（避免重复查库；必须属于该策略）
+    :return: 触发了 → LiquidationResult；未触发 → None
+
+    ★ 与普通巡检的关键差别：**不看用户离线与否**。
+      策略在本轮里应该是“运行中”才会被巡检；但如果玩家离线导致
+      status 变成 paused，仓依然在那里 —— 而舱不会因为玩家下线就安全。
+      因此调度器会对两者都调本函数（见 tasks/strategy_task）。
+    """
+    from app.models.strategy import Strategy
+    from app.services.strategy_pool import get_pool_balance, lock_pool_row
+
+    # 锁策略行：池子余额是判定依据，不能在读与平仓之间被入金/出金改掉
+    await lock_pool_row(session, strategy)
+    pool = await get_pool_balance(session, strategy)
+
+    if positions is None:
+        positions = await fetch_open_positions_in_scope(
+            session, strategy.user_id, None, strategy_id=strategy.id
+        )
+    open_positions = open_only(positions)
+    if not open_positions:
+        return None
+
+    user = await session.get(User, strategy.user_id)
+    if user is None:  # pragma: no cover - 用户被硬删时策略也已被级联删除
+        return None
+
+    if not is_liquidation_triggered(user, open_positions, balance=pool):
+        return None
+
+    return await liquidate_strategy(session, strategy, open_positions, user=user)
+
+
+async def liquidate_strategy(
+    session: AsyncSession,
+    strategy: Any,
+    positions: Optional[Sequence[Position]] = None,
+    *,
+    user: Optional[User] = None,
+) -> LiquidationResult:
+    """把某条策略的全部持仓强制平掉（钱回策略池）。
+
+    ★ 为什么是“全部平掉”而不是“平到恢复就停”（普通巡检是后者）：
+      策略是**全自动**的：它不会因为“风险刚刚恢复”就自己减仓。
+      留一笔仓在池子里，下一分钟 AI 可能又按信号加一笔 ——
+      而它的保证金来自一个已经接近零的池子，下一次必然立刻再爆。
+      一次平干净 + 置为 liquidated（终态）才是可解释的结局：
+      “这个 AI 在这局里已经阵亡了”。
+
+    ★ 本函数会在 `return` 前 `flush()` 一次（S32）：置终态 + 爆仓日志 + 累计盈亏
+      必须对同一 session 内的调用方**立即可见**。仍然只 flush、不 commit。
+      ⚠️ 目前只有**一条返回路径**（单笔强平失败用 `continue`，不提前 return）；
+         若将来新增早退分支，**必须把 flush 挪到一个汇合点或给新分支也加上**。
+    """
+    from app.models.base import SettlementReason as _Reason
+    from app.models.strategy import Strategy, StrategyLog, StrategyLogKind, StrategyStatus
+    from app.services.strategy_pool import get_pool_balance
+
+    if user is None:
+        user = await session.get(User, strategy.user_id)
+    if user is None:  # pragma: no cover
+        raise AppException(
+            "策略所有者不存在（数据不一致）",
+            code=ErrorCode.STRATEGY_NOT_FOUND,
+            status_code=404,
+            detail={"strategy_id": getattr(strategy, "id", None)},
+        )
+
+    if positions is None:
+        positions = await fetch_open_positions_in_scope(
+            session, strategy.user_id, None, strategy_id=strategy.id
+        )
+    open_positions = open_only(positions)
+
+    pool_before = await get_pool_balance(session, strategy)
+    ratio_before = (
+        calc_margin_ratio(user, open_positions, balance=pool_before)
+        if open_positions
+        else Decimal("Infinity")
+    )
+
+    result = LiquidationResult(
+        triggered=True,
+        margin_ratio_before=ratio_before,
+        margin_ratio_after=ratio_before,
+        balance_after=money(pool_before),
+    )
+
+    for position in sort_by_loss_desc(open_positions):
+        if not position.is_open:
+            continue
+        try:
+            closed = await close_position(
+                session,
+                user,
+                position,
+                None,
+                _Reason.LIQUIDATED,
+                strategy_id=strategy.id,
+                to_pool=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单笔失败不影响其它仓
+            logger.error(
+                "策略 %s 的持仓 %s 强平失败: %s", strategy.id, position.id, exc
+            )
+            continue
+        result.closed.append(closed)
+        result.total_pnl += closed.pnl
+        result.total_fee += closed.fee
+        result.total_open_fee += closed.open_fee
+        # ★ 策略的累计盈亏同 runner 的口径（净额）：只减平仓费
+        strategy.cumulative_pnl = money(strategy.cumulative_pnl + closed.pnl - closed.fee)
+
+    pool_after = await get_pool_balance(session, strategy)
+    result.balance_after = money(pool_after)
+    result.margin_ratio_after = Decimal("Infinity")  # 已无持仓
+    result.remaining_count = 0
+
+    # ---- 置终态 + 写日志 ----
+    strategy.status = StrategyStatus.LIQUIDATED
+    strategy.position_snapshot = None
+    session.add(
+        StrategyLog(
+            strategy_id=strategy.id,
+            kind=StrategyLogKind.SYSTEM,
+            message=(
+                f"策略仓爆仓，已强制平仓 {len(result.closed)} 笔；"
+                f"池子余额 {pool_after} 点，策略已停止"
+            ),
+            detail={
+                "closed_count": len(result.closed),
+                "pool_after": str(pool_after),
+                "total_pnl": str(result.total_pnl),
+                "margin_ratio_before": (
+                    None if ratio_before.is_infinite() else str(ratio_before)
+                ),
+            },
+        )
+    )
+    logger.warning(
+        "策略 %s 爆仓：平仓 %d 笔，池子 %s → %s",
+        strategy.id,
+        len(result.closed),
+        pool_before,
+        pool_after,
+    )
+
+    # ★★ 本函数的唯一 flush 点（2026-10-16，S32）
+    #
+    #   本函数改了三样东西，但之前**一次都没 flush**：
+    #     ① strategy.status = LIQUIDATED / position_snapshot = None
+    #     ② 上面那条“爆仓”日志（session.add，未 flush）
+    #     ③ 各笔持仓的 cumulative_pnl 扣减
+    #   本项目的会话是 autoflush=False，所以同一 session 内回读会看到
+    #   “策略还是 running + 没有爆仓日志”，而这是玩家点开面板时最需要看到的信息。
+    #   生产环境不丢数据（外层 session_scope 退出时会 commit），但那是**碰巧**
+    #   依赖调用方，与本函数“我写的东西对你可见”这个承诺不符（S32）。
+    #
+    #   ★ 为何放在 return 之前而不是每条路径都加：
+    #     本函数只有**一条返回路径**（循环里的 continue 不是 return，
+    #     “单笔强平失败”只记录并继续），所以一个汇合点就够。
+    #     若将来有人加了新的 return，必须一起挪——因此在函数 docstring 里也写明了。
+    #
+    #   ⚠️ 仍只 flush、不 commit：事务边界由调用方（爆仓巡检任务）掌握。
+    await session.flush()
+    return result

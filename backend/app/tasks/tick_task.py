@@ -784,17 +784,49 @@ async def _scan_liquidations_job() -> List[LiquidationNotice]:
             return []
 
         # 聚合键 = (user_id, channel_id)；channel_id 为 None 即大厅（Mode A）
-        grouped: Dict[Tuple[int, Optional[int]], List[Position]] = defaultdict(list)
+        # 聚合键 = (user_id, channel_id, strategy_id)
+        #   channel_id 为 None 即大厅（Mode A）；strategy_id 为 None 即手动仓。
+        #
+        # ★★ 为什么键里必须加 strategy_id（2026-10-16）：
+        #   策略仓的保证金在 strategies.margin_pool 里，**从未从 users.balance 扣过**。
+        #   若与手动仓合在一组，会拿主账户余额去算策略仓的保证金率 ——
+        #   玩家钱多则策略仓永不爆、钱少则一开仓就爆，而且平仓的钱会回主账户。
+        #   这是第三个钱包域（前两个是大厅与频道），必须像频道那样分开巡检。
+        grouped: Dict[Tuple[int, Optional[int], Optional[int]], List[Position]] = defaultdict(list)
         for position in positions:
-            grouped[(position.user_id, position.channel_id)].append(position)
+            grouped[(position.user_id, position.channel_id, position.strategy_id)].append(position)
 
         notices: List[LiquidationNotice] = []
 
-        for (user_id, channel_id), scope_positions in grouped.items():
+        for (user_id, channel_id, strategy_id), scope_positions in grouped.items():
             user = await session.get(User, user_id)
             if user is None:
                 continue
             try:
+                if strategy_id is not None:
+                    # ---- 策略仓：走专属巡检（钱回池子，平完置 liquidated）----
+                    from app.models.strategy import Strategy
+                    from app.services.liquidation import check_strategy_liquidation
+
+                    strategy = await session.get(Strategy, strategy_id)
+                    if strategy is None:
+                        continue
+                    result = await check_strategy_liquidation(
+                        session, strategy, scope_positions
+                    )
+                    if result is not None:
+                        # ★ 策略爆仓**不进大厅弹窗**：它的钱不是玩家的钱，
+                        #   弹“你亏了 X”会把玩家吓到（实际他主账户一分没少）。
+                        #   状态变化由策略面板自行呈现（status=liquidated）。
+                        logger.warning(
+                            "用户 %s 的策略 %s 爆仓：平仓 %d 笔，池子余额 %s",
+                            user_id,
+                            strategy_id,
+                            len(result.closed),
+                            result.balance_after,
+                        )
+                    continue
+
                 result = await check_liquidation(
                     session, user, scope_positions, channel_id=channel_id
                 )

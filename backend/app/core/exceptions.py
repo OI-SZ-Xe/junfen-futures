@@ -149,6 +149,27 @@ class ErrorCode:
     #   「旧密码」输入框上原地报错，而不是把人踢到登录页。
     INVALID_PASSWORD: Final[str] = "INVALID_PASSWORD"
 
+    # ---------- AI 量化策略（2026-10-16）----------
+    # 策略不存在（含「存在但不是你的」—— 后者一律返回 404，
+    # 不暴露“这个 ID 真的存在”这个信息，与项目其它资源的处理一致）。
+    STRATEGY_NOT_FOUND: Final[str] = "STRATEGY_NOT_FOUND"
+    # 已解锁过（重复解锁）
+    STRATEGY_ALREADY_UNLOCKED: Final[str] = "STRATEGY_ALREADY_UNLOCKED"
+    # 未解锁就创建 / 启动（前端应引导去解锁页）
+    STRATEGY_NOT_UNLOCKED: Final[str] = "STRATEGY_NOT_UNLOCKED"
+    # 参数越界 / 缺字段
+    PARAMS_INVALID: Final[str] = "PARAMS_INVALID"
+    # 已有活跃策略（每人同时最多 1 个）
+    ACTIVE_STRATEGY_EXISTS: Final[str] = "ACTIVE_STRATEGY_EXISTS"
+    # 策略池余额不足（★ 与 INSUFFICIENT_BALANCE 严格区分：那个是主账户的钱）
+    STRATEGY_POOL_INSUFFICIENT: Final[str] = "STRATEGY_POOL_INSUFFICIENT"
+    # 当前状态不允许启动（如 stopped / liquidated 已是终态）
+    STRATEGY_CANNOT_START: Final[str] = "STRATEGY_CANNOT_START"
+    # 池子太小（启动前要求 ≥ 单次算力 × 2，否则启动后一分钟就停）
+    POOL_TOO_SMALL: Final[str] = "POOL_TOO_SMALL"
+    # 还有持仓时不允许出金 / 停止（否则 AI 会把仓留在没人管的池子里）
+    STRATEGY_HAS_POSITION: Final[str] = "STRATEGY_HAS_POSITION"
+
 
 # ===========================================================================
 # 业务异常基类
@@ -714,6 +735,131 @@ class BulkDeleteLimitExceededError(AppException):
 
     code: str = ErrorCode.BULK_DELETE_LIMIT_EXCEEDED
     message: str = "单次批量删除数量超过上限，请缩小前缀范围"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
+# ===========================================================================
+# AI 量化策略异常（2026-10-16）
+# ===========================================================================
+class StrategyNotFoundError(ResourceNotFoundError):
+    """策略不存在（或不属于当前用户）。
+
+    ★ 为什么“不是你的”也报 404 而不是 403：
+      403 等于告诉攻击者「这个 ID 真的存在，只是你没权限」——
+      可以据此枚举出全局一共有多少条策略、哪些 ID 被占了。
+      项目对其它资源也是同一策略（不暴露存在性）。
+    """
+
+    code: str = ErrorCode.STRATEGY_NOT_FOUND
+    message: str = "策略不存在"
+
+
+class StrategyAlreadyUnlockedError(ConflictError):
+    """该策略已经解锁过（不需要再付一次钱）。
+
+    ★ 为什么是 409 而不是 400：不是参数格式错，而是**资源当前状态**已满足。
+      前端据此直接把按钮切成“已解锁”，而不是弹一个红色错误。
+    """
+
+    code: str = ErrorCode.STRATEGY_ALREADY_UNLOCKED
+    message: str = "该策略已解锁，无需重复购买"
+
+
+class StrategyNotUnlockedError(AppException):
+    """还没解锁该策略。
+
+    用 403：这确实是「你没资格用这个策略」，而且前端应该引导去解锁。
+    与 STRATEGY_NOT_FOUND（404，不暴露存在性）语义不同：
+    策略**本身是公开可见的**（市场页所有人都能看），只是不能用。
+    """
+
+    code: str = ErrorCode.STRATEGY_NOT_UNLOCKED
+    message: str = "尚未解锁该策略"
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+class StrategyParamsInvalidError(AppException):
+    """策略参数不合法（越界 / 缺字段 / 跨参数矛盾）。
+
+    ★ detail 里带上**哪一个参数错了 + 合法范围**：
+      创建页是一个表单，玩家需要知道该改哪一项。只说“参数不合法”
+      会让他把五个滑条全部重调一遍。
+    """
+
+    code: str = ErrorCode.PARAMS_INVALID
+    message: str = "策略参数不合法"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(self, message: Optional[str] = None, *, param: Optional[str] = None) -> None:
+        super().__init__(message, detail={"param": param})
+
+
+class ActiveStrategyExistsError(ConflictError):
+    """已有一条活跃策略（每人同时最多 1 个）。
+
+    ★ 单独一个码而不复用 CONFLICT：前端要据此把三张卡片的按钮都改成
+      “已有运行中的策略”并给出跳到面板的链接 —— CONFLICT 太宽，
+      前端无法分辨这是“重复创建”还是别的冲突。
+    """
+
+    code: str = ErrorCode.ACTIVE_STRATEGY_EXISTS
+    message: str = "你已有一条运行中的策略，请先停止后再创建"
+
+
+class StrategyCannotStartError(AppException):
+    """当前状态不允许启动 / 恢复。
+
+    ★ 单独一个码：需要告诉玩家**当前是什么状态、哪些状态才能启动**，
+      否则他会反复点“启动”而不知道为什么没反应。
+    """
+
+    code: str = ErrorCode.STRATEGY_CANNOT_START
+    message: str = "当前状态不允许启动该策略"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        status_value: Optional[str] = None,
+    ) -> None:
+        super().__init__(message, detail={"status": status_value})
+
+
+class PoolTooSmallError(AppException):
+    """池子余额不足以启动（要求 ≥ 单次算力 × 2）。
+
+    ★ 为什么要求 × 2 而不是 × 1：
+      只够一次的话，启动后**第一分钟**扣完就立刻 insufficient_funds ——
+      玩家会看到“刚点启动就变红”，以为是 bug。
+      要求两次是让“启动”这个动作至少能持续两分钟，行为可预期。
+    """
+
+    code: str = ErrorCode.POOL_TOO_SMALL
+    message: str = "策略池余额不足，至少需要单次算力的 2 倍才能启动"
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+    def __init__(
+        self,
+        message: Optional[str] = None,
+        *,
+        pool: Optional[float] = None,
+        required: Optional[float] = None,
+    ) -> None:
+        super().__init__(message, detail={"pool": pool, "required": required})
+
+
+class StrategyHasPositionError(AppException):
+    """策略还有未平的仓，不允许出金 / 停止。
+
+    ★ 为什么必须拦：
+      · 出金后再平仓，盈亏回到池子 —— 池子可能变成负数，而那笔仓已经没人管；
+      · 停止时留着仓，玩家既不能手动平（策略仓禁止手动）也不能再让 AI 平，
+        等于一笔仓永远挂在账户里。两种都是“钱卡住了且无法自救”。
+    """
+
+    code: str = ErrorCode.STRATEGY_HAS_POSITION
+    message: str = "策略还有未平的持仓，请先等策略平仓后再操作"
     status_code: int = status.HTTP_400_BAD_REQUEST
 
 

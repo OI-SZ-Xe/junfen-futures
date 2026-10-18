@@ -107,6 +107,27 @@ const props = withDefaults(
 const positionStore = usePositionStore()
 
 /**
+ * 手动仓与 AI 策略仓分组（2026-10-16）。
+ *
+ * ★★ 为什么必须分组（而不是混在一起）：
+ *   两种仓的**可操作性完全不同** ——
+ *     · 手动仓：玩家可以自己平；
+ *     · 策略仓：玩家**不能**平（只能等 AI 发出卖出信号）。
+ *   混在一起时，玩家的第一反应是“为什么这行没有平仓按钮 / 为什么平不了”，
+ *   而在一个 10 行的列表里逐个看 tooltip 是不现实的。
+ *   分组之后，标题就已经回答了这个问题。
+ *
+ * ⚠️ 判据是后端下发的 `strategy_id`（见 types/model.ts 的说明），
+ *    不在前端按品种/杠杆推断 —— 推不出来，且推错就会让玩家平掉 AI 的仓。
+ */
+const manualPositions = computed(() =>
+  positionStore.positions.filter((position) => position.strategy_id == null),
+)
+const strategyPositions = computed(() =>
+  positionStore.positions.filter((position) => position.strategy_id != null),
+)
+
+/**
  * 声明钱包域（仅当传了 channelId；不传时什么都不做，见文件头说明）。
  *
  * ⚠️ 为什么需要它：本组件的取数与展示全部走 store，
@@ -348,8 +369,9 @@ async function handleCloseAll(): Promise<void> {
         ★ 门槛改成**逐笔**传入（A145）：每笔持仓的爆仓线在开仓时按杠杆锁定，
           1~10 倍是 0.10%、101~1000 倍是 0.50% —— 不能再用账户级的单一值给所有行着色。
       -->
+      <!-- ===== 手动仓（玩家可以自己平） ===== -->
       <PositionItem
-        v-for="position in positionStore.positions"
+        v-for="position in manualPositions"
         :key="position.id"
         :position="position"
         :balance="positionStore.balance"
@@ -358,6 +380,34 @@ async function handleCloseAll(): Promise<void> {
         :disabled="positionStore.submitting"
         @close="handleClose"
       />
+
+      <!-- ===== AI 策略仓（不可手动平仓） ===== -->
+      <!--
+        ★ 分组标题不是装饰：它是“为什么这行没有平仓按钮”的唯一解释位置。
+          没有它，玩家会在一个 10 行的列表里逐行找按钮、然后怀疑界面坏了。
+      -->
+      <template v-if="strategyPositions.length > 0">
+        <div
+          class="sticky top-[22px] z-10 flex items-center gap-1.5 border-y border-border/60 bg-bg-secondary px-2 py-1 text-[10px] text-text-secondary"
+          data-testid="strategy-positions-header"
+        >
+          <span>🤖 AI 策略仓</span>
+          <span class="text-text-disabled">
+            {{ strategyPositions.length }} 笔 · 由 AI 自动平仓，不能手动操作
+          </span>
+        </div>
+        <PositionItem
+          v-for="position in strategyPositions"
+          :key="position.id"
+          :position="position"
+          :balance="positionStore.balance"
+          :open-count="summaryText.count"
+          :maintenance-margin="positionStore.marginForPosition(position)"
+          :disabled="positionStore.submitting"
+          :closable="false"
+          @close="handleClose"
+        />
+      </template>
     </div>
 
     <!-- 加载中（首次）：占满剩余空间并居中 -->

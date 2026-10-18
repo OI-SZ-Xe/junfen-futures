@@ -95,6 +95,24 @@ export const TOUR_STEPS: TourStep[] = [
     placement: 'bottom',
   },
   {
+    // ★ AI 量化策略（2026-10-16）。
+    //
+    // target 指向**侧边栏的导航项**（不是页面内的某个区域）：
+    //   这是一个“多了一个入口”的引导，玩家需要的第一个信息就是“它在哪”。
+    //   ⚠️ 这个属性加在 utils/navItems.ts 的 tour 字段上（单一真源），
+    //      并在 AppSidebar 的 router-link 上绑定 ——
+    //      若只在模板里写死 "strategy-entry"，将来改路由名就会静默失配。
+    //
+    // 为什么不放在“考试事件”之后直接讲策略本身：
+    //   引导跑在大厅（Home.vue），市场页是另一个路由；中途跳路由会打断引导，
+    //   还会让“返回大厅”变成额外一步。所以只讲**入口在哪**，细节留给市场页与帮助页。
+    key: 'strategy',
+    target: '[data-tour="strategy-entry"]',
+    title: 'AI 量化策略',
+    body: '不想盯盘？让 AI 帮你交易。三种策略可选，按算力计费。但记住：AI 不是必胜的。',
+    placement: 'bottom',
+  },
+  {
     key: 'order',
     target: '[data-tour="order-panel"]',
     title: '下单面板',
@@ -208,6 +226,23 @@ export const MOBILE_TOUR_STEPS: TourStep[] = [
     target: '[data-tour="mobile-summary"]',
     title: '账户摘要',
     body: '余额是能继续下单的钱；保证金率跌破该持仓的爆仓线就会被强平。',
+    placement: 'top',
+  },
+  {
+    // ★ AI 量化策略入口（2026-10-16）。
+    //
+    // ★★ 为什么 target 是 `mobile-nav`（底部导航）而不是菜单里的那一项：
+    //   策略入口在 ☰ 菜单里，而菜单未打开时**压根不在 DOM 里**（v-if），
+    //   于是“找不到目标就跳过”会把这一步静默跳过 —— 那一步就永远不出现。
+    //   实测确认了这一点（test:mobile-p1 的 A3 直接报“锚点缺失”）。
+    //   引导引擎目前只支持打开**抽屉**（mobilePane: market/order/positions/loan），
+    //   不支持打开菜单；而为了一个引导步骤去改引导引擎不划算。
+    //   → 改成指底部导航区域，文案里说清楚“在右上角 ☰ 菜单里”。
+    //     这比“指一个不存在的元素”诚实，也不会让引导静默少一步。
+    key: 'm-strategy',
+    target: '[data-tour="mobile-nav"]',
+    title: 'AI 量化策略',
+    body: '右上角 ☰ 菜单里有「AI 策略」。三种策略可选，按算力计费。但记住：AI 不是必胜的。',
     placement: 'top',
   },
   {

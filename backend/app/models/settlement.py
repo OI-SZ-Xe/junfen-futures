@@ -63,6 +63,19 @@ class Settlement(IdMixin, Base):
         comment="品种代码",
     )
 
+    # ★ AI 策略标识（2026-10-16）：NULL = 手动仓的结算；非 NULL = 策略仓的结算。
+    # 【为何结算单也需要它】
+    #   “累计交易盈亏”的累计口径必须只算策略自己的单：
+    #   否则策略面板上的盈亏会把玩家手动交易的盈亏算进去（反之亦然）。
+    #   ⚠️ 不能靠“时间范围”推 —— 玩家完全可能一边手动交易一边跑策略。
+    strategy_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        ForeignKey("strategies.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属 AI 策略（NULL = 手动仓结算）",
+    )
+
     # long / short（持仓方向，非 buy/sell）
     side: Mapped[Optional[PositionSide]] = mapped_column(
         string_enum(PositionSide, length=8, name="settlement_side"),

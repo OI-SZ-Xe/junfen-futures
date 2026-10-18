@@ -177,6 +177,34 @@ export const ERROR_CODES = {
    *    应当聚焦在「旧密码」输入框上原地报错，**不能**把人踢到登录页。
    */
   INVALID_PASSWORD: 'INVALID_PASSWORD',
+
+  // ---------- AI 量化策略（2026-10-16）----------
+  /** 策略不存在（含“存在但不是你的” —— 后端统一 404，不暴露存在性） */
+  STRATEGY_NOT_FOUND: 'STRATEGY_NOT_FOUND',
+  /** 已解锁过（重复购买）—— 应把按钮切成“已解锁”而不是弹错误 */
+  STRATEGY_ALREADY_UNLOCKED: 'STRATEGY_ALREADY_UNLOCKED',
+  /** 未解锁就创建 —— 引导去解锁 */
+  STRATEGY_NOT_UNLOCKED: 'STRATEGY_NOT_UNLOCKED',
+  /** 参数越界（详情里带哪个参数错了） */
+  PARAMS_INVALID: 'PARAMS_INVALID',
+  /** 已有活跃策略（每人同时最多 1 个） */
+  ACTIVE_STRATEGY_EXISTS: 'ACTIVE_STRATEGY_EXISTS',
+  /**
+   * 策略池余额不足。
+   *
+   * ★★ 与 INSUFFICIENT_BALANCE **严格区分**：
+   *   · INSUFFICIENT_BALANCE     = 主账户的钱不够 → 玩家该去充值/还款；
+   *   · STRATEGY_POOL_INSUFFICIENT = 策略池的钱不够 → 玩家该给**策略入金**。
+   *   两者提示的动作完全不同。混用会让玩家往主账户里充钱，白忙一场。
+   */
+  STRATEGY_POOL_INSUFFICIENT: 'STRATEGY_POOL_INSUFFICIENT',
+  /** 当前状态不允许启动（stopped / liquidated 是终态） */
+  STRATEGY_CANNOT_START: 'STRATEGY_CANNOT_START',
+  /** 池子太小（< 单次算力 × 2）—— 提示玩家先入金 */
+  POOL_TOO_SMALL: 'POOL_TOO_SMALL',
+  /** 还有持仓时不允许出金 / 停止 */
+  STRATEGY_HAS_POSITION: 'STRATEGY_HAS_POSITION',
+
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   /** 前端自造的码：请求根本没到后端（网络断开、超时、被 CORS 拦截） */
   NETWORK_ERROR: 'NETWORK_ERROR',

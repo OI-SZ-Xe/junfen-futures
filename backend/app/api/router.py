@@ -44,6 +44,7 @@ from app.api import (
     loan,
     market,
     position,
+    strategy,
     symbols,
     trade,
 )
@@ -82,6 +83,11 @@ api_router.include_router(achievement.router)
 # 分红（规则 / 我的分红明细 / 下次倒计时）——
 # 分红直接改余额、不进结算单，此前**没有任何途径**能让玩家看到自己的分红记录。
 api_router.include_router(dividend.router)
+
+# ---- 分红与成就（玩家自己的收益）----
+# ★ AI 量化策略（2026-10-16）：需要登录（每个接口只能操作自己的策略）。
+#   放在 dividend 之后、频道之前：它属于「玩家个人玩法」，与频道/导演无关。
+api_router.include_router(strategy.router)
 
 # ---- 频道与导演控制台（Mode B / C）----
 # 注意 register 顺序：channel 在 director 之前。

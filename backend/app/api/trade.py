@@ -114,8 +114,10 @@ async def get_trade_rules(
     """
     # 只查一次持仓：get_pure_capital 与浮盈展示共用，避免重复查库
     # ★ 按钱包域查（频道资金独立）
+    # ★★ `manual_only=True`：纯资金只能算**手动仓**。策略仓的保证金不在余额里，
+    #    把它算进来会让浮盈也参与纯资金 → 玩家的杠杆上限被 AI 的仓左右。
     positions = open_only(
-        await fetch_open_positions_in_scope(session, user.id, channel_id)
+        await fetch_open_positions_in_scope(session, user.id, channel_id, manual_only=True)
     )
     # ★ 余额也按域取（供纯资金与响应体使用）
     balance = await get_balance(session, user, channel_id)
@@ -289,8 +291,11 @@ async def close_all(
         旧实现会一次把**所有人所有域**的仓都平掉 —— 那会让“在大厅点全平”
         顺手清掉玩家在某个频道里的仓位（而他可能正在等那个仓位）。
     """
+    # ★★ `manual_only=True`：一键全平只能平**手动仓**。
+    #   策略仓禁止手动平（需求硬性要求）：玩家一平，AI 会以为自己还有仓
+    #   （或相反），下一分钟的信号就全错；而且钱会回主账户而不是池子。
     positions = open_only(
-        await fetch_open_positions_in_scope(session, user.id, channel_id)
+        await fetch_open_positions_in_scope(session, user.id, channel_id, manual_only=True)
     )
 
     closed: List[CloseResultOut] = []

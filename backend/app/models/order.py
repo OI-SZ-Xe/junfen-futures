@@ -76,6 +76,17 @@ class Order(IdMixin, CreatedAtMixin, Base):
         comment="类型：market 市价 / limit 限价",
     )
 
+    # ★ AI 策略单标识（2026-10-16）：NULL = 玩家手动下单；非 NULL = 策略自动下单。
+    #   用途：① 排查「这单是谁下的」；② 删除策略后保留成交历史（SET NULL）；
+    #         ③ 前端在订单/成交列表上区分显示（策略单不可手动撤单）。
+    strategy_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        ForeignKey("strategies.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="所属 AI 策略（NULL = 手动单）",
+    )
+
     # 委托价：限价单必填；市价单为 NULL（成交价以成交瞬间行情为准）
     price: Mapped[Optional[Decimal]] = mapped_column(
         Numeric(18, 4),

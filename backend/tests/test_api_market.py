@@ -513,7 +513,9 @@ class TestEventSchedule:
 
       ② **值必须是“下一次”而不是“上一次”**。若有人把 `last_fire` 直接返回，
          倒计时会变成个越来越大的负数，前端一直显示“即将触发”。
-         所以这里断言 `>= now`，并且事件真的触发后时间戳**向前推进**。
+         所以这里断言 `>= now`；事件触发后还会断言**计时基准真的被重新写入**。
+         ⚠️ 但不能断言“时间戳严格变大”：那测的是墙上时钟有没有走满 1ms，
+            与业务无关（详见用例内的长注释）。
 
     ★ 为什么要替掉 `session_scope`（只在“真的触发事件”那条用例里）：
       `_run_event_check` 的第 7 步会落库，而 `session_scope` 用的是**全局**会话工厂
@@ -523,6 +525,28 @@ class TestEventSchedule:
       ⚠️ 刻意**不**用 monkeypatch 把 assert 掉的那部分“假装成功” ——
          替掉的只是**持久化这个副作用**，事件本身（引擎施加 + 时刻表推进）是真的跑了。
     """
+
+    @pytest.fixture(autouse=True)
+    def _isolate_event_state(self):
+        """每个用例前后重置事件调度状态（进程级单例）。
+
+        ★ 为什么放在本文件（消费方自保），而不是去改别的文件：
+          测试隔离的原则是「不依赖别人是否干净」。本组用例会主动把
+          `_state.last_fire["quiz"]` 往前拨 200s，跑完不复原的话，
+          它会把自己的时间基准留给后面的用例（`test_runtime_config` /
+          `test_tasks_degraded` 也读这张表）。
+
+        ★ 顺带补一个真实缺口：conftest.py 已经为四个**进程级单例**
+          （价格缓存 / 熔断器 / 成就告警 / 频道引擎）加了 autouse 隔离，
+          但漏了 `tasks/event_task._state` —— 它是同一种东西。
+          本夹具先补在本文件（目前只有本文件弄脏它）；
+          若以后有别的文件也开始动它，应上移到 conftest。
+        """
+        from app.tasks import event_task
+
+        event_task.reset_event_state()
+        yield
+        event_task.reset_event_state()
 
     async def test_schedule_endpoint_returns_all_4_events(self, client):
         """返回恰好 4 个键，全是正整数毫秒时间戳，且都在未来。"""
@@ -556,7 +580,11 @@ class TestEventSchedule:
         assert SCHEDULE_KEYS <= set(EVENT_INTERVALS_S)
 
     async def test_schedule_updates_after_event_fires(self, client, monkeypatch):
-        """事件真的触发后，该事件的 next_fire_at 必须**向前推进**。"""
+        """事件真的触发后，计时基准必须被**重新写成本轮时刻**，时刻表随之前移。
+
+        ⚠️ 不写成“时间戳必须变大”：那测的是墙上时钟有没有走满 1ms。
+           详见本次改动里的长注释（2026-10-18 的时序竞争修复）。
+        """
         from app.tasks import event_task
 
         # 替掉落库副作用（见类 docstring 的说明），其余全部真实执行
@@ -571,14 +599,55 @@ class TestEventSchedule:
 
         # 把小测的计时基准往前拨 200s（间隔 150s → 立刻到点），再检查一轮
         event_task._state.last_fire["quiz"] -= 200_000  # noqa: SLF001 - 测试直接摆弄调度状态
+        armed_base = event_task._state.last_fire["quiz"]
+
         outcome = await event_task.run_event_check()
         assert outcome is not None and outcome.event_type == "quiz", (
             f"本应触发小测，实际：{outcome and outcome.event_type}"
         )
+        fired_base = event_task._state.last_fire["quiz"]
+
+        # ================================================================
+        # ★★ 为什么这里**不能**断言 `second["quiz"] > quiz_before`（2026-10-18）
+        #
+        #   旧写法就是这么写的，而它实际测的不是「有没有重新计时」，
+        #   而是「墙上时钟有没有走满 1 毫秒」—— 后者与业务无关。
+        #
+        #   失效链条（已用算术复刻验证，输出与线上报错逐位一致：
+        #   1792311605375 → 1792311605375）：
+        #     · next_fire_at(base) = base + 180000（150s 向上对齐到 60s 节拍）
+        #     · before = next_fire_at(初始化时刻 T_init)
+        #     · 触发后 last_fire["quiz"] = 触发时刻 T_fire
+        #     · second = next_fire_at(T_fire)
+        #     ⇒ 两次**完全相同** ⟺ T_init == T_fire
+        #
+        #   而 T_init 与 T_fire 之间只隔了“一次初始化 + 一次 HTTP 请求”。
+        #   本机实测 int(time.time()*1000) 分辨率就是 1ms：跨约 0.3ms 的工作
+        #   有约 48% 概率不跳变，跨 3ms 才稳定跳变。于是：
+        #     · 单跑本文件（冷启动、慢）→ 两次不同 → 绿
+        #     · 全量跑（已跑过 10 个文件、热缓存、快）→ 落在同一毫秒 → 红
+        #
+        #   ⚠️ 这也解释了“为什么看起来像顺序污染”：同样是绿/红，
+        #      但根因与状态无关 ——
+        #        · 全量里排在它之前的 10 个文件没有任何一个碰过 event_task；
+        #        · 本轮改动的 3 个测试文件按字母序排在它**之后**（第 20/24/30 位
+        #          vs 第 11 位），不可能影响它。
+        #      所以这是**时间片竞争**，不是污染。
+        # ================================================================
+
+        # ① 与时钟粒度无关的精确判据：计时基准必须被重新写成本轮时刻。
+        #    若事件没有重新计时，它会仍等于我们刚拨过去的 armed_base → 这里直接红。
+        assert fired_base > armed_base, (
+            f"小测触发后没有重新计时：last_fire['quiz'] 停在 {armed_base}（未被改写为 {fired_base}）"
+        )
 
         second = (await client.get(SCHEDULE_ENDPOINT)).json()
-        assert second["quiz"] > quiz_before, (
-            f"小测触发后 next_fire_at 没前进：{quiz_before} → {second['quiz']}"
+
+        # ② 对外时刻表不得倒退。允许相等（同一毫秒内 T_fire == T_init，见上）。
+        #    ★ 这条并不因此变弱：若真的没有重新计时，second 会比 quiz_before
+        #      **落后整整 200s**（基准停在 T_init−200s），照样红。
+        assert second["quiz"] >= quiz_before, (
+            f"小测触发后 next_fire_at 倒退了：{quiz_before} → {second['quiz']}"
         )
 
         # ★ 未被触发的事件**不该**跟着跳（每个事件独立计时，冲突规则不影响）
@@ -586,6 +655,8 @@ class TestEventSchedule:
 
         # ★ 而且新时刻应当落在“现在 + 180s”附近（对齐到 60s 节拍后，
         #   小测的第 3 个节拍），而不是 `+150s`（那是没对齐的写法）。
+        #   ★ 这条也是“没有重新计时”的**第二道独立防线**：
+        #     那种情况下这里会算出约 −20s，必然红。
         now = int(__import__("time").time() * 1000)
         delta_s = (second["quiz"] - now) / 1000
         assert 175 <= delta_s <= 185, f"小测新时刻应在约 180s 后，实际 {delta_s:.1f}s"

@@ -57,6 +57,8 @@ __all__ = [
     "EventType",
     "RooftopReason",
     "DirectorApplicationStatus",
+    "StrategyStatus",
+    "StrategyLogKind",
 ]
 
 
@@ -317,3 +319,60 @@ class DirectorApplicationStatus(str, PyEnum):
     PENDING = "pending"    # 待审批
     APPROVED = "approved"  # 已通过（已据此创建导演账号）
     REJECTED = "rejected"  # 已拒绝
+
+
+class StrategyStatus(str, PyEnum):
+    """AI 策略实例状态（AI 量化策略，2026-10-16）。
+
+    状态机（**只允许下面这些迁移**，API 层按它做前置校验）：
+
+        idle         创建后的初始态（池子已有钱，但 AI 还没开始跑）
+          │ start
+          ▼
+        running ⇄ paused         pause / resume
+          │           │
+          │           └─ stop ──┐
+          ├─ stop ─────────────► stopped（终态，持仓清空后才能进）
+          │
+          ├─ 算力耗尽 ────────► insufficient_funds（**可从它 resume**）
+          │
+          └─ 策略仓爆仓 ──────► liquidated（终态，池子归零）
+
+    ★★ `insufficient_funds` 与 `paused` 为什么**不能合并**：
+      两者对玩家的**下一步动作**完全不同 ——
+        · paused    = 玩家自己按的暂停，按「恢复」就能继续；
+        · insufficient_funds = 钱烧完了，按「恢复」也没用，**必须先入金**。
+      合并成一个状态的话，前端只能统一显示「已暂停」，
+      玩家点恢复 → 后端拒绝 → 他会以为是自己没权限或者系统坏了。
+      分开之后前端可以只给一个「入金」按钮，把该做的事直接摆在脸上。
+
+    ★★ `liquidated` 为什么是终态而不回到 idle：
+      爆仓意味着**池子归零**，AI 在这轮里已经被证明是亏的；
+      让它回到 idle 会让玩家反复点「启动」看它再爆一次，
+      把一次失败的决策变成一台老虎机。
+    """
+
+    IDLE = "idle"                                  # 已创建，未启动
+    RUNNING = "running"                            # AI 正在每分钟分析
+    PAUSED = "paused"                              # 玩家手动暂停 / 离线自动暂停
+    STOPPED = "stopped"                            # 已停止（终态，不可再启动）
+    LIQUIDATED = "liquidated"                      # 策略仓爆仓（终态）
+    INSUFFICIENT_FUNDS = "insufficient_funds"      # 算力耗尽（可入金后 resume）
+
+
+class StrategyLogKind(str, PyEnum):
+    """策略运行日志的分类（对应 strategy_logs.kind）。
+
+    ★ 为什么要分类而不是一律写 message：
+      运行面板要按类别上图标 / 过滤，而「AI 说了什么」（signal）、
+      「实际做了什么」（order）、「出错了」（error）、「系统干预」（system）
+      这四类在界面上**必须能分开看**：
+      把 error 混进 signal 流里，玩家会以为自己看到的每条都是 AI 的判断，
+      从而高估 AI 的可靠性 —— 而这套玩法的教育目标恰恰是「AI 不是必胜的」。
+    """
+
+    SIGNAL = "signal"  # AI 的每一次判断（含 hold）
+    ORDER = "order"    # 实际下单 / 平仓
+    ERROR = "error"    # 单次运行异常（不影响其他策略）
+    SYSTEM = "system"  # 系统干预（离线暂停 / 算力耗尽 / 爆仓）
+

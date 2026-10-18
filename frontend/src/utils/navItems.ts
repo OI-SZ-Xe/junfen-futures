@@ -38,6 +38,17 @@ export interface NavItem {
   /** 次要信息（如频道名），显示在标签右侧 */
   badge?: string
   /**
+   * 新手引导的高亮属性（`data-tour` 的值）—— **仅桌面侧边栏**。
+   *
+   * ★ 为什么写成数据字段而不在模板里按名字分支：
+   *   引导的 target 选择器必须与导航项的**同一个真源**里定义，
+   *   否则“改了路由名而忘了改引导选择器”会让那一步静默跳过
+   *   （“找不到目标就跳过”是引导的既定行为，**不会报错**）。
+   */
+  tour?: string
+  /** 手机端菜单里用的 data-tour（不传则沿用 tour） */
+  mobileTour?: string
+  /**
    * 在**手机端 ☰ 菜单**里隐藏（桌面侧边栏仍然显示）。
    *
    * ★ 唯一的用处：交易大厅与持仓在手机端由**底部导航**承担
@@ -66,6 +77,17 @@ export const MAIN_NAV_ITEMS: NavItem[] = [
   },
   { name: 'game-leaderboard', label: '排行榜', icon: '🏅', match: '/game/leaderboard' },
   { name: 'game-achievements', label: '成就', icon: '🏆', match: '/game/achievements' },
+  // ★ AI 量化策略（2026-10-16）。
+  //   PC 与手机用**不同**的 data-tour：两套引导是分别播放的（侧边栏 vs ☰ 菜单），
+  //   共用同一个值会让其中一个的“找不到目标就跳过”判定把另一步顶掉。
+  {
+    name: 'strategy',
+    label: 'AI 策略',
+    icon: '🤖',
+    match: '/strategy',
+    tour: 'strategy-entry',
+    mobileTour: 'm-strategy-entry',
+  },
 ]
 
 /**
