@@ -79,9 +79,23 @@ class StrategyMarketItem(BaseModel):
     params_meta: List[StrategyParamMeta] = Field(default_factory=list)
     #: 当前用户是否已解锁
     unlocked: bool = Field(default=False)
-    #: 若能直接启动，前端据它判断按钮文案（已有活跃策略时禁用）
+    #: 当前用户已有的活跃策略 ID（没有则为 null）。
+    #: ★ 注意：这是**全局值**，三张卡片上的取值相同（同一个人最多只有 1 个活跃策略）。
+    #:   要判断"这张卡片对应的策略是不是我的活跃策略"，请看 active_strategy_code。
     active_strategy_id: Optional[int] = Field(
         default=None, description="当前用户已有的活跃策略 ID（没有则为 null）"
+    )
+    #: 当前用户活跃策略的**策略代码**（如 dual_ma；没有则为 null）。
+    #:
+    #: ★★ 为什么必须单独给这个字段（2026-10-18，A298）
+    #:   只有 active_strategy_id 时，前端知道"我有一个活跃策略"，
+    #:   却**无法知道它属于哪张卡片** —— 因为 id 是三张卡共用的同一个值。
+    #:   结果是市场页只能把三张卡的按钮**全部**置灰（"已有运行中的策略"），
+    #:   玩家因此**完全没有入口**进入运行面板（入金/暂停/停止都进不去）。
+    #:   这正是本次线上反馈的症状：三张卡全灰、无法操作。
+    #:   本字段让前端能精确判断"哪一张卡片该变成『管理此策略』"。
+    active_strategy_code: Optional[str] = Field(
+        default=None, description="当前用户活跃策略的策略代码（没有则为 null）"
     )
 
 

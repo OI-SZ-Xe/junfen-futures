@@ -52,8 +52,20 @@ export interface StrategyMarketItem {
   self_statement: string
   params_meta: StrategyParamMeta[]
   unlocked: boolean
-  /** 当前用户已有的活跃策略 ID（没有则 null） */
+  /**
+   * 当前用户已有的活跃策略 ID（没有则为 null）。
+   * ⚠️ 这是**全局值**：三张卡片上的取值相同（每人最多 1 个活跃策略）。
+   *    不要用它判断“这张卡是不是我的活跃策略” —— 会三张都命中。
+   */
   active_strategy_id: number | null
+  /**
+   * 当前用户活跃策略的**策略代码**（如 dual_ma；没有则为 null）。
+   *
+   * ★ 这才是“活跃策略属于哪张卡”的唯一判据（A298）。
+   *   旧后端没有这个字段时它是 undefined，前端会回退到“三张都置灰”的旧行为
+   *   （安全但不可用）—— 因此后端必须与本前端一起部署。
+   */
+  active_strategy_code: string | null
 }
 
 /** GET /api/strategy/market */

@@ -45,7 +45,9 @@
     "test:event-countdown": "node scripts/run-test-event-countdown.mjs",
     "check:runner-cleanup": "node scripts/check-runner-cleanup.mjs",
     "test:broadcast-scope": "node scripts/run-test-broadcast-scope.mjs",
-    "test:director-script": "node scripts/run-test-director-script.mjs"
+    "test:director-script": "node scripts/run-test-director-script.mjs",
+    "test:strategy-nav": "node scripts/run-test-strategy-nav.mjs",
+    "test:settlement-list": "node scripts/run-test-settlement-list.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

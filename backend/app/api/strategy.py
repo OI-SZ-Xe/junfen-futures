@@ -312,6 +312,9 @@ async def get_market(session: DbSession, user: CurrentUser) -> StrategyMarketRes
     unlocked = await _get_unlocked_codes(session, user.id)
     active = await _get_active_strategy(session, user.id)
     active_id = active.id if active is not None else None
+    # ★ 活跃策略属于哪张卡片：只有 id 不够（三张卡上的 id 相同），
+    #   必须下发 code 前端才能把"那一张"的按钮改成可点击的「管理此策略」（A298）。
+    active_code = active.strategy_code if active is not None else None
 
     items: List[StrategyMarketItem] = []
     for code in STRATEGY_CODES:
@@ -329,6 +332,7 @@ async def get_market(session: DbSession, user: CurrentUser) -> StrategyMarketRes
                 params_meta=[StrategyParamMeta(**item) for item in cls.params_meta()],
                 unlocked=code in unlocked,
                 active_strategy_id=active_id,
+                active_strategy_code=active_code,
             )
         )
     return StrategyMarketResponse(strategies=items)

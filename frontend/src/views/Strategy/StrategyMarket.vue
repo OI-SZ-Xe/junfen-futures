@@ -12,10 +12,27 @@
       这套玩法的教育目标是"AI 不是必胜的"。若把缺点藏到价格后面，
       玩家会在掏钱之后才发现——那不是教学，那是套路。
 
-  ★★ 按钮状态为什么必须由**后端**的 active_strategy_id 决定
+  ★★ 按钮状态为什么必须由**后端**的 active_strategy_code 决定
     "活跃"的定义（running / paused / **insufficient_funds**）只在后端一处维护。
     前端若自己按 status 过滤，一旦后端调整定义，就会出现
     "按钮能点、点了报 409"——玩家看到的是一个坏掉的按钮。
+
+  ★★★ 三张卡片必须区分“谁是我的活跃策略”（2026-10-18，A298）
+
+    旧实现用**一个全局布尔**判断：
+        hasActive = activeStrategyId !== null
+    然后在 hasActive 时，三张卡片**全部**渲染成置灰的“已有运行中的策略”。
+
+    但 active_strategy_id 是**全局值**（三张卡上一样），它只能回答
+    “我有没有活跃策略”，回答不了“它属于哪张卡”。于是：
+      · 那一张卡本来应变成「管理此策略」—— 却也被置灰；
+      · 玩家因此**没有任何入口**进入运行面板；
+      · 而面板里的入金 / 出金 / 暂停 / 停止**全部存在且正常**，
+        只是根本走不到 —— 这是一个纯粹的“导航死锁”。
+
+    现在的判据是**逐卡片**的：item.active_strategy_code === item.code
+      · 命中的那一张 → 「管理此策略」（可点，跳 /strategy/:id）
+      · 其余已解锁的 → 仍置灰（每人只能有 1 个活跃策略，这是对的）
 -->
 
 <script setup lang="ts">
@@ -41,8 +58,35 @@ onMounted(() => {
   void store.fetchMarket()
 })
 
-/** 是否有已存在的活跃策略（有 → 三个卡片的"创建"按钮都禁用） */
+/** 是否有已存在的活跃策略（有 → 其余卡片的"创建"按钮禁用） */
 const hasActive = computed(() => store.activeStrategyId !== null)
+
+/**
+ * 我的活跃策略属于哪张卡片（策略代码）。
+ *
+ * ★ 用它而不是 hasActive 来做"管理"按钮的判据：
+ *   hasActive 只能告诉"有"，会误伤全部三张。
+ */
+const activeCode = computed(() => store.activeStrategyCode)
+
+/** 这张卡片是不是我的活跃策略（→ 按钮必须是可点的「管理此策略」） */
+function isMyActive(item: StrategyMarketItem): boolean {
+  return activeCode.value !== null && item.code === activeCode.value
+}
+
+/**
+ * 进入运行面板（策略详情）。
+ *
+ * ★ 用**路由名** + params 而不是拼 `/strategy/${id}`：
+ *   路径将来改了也不会漏改（与 goConfig 同一理由）。
+ * ★ id 取 store 的 activeStrategyId（后端下发的实体 ID），而不是卡片上的：
+ *   卡片上的字段是全局值，取哪张都一样 —— 但用 store 更明确表达"只去活跃那个"。
+ */
+function goPanel(): void {
+  const id = store.activeStrategyId
+  if (id === null) return
+  void router.push({ name: 'strategy-panel', params: { id } })
+}
 
 /** 点「解锁」 */
 function askUnlock(item: StrategyMarketItem): void {
@@ -221,7 +265,26 @@ function unlockCostText(item: StrategyMarketItem): string {
             解锁
           </button>
 
-          <!-- 已解锁但已有活跃策略 → 禁用 -->
+          <!--
+            已解锁的卡片按优先级分三种：
+              ① 这张卡就是我的活跃策略 → 「管理此策略」（可点，进运行面板）
+              ② 别的卡是活跃的 → 置灰（每人只能有 1 个，这条限制是对的）
+              ③ 空闲 → 「创建策略」
+            ★ ① 必须排在 ② 前面：旧实现缺了这一档，导致关键入口被自己置灰（A298）。
+          -->
+
+          <!-- ① 这是我的活跃策略 → 管理（必须可点） -->
+          <button
+            v-else-if="isMyActive(item)"
+            type="button"
+            class="min-h-touch w-full rounded-btn bg-accent px-3 text-body font-medium text-white transition-opacity hover:opacity-90"
+            :data-testid="`strategy-manage-${item.code}`"
+            @click="goPanel"
+          >
+            管理此策略 →
+          </button>
+
+          <!-- ② 已有别的活跃策略 → 禁用（不提供第二入口，限制仍是每人 1 个） -->
           <button
             v-else-if="hasActive"
             type="button"

@@ -20,12 +20,20 @@
     "看起来在动"由本地定时器承担（AI 自述那句话）。
 
   ★★ 状态 → 按钮的映射（最容易做错的地方）
-    · idle                  → [启动]（需池子够）、[入金]
-    · running               → [暂停]、[入金]
-    · paused                → [恢复]、[停止]、[入金]
+    · idle                  → [启动]（需池子够）、[入金]、[出金]
+    · running               → [暂停]、[停止]、[入金]、[出金]
+    · paused                → [恢复]、[停止]、[入金]、[出金]
     · insufficient_funds    → [恢复]（★ 但必须先入金；否则点了还是报错）
-    · stopped / liquidated  → 无操作（终态）
-    出金在任何非终态都显示，但**有持仓时后端会拒绝** —— 前端不自己藏，
+    · stopped               → [出金]（★ 只要池子还有钱就必须给：否则钱永久卡死，见 canWithdraw）
+    · liquidated            → 无操作（池子已被清零，没有钱可取）
+
+    ★★★ “终态没有按钮”曾经是个真缺陷（2026-10-18，A298）
+      旧写法把出金也写成 `v-if="!isTerminal"` —— 策略一停止，出金入口就消失。
+      而后端 `withdraw` **并不拒绝已停止的策略**（只拒绝“还有持仓”），
+      钱是可以取出来的，只是前端把入口藏了 → 剩余算力永久卡在策略里。
+      ⇒ 界面隐藏一个后端允许的操作，与“后端缺少一个界面需要的字段”同属
+         “职责划分错了位置”（同 A298 的主因）。
+    出金只要池子里有钱就显示（含**已停止**），但有持仓时后端会拒绝 —— 前端不自己藏，
     因为"为什么不能出金"这件事必须让玩家看到原因（提示里会说"等 AI 平仓"）。
 -->
 
@@ -118,6 +126,27 @@ const isTerminal = computed(
 /** 是否有策略仓（后端给了 snapshot，但这里用占用保证金更可靠） */
 const hasPosition = computed(() => (strategy.value?.occupied_margin ?? 0) > 0)
 
+/** 池子余额（没有 income 时按策略对象上的值兜底） */
+const poolBalance = computed(
+  () => store.income?.pool_balance ?? strategy.value?.margin_pool ?? 0,
+)
+
+/**
+ * 是否显示「出金」。
+ *
+ * ★★ 为什么终态（stopped / liquidated）也要显示（2026-10-18，A298 同轮）
+ *   旧写法是 `v-if="!isTerminal"` —— 策略一旦停止，出金按钮就消失。
+ *   但后端的 `withdraw` **并不拒绝已停止的策略**（它只拒绝“还有持仓”）：
+ *   钱确实能取出来，只是前端把入口藏了。后果是停止后池子里的
+ *   剩余算力**永久卡在策略里**，玩家没有任何界面可以取回。
+ *
+ *   所以判据改成“池子里还有钱就能取”：
+ *     · 运行/暂停 → 显示（即使有持仓也能点，由后端告诉原因）
+ *     · 已停止且池子有余额 → 显示（把剩下的钱取回主账户）
+ *     · 已爆仓（池子已被清零）→ 不显示（没有钱可取，不制造多余按钮）
+ */
+const canWithdraw = computed(() => !isTerminal.value || poolBalance.value > 0)
+
 /** 参数展示（key → 值，中文标签来自本地兜底表，值与后端一致） */
 const paramRows = computed<Array<{ key: string; label: string; value: number }>>(() => {
   const params = strategy.value?.params ?? {}
@@ -134,7 +163,9 @@ const paramRows = computed<Array<{ key: string; label: string; value: number }>>
 /** 打开入金/出金弹窗 */
 function openDialog(kind: 'deposit' | 'withdraw'): void {
   store.clearError()
-  amount.value = kind === 'deposit' ? 100 : Math.min(100, store.income?.pool_balance ?? 0)
+  // 出金默认填“小额度”而不是全量：一次手滑就把池清空是高代价错误；
+  // 要全取可以自己改数字（后端校验 pool ≥ amount）
+  amount.value = kind === 'deposit' ? 100 : Math.min(100, poolBalance.value)
   dialog.value = kind
 }
 
@@ -245,6 +276,32 @@ function pnlClass(value: number): string {
 
         <p class="mt-1 text-[11px] text-text-disabled">
           上一行是 AI 的风格化自述，不代表它的真实判断；真实判断见下方「AI 分析日志」。
+        </p>
+
+        <!--
+          ★ 状态提示（2026-10-18，A298）
+            这两条不是装饰：玩家卡在面板里时，必须知道“现在能做什么”。
+            · 已停止且有余额 → 钱能取回来（否则玩家会以为钱没了）
+            · 已暂停 → 明确告知参数**当前不能改**，不要写成“以后支持”
+              那种模糊承诺 —— 玩家会一直在找那个不存在的入口。
+        -->
+        <p
+          v-if="status === 'stopped' && poolBalance > 0"
+          class="mt-2 rounded-btn bg-warning/10 px-2 py-1.5 text-caption text-warning"
+          data-testid="strategy-stopped-hint"
+        >
+          策略已停止。池子里还剩
+          <span class="num-mono">{{ formatMoney(poolBalance) }}</span>
+          点，请点「出金」转回主账户。
+        </p>
+        <p
+          v-else-if="status === 'paused'"
+          class="mt-2 rounded-btn bg-bg-primary px-2 py-1.5 text-caption text-text-secondary"
+          data-testid="strategy-paused-hint"
+        >
+          已暂停：AI 不再分析、不计算力。当前版本
+          <span class="text-text-primary">不支持修改参数</span>（暂停时也不支持）。
+          如需换参数：先出金 → 停止本策略 → 回市场新建一条。
         </p>
       </section>
 
@@ -359,10 +416,10 @@ function pnlClass(value: number): string {
         </button>
 
         <button
-          v-if="!isTerminal"
+          v-if="canWithdraw"
           type="button"
           class="min-h-touch flex-1 rounded-btn border border-border px-3 text-body text-text-secondary disabled:opacity-50"
-          :disabled="store.pendingAction !== null || (store.income?.pool_balance ?? 0) <= 0"
+          :disabled="store.pendingAction !== null || poolBalance <= 0"
           data-testid="strategy-action-withdraw"
           @click="openDialog('withdraw')"
         >
@@ -380,7 +437,8 @@ function pnlClass(value: number): string {
           </div>
         </dl>
         <p class="mt-2 text-[11px] text-text-disabled">
-          参数在创建时确定；如需换参数请停止后新建（阶段 2 支持暂停时修改）。
+          参数在创建时确定，<span class="text-text-secondary">当前版本不支持修改</span>
+          （暂停状态下也不支持）。如需换参数：出金 → 停止本策略 → 回策略市场新建一条。
         </p>
       </section>
 
@@ -394,7 +452,7 @@ function pnlClass(value: number): string {
             点。
           </p>
           <p class="mt-1 text-caption text-text-secondary">
-            策略仓**不支持手动平仓**：平仓只能由 AI 自己发出卖出信号。
+            策略仓<span class="text-text-primary">不支持手动平仓</span>：平仓只能由 AI 自己发出卖出信号。
             （手动平仓会让 AI 与自己判断不一致，下一分钟的信号就会算错。）
           </p>
         </div>

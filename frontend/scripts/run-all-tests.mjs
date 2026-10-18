@@ -131,6 +131,14 @@ const STEPS = [
     script: 'test:event-countdown',
     label: '事件倒计时（每秒递减 + 30s/10s 阀值 + Mode C 隐藏 + 黑天鹅不显示）',
   },
+  {
+    script: 'test:settlement-list',
+    label: '结算单列表（50 条渲染进 DOM / null 字段安全 / 高度链不塌陷）',
+  },
+  {
+    script: 'test:strategy-nav',
+    label: '策略页导航（活跃策略卡片可点 / 入金出金暂停停止可达 / 终态能取回余额）',
+  },
   { script: 'test:mobile-p0', label: '手机端 P0（引导变体 / 下单面板 / 持仓卡片 / 震动）' },
   { script: 'test:mobile-p1', label: '手机端 P1 补丁（引导抽屉 + ☰ 菜单入口）' },
   { script: 'test:mobile-p1-2', label: '手机端 P1-2（频道页特化 + 贷款 Sheet）' },

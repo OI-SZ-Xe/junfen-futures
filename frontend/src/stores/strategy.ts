@@ -87,6 +87,24 @@ export const useStrategyStore = defineStore('strategy', () => {
     return found?.active_strategy_id ?? null
   })
 
+  /**
+   * 当前活跃策略的**策略代码**（如 'dual_ma'；没有则为 null）。
+   *
+   * ★ 为什么需要它（A298）：`active_strategy_id` 是三张卡片共用的**同一个值**，
+   *   只能回答“我有没有活跃策略”，回答不了“它属于哪一张卡”。
+   *   市场页要的是后者 —— 把“那唯一一张”卡片的按钮改成可点击的「管理此策略」，
+   *   否则三张全置灰，玩家连入金/暂停/停止的入口都没有。
+   *
+   * ⚠️ 旧后端不返回该字段时它恒为 null → 市场页回退到“三张全禁用”的旧行为
+   *    （安全但不可用），所以后端必须与前端同版本部署。
+   */
+  const activeStrategyCode = computed<string | null>(() => {
+    const found = market.value.find(
+      (item) => typeof item.active_strategy_code === 'string' && item.active_strategy_code,
+    )
+    return found?.active_strategy_code ?? null
+  })
+
   /** 当前策略对象（详情里那个） */
   const strategy = computed<StrategyOut | null>(() => current.value?.strategy ?? null)
 
@@ -316,6 +334,7 @@ export const useStrategyStore = defineStore('strategy', () => {
     // getters
     unlockedCodes,
     activeStrategyId,
+    activeStrategyCode,
     strategy,
     income,
     incomeBalanced,

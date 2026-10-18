@@ -330,7 +330,28 @@ defineExpose({ refresh: () => load(), exportCsv })
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-col rounded-card border border-border bg-bg-secondary">
+  <!--
+    ★★★ 高度链（S9 约定，2026-10-18 A300 补 h-full / overflow-hidden）
+
+      外层（本 section）：      h-full min-h-0 overflow-hidden
+      内层（滚动区）：      min-h-0 flex-1 overflow-y-auto
+
+    【为什么必须 h-full】
+      本组件被挂在 GamePositions 的 `flex min-h-[360px] flex-1 flex-col` 里。
+      不加 h-full 时，section 的高度由**内容**撑开（50 行约 2000px），
+      长出了父容器；于是内部那个 flex-1 滚动区拿到的高度是
+      「内容高」而不是「父容器剐下的高」—— 滚动条永远不会出现（即 S9）。
+
+    【为什么必须 overflow-hidden】
+      圆角（rounded-card）只在 overflow 不是 visible 时才裁得到子元素。
+      同时它也是安全的：真正需要滚的是里面那个 overflow-y-auto。
+
+    ⚠️ 这一对 class 是**静态契约**，由 scripts/test-settlement-list.ts 的
+       B4/B5 两条断言守着 —— 删掉任一个，那条测试会红（已做注入反证）。
+  -->
+  <section
+    class="flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-bg-secondary"
+  >
     <!-- ================= 头部：标题 + 战绩 + 导出 ================= -->
     <header class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
       <div class="flex flex-wrap items-center gap-3">
