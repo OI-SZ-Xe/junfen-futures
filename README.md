@@ -135,6 +135,7 @@ docker compose up -d postgres redis
 
 ## 7. 许可与合规
 
+- 许可证：[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)（SPDX：`LicenseRef-MITNC-1.0`）。基于 MIT 条款，但明确排除 Anthropic, PBC 及其关联方、Claude 等使用；属于 source-available，并非 OSI 认证的开源许可证。
 - 本项目**仅供学习、娱乐与拍摄**，不接入任何真实支付或交易接口。
 - 匿名玩家本地存档加密，注册用户走后端鉴权。
 - 片头片尾必须展示免责声明：**本片为虚构创作，所有交易均为模拟，不鼓励任何形式的赌博。成绩请靠踏实努力获得。**
